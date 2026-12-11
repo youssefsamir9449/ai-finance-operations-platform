@@ -99,6 +99,32 @@ LEAD_WRITABLE_FIELDS: frozenset[str] = frozenset(
     }
 )
 
+#: The only Deal fields this adapter writes. `ensure_deal` builds exactly these, and the custom
+#: fields the deployment adds for identity and idempotency. A direct write of any other field is
+#: refused at the request boundary, not only in the typed method.
+DEAL_WRITABLE_FIELDS: frozenset[str] = frozenset(
+    {
+        "organization",
+        "status",
+        "lead",
+        "deal_owner",
+        "expected_deal_value",
+        "expected_closure_date",
+        "currency",
+        DEAL_IDENTITY_FIELD,
+    }
+)
+
+#: The fields a caller may write per DocType, and the extra field the idempotent writer adds on a
+#: create. This is the same restriction the typed operations enforce, checked where the request is
+#: sent so an inherited `create_document`/`update_document` cannot bypass it.
+CRM_WRITABLE_FIELDS: dict[str, frozenset[str]] = {
+    CRM_LEAD: LEAD_WRITABLE_FIELDS,
+    CRM_DEAL: DEAL_WRITABLE_FIELDS,
+}
+#: The extra field the idempotent writer adds, and only on a create.
+CRM_CREATE_ONLY_FIELDS: frozenset[str] = frozenset({CRM_OPERATION_KEY_FIELD})
+
 LEAD_FIELDS: tuple[str, ...] = (
     "name",
     "first_name",
@@ -220,6 +246,9 @@ class FrappeCrmClient(FrappeClient):
 
     #: The DocTypes the CRM operations need. A request for anything else never leaves this client.
     ALLOWED_DOCTYPES = CRM_REQUIRED_DOCTYPES
+    #: The fields the platform may write per DocType, and the extra one a create may carry.
+    WRITABLE_FIELDS = CRM_WRITABLE_FIELDS
+    CREATE_ONLY_FIELDS = CRM_CREATE_ONLY_FIELDS
     #: The query parameters each route may carry. A parameter the client cannot reason about - such
     #: as `or_filters`, which is a filter dialect no check here sees - is refused, not forwarded.
     ALLOWED_PARAMS = ROUTE_PARAMS
@@ -233,26 +262,44 @@ class FrappeCrmClient(FrappeClient):
         routes and their v2 count exist here: no `/api/method/...` RPC, no submit route, no other
         DocType, and no parameter this client does not understand.
         """
-        parsed = resource_route(method, path)
-        if parsed is None:
+        route = resource_route(method, path)
+        if route is None:
             raise CrmRequestRefused(
                 f"{method} {path}",
                 "the CRM client reaches only the CRM DocTypes' resource routes and their v2 count: "
                 "no RPC, no submit route, and no other DocType",
             )
-        route, doctype = parsed
+        doctype = route.doctype
+        operation = f"{route.operation} {doctype}"
+        # Authorization at the boundary: the typed operations authorize too, and this is the same
+        # authority checked again where the request is actually built, so a direct call to this
+        # method is authorized exactly as a typed call is.
+        self.authorize_route(route)
         if doctype not in self.ALLOWED_DOCTYPES:
             raise CrmRequestRefused(
-                f"{route} {doctype}",
+                operation,
                 f"{doctype!r} is not one of the CRM DocTypes this client may touch",
             )
-        unknown = set(params or {}) - self.ALLOWED_PARAMS[route]
+        unknown = set(params or {}) - self.ALLOWED_PARAMS[route.operation]
         if unknown:
             raise CrmRequestRefused(
-                f"{route} {doctype}",
+                operation,
                 f"the CRM client does not send {sorted(unknown)}: a parameter it does not understand "
                 "is one it cannot keep inside its own records",
             )
+        if route.operation in {"create", "update"} and isinstance(json, Mapping):
+            allowed = self.WRITABLE_FIELDS.get(doctype)
+            if allowed is not None:
+                if route.operation == "create":
+                    allowed = allowed | self.CREATE_ONLY_FIELDS
+                refused = sorted(set(json) - allowed)
+                if refused:
+                    # The typed operations restrict which fields the platform may write (a lead's
+                    # `converted`, for one). An inherited generic write would otherwise skip that.
+                    raise CrmRequestRefused(
+                        operation,
+                        "the platform may not write " + ", ".join(refused) + f" on a {doctype}",
+                    )
         return super().request(method, path, params=params, json=json, **kw)
 
     def ensure_authorizer(self, authorizer, *, allow_same_authority: bool = True) -> None:  # type: ignore[no-untyped-def]

@@ -47,6 +47,7 @@ from finance_platform.integrations.base import PermanentError
 from finance_platform.integrations.frappe.client import (
     ROUTE_PARAMS,
     FrappeClient,
+    ResourceRoute,
     _json,
     _normalise_url,
     resource_route,
@@ -153,7 +154,7 @@ class _AgencySiteClient(FrappeClient):
                 f"{doctype!r} is not one of the agency DocTypes this transport may touch",
             )
 
-    def _route(self, method: str, path: str) -> tuple[str, str]:
+    def _route(self, method: str, path: str) -> ResourceRoute:
         """What this request would do, or a refusal. The path is parsed, never pattern-matched loosely."""
         parsed = resource_route(method, path)
         if parsed is None:
@@ -163,6 +164,28 @@ class _AgencySiteClient(FrappeClient):
                 "v2 count: no RPC, no submit route, and no other DocType",
             )
         return parsed
+
+    def _check_update_ownership(self, doctype: str, name: str, operation: str) -> None:
+        """Establish the target document's Company before an update is sent.
+
+        A Company field left out of an update payload is a field the update does not change; it says
+        nothing about which Company the document on the Site belongs to. So the document is read
+        first, through the same authorized, Company-checked path, and a document belonging to another
+        Company - or naming none - is refused before the PUT.
+
+        This is a precondition check, not a lock. Frappe's REST surface offers no conditional update
+        on a field value, so a Company change between this read and the PUT is not prevented here;
+        that residual is stated in the docs, and the controls that close it are the Site's own role
+        permissions (Gate A18, unverified) and the network policy in front of it. The response is
+        checked again after the update, so an update that lands on a foreign document is not reported
+        as a success.
+        """
+        if not name:
+            raise AgencyRequestRefused(operation, "an update must name the document it updates")
+        # `get_document` authorizes, reads through this same choke point and refuses a record that
+        # belongs to another Company or names none. A missing document raises from the Site, which is
+        # also a refusal before the PUT.
+        self.get_document(doctype, name)
 
     def _scoped_filters(self, filters, operation: str):  # type: ignore[no-untyped-def]
         """The caller's filters plus the agency Company, never a caller's Company.
@@ -237,7 +260,10 @@ class _AgencySiteClient(FrappeClient):
             # attribute here and nothing is returned to a caller.
             return
         data = body.get("data") if isinstance(body, Mapping) else None
-        if route == "get":
+        if route in {"get", "create", "update"}:
+            # A written document whose answer names another Company is not the document this
+            # transport is allowed to have written, so it is refused rather than reported as a
+            # successful, verified update.
             self._check_record_company(doctype, data, operation)
             return
         if route == "list" and isinstance(data, list):
@@ -253,11 +279,16 @@ class _AgencySiteClient(FrappeClient):
         the framework's client. There is no flag to set and no window to open, so reaching this
         method directly grants nothing that the typed methods do not.
         """
-        route, doctype = self._route(method, path)
-        operation = f"{route} {doctype}"
+        route = self._route(method, path)
+        doctype = route.doctype
+        operation = f"{route.operation} {doctype}"
+        # Authorization first, at the boundary. The typed methods authorize too; this is the same
+        # authority checked again where the request is actually built, so a caller who reaches this
+        # method directly cannot send anything the typed methods would not.
+        self.authorize_route(route)
         self._check_doctype(doctype, operation)
         scoped_params = dict(params or {})
-        unknown = set(scoped_params) - self.ALLOWED_PARAMS[route]
+        unknown = set(scoped_params) - self.ALLOWED_PARAMS[route.operation]
         if unknown:
             raise AgencyRequestRefused(
                 operation,
@@ -270,25 +301,26 @@ class _AgencySiteClient(FrappeClient):
                 raise AgencyRequestRefused(
                     operation, "this transport has no agency Company bound to it"
                 )
-            if route in {"list", "count"}:
+            if route.operation in {"list", "count"}:
                 filters = _load_json_param(scoped_params.get("filters"), "filters", operation)
                 scoped_params["filters"] = _json(self._scoped_filters(filters, operation))
-                if route == "list":
+                if route.operation == "list":
                     fields = _load_json_param(scoped_params.get("fields"), "fields", operation)
                     if fields is not None and "company" not in fields:
                         scoped_params["fields"] = _json([*fields, "company"])
-            elif route == "create":
+            elif route.operation == "create":
                 self._check_written_company(doctype, json, operation)
-            elif route == "update":
-                # A field the update does not carry is a field it does not change, so an update that
-                # leaves `company` out cannot move the record. One that names it must name ours.
+            elif route.operation == "update":
+                # A payload that names another Company is refused outright, and a payload that leaves
+                # `company` out proves nothing: the document's own Company is established first.
                 if isinstance(json, Mapping) and "company" in json:
                     self._check_written_company(doctype, json, operation)
+                self._check_update_ownership(doctype, route.name, operation)
         response = super().request(
             method, path, params=scoped_params or None, json=json, **kw
         )
-        if scoped and route in {"get", "list"}:
-            self._check_answer(route, doctype, response, operation)
+        if scoped and route.operation in {"get", "list", "create", "update"}:
+            self._check_answer(route.operation, doctype, response, operation)
         return response
 
     # -- reads ------------------------------------------------------------

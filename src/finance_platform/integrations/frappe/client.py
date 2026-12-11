@@ -21,6 +21,7 @@ boundary, and a subclass that sets `SUBMIT_OPERATION = None` has no submit path 
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from typing import Any, ClassVar, Mapping, Sequence
 from urllib.parse import quote, unquote
 
@@ -72,8 +73,17 @@ ROUTE_PARAMS: dict[str, frozenset[str]] = {
 }
 
 
-def resource_route(method: str, path: str) -> tuple[str, str] | None:
-    """What a Frappe resource path would do, or None if it is not one of the routes below.
+@dataclass(frozen=True)
+class ResourceRoute:
+    """What a Frappe resource path would do: the operation, the DocType, and the document it names."""
+
+    operation: str
+    doctype: str
+    name: str = ""
+
+
+def resource_route(method: str, path: str) -> ResourceRoute | None:
+    """Parse a Frappe resource path, or None if it is not one of the routes below.
 
     Parsed rather than pattern-matched, because a boundary that reads a path loosely is a boundary
     that can be walked out of: a percent-encoded segment is decoded first, and only the exact shapes
@@ -85,14 +95,14 @@ def resource_route(method: str, path: str) -> tuple[str, str] | None:
     if len(segments) >= 3 and segments[0] == "api" and segments[1] == "resource":
         if len(segments) == 3:
             if verb == "GET":
-                return "list", segments[2]
+                return ResourceRoute("list", segments[2])
             if verb == "POST":
-                return "create", segments[2]
+                return ResourceRoute("create", segments[2])
         elif len(segments) == 4:
             if verb == "GET":
-                return "get", segments[2]
+                return ResourceRoute("get", segments[2], segments[3])
             if verb == "PUT":
-                return "update", segments[2]
+                return ResourceRoute("update", segments[2], segments[3])
         return None
     if (
         len(segments) == 5
@@ -102,8 +112,20 @@ def resource_route(method: str, path: str) -> tuple[str, str] | None:
         and segments[4] == "count"
         and verb == "GET"
     ):
-        return "count", segments[3]
+        return ResourceRoute("count", segments[3])
     return None
+
+
+#: The platform operation each parsed route requires. This is the mapping both enforcing clients use
+#: at the request boundary, so a caller who reaches the sending method directly is authorized exactly
+#: as a typed call would be.
+ROUTE_AUTHORIZATION: dict[str, str] = {
+    "list": "read",
+    "get": "read",
+    "count": "read",
+    "create": "write",
+    "update": "write",
+}
 
 
 def _normalise_url(value: str) -> str:
@@ -214,6 +236,17 @@ class FrappeClient(HttpAdapter):
         if operation is None:
             return
         self._authorizer.authorize(operation)
+
+    def authorize_route(self, route: ResourceRoute) -> None:
+        """Authorize the platform operation a parsed route requires.
+
+        The typed methods authorize before they build a request, and the clients that enforce a
+        boundary call this at the request boundary as well, so a caller who reaches `request()`
+        directly is authorized exactly as a typed call is - including when the authorizer denies
+        everything. It is a second check of the same authority, never a weaker one.
+        """
+        kind = ROUTE_AUTHORIZATION[route.operation]
+        self._authorize(self.READ_OPERATION if kind == "read" else self.WRITE_OPERATION)
 
     # -- reads -----------------------------------------------------------
     def get_document(self, doctype: str, name: str) -> dict[str, Any]:
