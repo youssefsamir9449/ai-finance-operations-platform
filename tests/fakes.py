@@ -138,7 +138,8 @@ class FakeErpNextSite:
     precision_response: dict[str, Any] | None = None
     precision_status: int = 200
     precision_requests: list[dict[str, str]] = field(default_factory=list)
-    #: A server-side cap on how many rows one page may return, like a Site that limits the page.
+    #: Optional server-side list page caps, used to model real Sites with smaller limits.
+    purchase_invoice_page_cap: int | None = None
     gl_page_cap: int | None = None
     gl_requests: list[dict[str, Any]] = field(default_factory=list)
     gl_counts: list[int] = field(default_factory=list)
@@ -189,17 +190,26 @@ class FakeErpNextSite:
             # Frappe get_list defaults to the name column only. Do not make a list result
             # look like a full document or invent Company/docstatus values for a stored row.
             fields = json.loads(raw_fields) if raw_fields else ["name"]
-            rows = []
+            limit = int(request.url.params.get("limit_page_length", 20))
+            start_at = int(request.url.params.get("limit_start", 0))
+            if self.purchase_invoice_page_cap is not None:
+                limit = min(limit, self.purchase_invoice_page_cap)
+            matching = []
             for name, stored in self.documents.items():
                 document = dict(stored)
                 document.setdefault("name", name)
                 if self.omit_company_on_reads:
                     document.pop("company", None)
                 if self._matches(document, filters):
-                    if "*" in fields:
-                        rows.append(document)
-                    else:
-                        rows.append({field: document[field] for field in fields if field in document})
+                    matching.append(document)
+            page = matching[start_at : start_at + limit]
+            if "*" in fields:
+                rows = page
+            else:
+                rows = [
+                    {field: document[field] for field in fields if field in document}
+                    for document in page
+                ]
             return httpx.Response(200, json={"data": rows})
         if path == "/api/method/finance_platform.api.get_company_gl_precision":
             self.precision_requests.append(dict(request.url.params))
