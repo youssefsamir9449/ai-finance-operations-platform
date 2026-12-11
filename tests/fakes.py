@@ -87,14 +87,16 @@ class FakeEuron:
         return AgentRun(run_id=f"run-{len(self.calls)}", status=self.status, output=self.output)
 
 
-def precision_message(company: str, currency: str, **overrides: Any) -> dict[str, Any]:
+def precision_message(
+    company: str, currency: str, fieldname: str = "debit", **overrides: Any
+) -> dict[str, Any]:
     """The Site-side precision method's response, shaped as the platform's contract requires."""
     message: dict[str, Any] = {
         "company": company,
         "currency": currency,
         "field": {
             "doctype": "GL Entry",
-            "fieldname": "debit",
+            "fieldname": fieldname,
             "fieldtype": "Currency",
             "options": "Company:company:default_currency",
             "precision": None,
@@ -129,6 +131,8 @@ class FakeErpNextSite:
     #: The Site-side precision method's answer. `precision_overrides` patches the default message;
     #: `precision_response` replaces it entirely, for malformed-response cases.
     precision_overrides: dict[str, Any] = field(default_factory=dict)
+    #: Per-field overrides, keyed by "debit"/"credit", applied after the shared ones.
+    precision_field_overrides: dict[str, dict[str, Any]] = field(default_factory=dict)
     precision_response: dict[str, Any] | None = None
     precision_status: int = 200
     precision_requests: list[dict[str, str]] = field(default_factory=list)
@@ -177,11 +181,14 @@ class FakeErpNextSite:
                 return httpx.Response(self.precision_status, json={"exc_type": "PermissionError"})
             if self.precision_response is not None:
                 return httpx.Response(200, json={"message": self.precision_response})
+            field_name = request.url.params.get("field", "debit")
             message = precision_message(
                 request.url.params.get("company", ""),
                 request.url.params.get("currency", ""),
+                field_name,
             )
             message.update(self.precision_overrides)
+            message.update(self.precision_field_overrides.get(field_name, {}))
             return httpx.Response(200, json={"message": message})
         if path.startswith("/api/v2/doctype/") and path.endswith("/count"):
             doctype = path[len("/api/v2/doctype/") : -len("/count")]

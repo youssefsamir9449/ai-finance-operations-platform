@@ -21,6 +21,7 @@ from finance_platform.domain.precision import (
     PrecisionConfiguration,
     PrecisionUnavailable,
     resolve,
+    resolve_gl_entry_precision,
 )
 
 COMPANY = "Acme Trading LLC"
@@ -338,6 +339,7 @@ def config(**overrides) -> PrecisionConfiguration:
         currency="USD",
         field_doctype="GL Entry",
         field_name="debit",
+        field_type="Currency",
         field_options="Company:company:default_currency",
         field_precision=None,
         global_currency_precision_configured=False,
@@ -590,3 +592,143 @@ def test_the_company_currency_is_not_the_invoice_currency():
         )
     )
     assert precision.currency == "AED"
+
+
+# -- the amount-field metadata is validated, not just parsed -------------------------------------
+def amount_field(**overrides) -> dict:
+    field = {
+        "doctype": "GL Entry",
+        "fieldname": "debit",
+        "fieldtype": "Currency",
+        "options": "Company:company:default_currency",
+        "precision": None,
+    }
+    field.update(overrides)
+    return field
+
+
+def amount_config(fieldname: str, **overrides) -> PrecisionConfiguration:
+    values = {"field_name": fieldname}
+    values.update(overrides)
+    return config(**values)
+
+
+@pytest.mark.parametrize("fieldname", ["debit", "credit"])
+def test_the_requested_amount_field_is_accepted_with_its_own_metadata(fieldname):
+    parsed = PrecisionConfiguration.from_site_response(
+        site_message(field=amount_field(fieldname=fieldname)),
+        company=COMPANY,
+        currency="USD",
+        field_name=fieldname,
+    )
+    assert parsed.field_name == fieldname
+    assert parsed.field_type == "Currency"
+    assert parsed.field_options == "Company:company:default_currency"
+    assert parsed.field_precision is None
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"doctype": "Sales Invoice"},
+        {"doctype": "GL Entry " + "Child"},
+        {"doctype": ""},
+        {"doctype": None},
+        {"fieldname": "remarks"},
+        {"fieldname": "Debit"},
+        {"fieldname": ""},
+        {"fieldname": None},
+        {"fieldtype": "Float"},
+        {"fieldtype": "Data"},
+        {"fieldtype": "currency"},
+        {"fieldtype": ""},
+        {"fieldtype": None},
+        {"options": "currency"},
+        {"options": "Company:company:default_currency " + "x"},
+        {"options": "Currency"},
+        {"options": ""},
+        {"options": None},
+    ],
+)
+def test_amount_field_metadata_that_does_not_match_the_requested_field_is_refused(overrides):
+    with pytest.raises(PrecisionUnavailable):
+        PrecisionConfiguration.from_site_response(
+            site_message(field=amount_field(**overrides)),
+            company=COMPANY,
+            currency="USD",
+            field_name="debit",
+        )
+
+
+def test_debit_metadata_cannot_answer_a_credit_request():
+    with pytest.raises(PrecisionUnavailable) as exc:
+        PrecisionConfiguration.from_site_response(
+            site_message(field=amount_field()),
+            company=COMPANY,
+            currency="USD",
+            field_name="credit",
+        )
+    assert "credit" in str(exc.value)
+
+
+def test_credit_metadata_cannot_answer_a_debit_request():
+    with pytest.raises(PrecisionUnavailable) as exc:
+        PrecisionConfiguration.from_site_response(
+            site_message(field=amount_field(fieldname="credit")),
+            company=COMPANY,
+            currency="USD",
+            field_name="debit",
+        )
+    assert "debit" in str(exc.value)
+
+
+def test_metadata_without_an_explicit_precision_is_unset_not_defaulted():
+    field = amount_field()
+    field.pop("precision")
+    parsed = PrecisionConfiguration.from_site_response(
+        site_message(field=field), company=COMPANY, currency="USD"
+    )
+    assert parsed.field_precision is None
+
+
+def test_a_plausible_effective_answer_does_not_excuse_malformed_metadata():
+    """The effective answer agreeing with the metadata is not what makes the metadata acceptable."""
+    message = site_message(field=amount_field(options="Currency"))
+    assert message["effective_precision"] == 2
+    with pytest.raises(PrecisionUnavailable):
+        PrecisionConfiguration.from_site_response(message, company=COMPANY, currency="USD")
+
+
+# -- the two amount fields must agree on the effective precision ----------------------------------
+def test_both_amount_fields_resolving_to_the_same_precision_is_accepted():
+    precision = resolve_gl_entry_precision(amount_config("debit"), amount_config("credit"))
+    assert precision.decimals == 3
+    assert "both amount fields agree" in precision.source
+
+
+def test_a_site_whose_two_amount_fields_resolve_to_different_precisions_is_refused():
+    with pytest.raises(PrecisionUnavailable) as exc:
+        resolve_gl_entry_precision(
+            amount_config("debit"),
+            amount_config(
+                "credit",
+                field_precision=2,
+                effective_precision=2,
+                effective_number_format="",
+            ),
+        )
+    assert "GL Entry.debit" in str(exc.value) and "GL Entry.credit" in str(exc.value)
+
+
+def test_a_site_whose_two_amount_fields_report_different_currencies_is_refused():
+    with pytest.raises(PrecisionUnavailable):
+        resolve_gl_entry_precision(
+            amount_config("debit"), amount_config("credit", currency="AED")
+        )
+
+
+def test_a_site_whose_two_amount_fields_report_different_companies_is_refused():
+    with pytest.raises(PrecisionUnavailable):
+        resolve_gl_entry_precision(
+            amount_config("debit"), amount_config("credit", company="Acme Foods LLC")
+        )

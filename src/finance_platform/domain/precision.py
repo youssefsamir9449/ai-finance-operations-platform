@@ -63,6 +63,11 @@ PRECISION_METHOD = "finance_platform.api.get_company_gl_precision"
 #: The role the Site-side method requires. Never System Manager or Administrator.
 PRECISION_ROLE = "Finance Precision Reader"
 
+#: The GL Entry amount fields whose precision is resolved, and the DocField options that make them
+#: Company-currency amounts. Both are pinned metadata (erpnext/accounts/doctype/gl_entry/gl_entry.json).
+GL_ENTRY_AMOUNT_FIELDS: tuple[str, ...] = ("debit", "credit")
+COMPANY_CURRENCY_OPTIONS = "Company:company:default_currency"
+
 MAX_PRECISION = 9
 
 
@@ -150,6 +155,7 @@ class PrecisionConfiguration:
     currency: str
     field_doctype: str
     field_name: str
+    field_type: str
     field_options: str
     #: An explicit DocField `precision`, if the Site's metadata carries one.
     field_precision: int | None
@@ -165,7 +171,12 @@ class PrecisionConfiguration:
 
     @classmethod
     def from_site_response(
-        cls, message: Mapping[str, Any], *, company: str, currency: str
+        cls,
+        message: Mapping[str, Any],
+        *,
+        company: str,
+        currency: str,
+        field_name: str = "debit",
     ) -> "PrecisionConfiguration":
         """Parse the Site-side method's response strictly, or refuse.
 
@@ -173,6 +184,7 @@ class PrecisionConfiguration:
         currency other than the one asked for, or an unexpected envelope all fail closed. Nothing is
         defaulted, because a default here is a precision the platform invented.
         """
+        field_name_expected = field_name
         if not isinstance(message, Mapping):
             raise PrecisionUnavailable(
                 "the precision endpoint did not return an object, so the configuration cannot be read"
@@ -192,13 +204,31 @@ class PrecisionConfiguration:
         if not isinstance(field, Mapping):
             raise PrecisionUnavailable("the precision endpoint returned no GL Entry field metadata")
         field_doctype = _required_text(field, "doctype")
-        field_name = _required_text(field, "fieldname")
-        if field_doctype != "GL Entry" or field_name not in ("debit", "credit"):
+        reported_field_name = _required_text(field, "fieldname")
+        if field_doctype != "GL Entry":
             raise PrecisionUnavailable(
-                f"the precision endpoint resolved {field_doctype}.{field_name}, which is not a "
-                "GL Entry amount field"
+                f"the precision endpoint resolved {field_doctype}.{reported_field_name}, not a GL "
+                "Entry field"
             )
-        field_options = str(field.get("options") or "")
+        if reported_field_name != field_name_expected:
+            raise PrecisionUnavailable(
+                f"the precision endpoint answered for GL Entry.{reported_field_name} when GL Entry."
+                f"{field_name_expected} was asked for"
+            )
+        field_type = _required_text(field, "fieldtype")
+        if field_type != "Currency":
+            raise PrecisionUnavailable(
+                f"GL Entry.{reported_field_name} is reported as {field_type}, not a Currency field, "
+                "so its "
+                "precision does not describe an amount"
+            )
+        field_options = _required_text(field, "options")
+        if field_options != COMPANY_CURRENCY_OPTIONS:
+            raise PrecisionUnavailable(
+                f"GL Entry.{reported_field_name} is reported with options {field_options!r} instead "
+                "of "
+                f"{COMPANY_CURRENCY_OPTIONS!r}, so it is not a Company-currency amount"
+            )
         field_precision = _optional_int(field.get("precision"), "field.precision")
 
         override = message.get("global_currency_precision")
@@ -234,7 +264,8 @@ class PrecisionConfiguration:
             company=reported_company,
             currency=reported_currency,
             field_doctype=field_doctype,
-            field_name=field_name,
+            field_name=reported_field_name,
+            field_type=field_type,
             field_options=field_options,
             field_precision=field_precision,
             global_currency_precision_configured=configured,
@@ -304,6 +335,39 @@ def resolve(config: PrecisionConfiguration) -> CurrencyPrecision:
     )
 
 
+def resolve_gl_entry_precision(
+    debit: PrecisionConfiguration, credit: PrecisionConfiguration
+) -> CurrencyPrecision:
+    """Resolve both GL Entry amount fields and require them to agree.
+
+    Each field is resolved from its own validated metadata. The two answers must then be the same
+    precision: matching raw metadata does not prove matching effective precision, and silently
+    applying one field's answer to the other would hide a Site where the two disagree.
+    """
+    if (debit.company, debit.currency) != (credit.company, credit.currency):
+        raise PrecisionUnavailable(
+            "the debit and credit configurations are for different Companies or currencies"
+        )
+    debit_precision = resolve(debit)
+    credit_precision = resolve(credit)
+    if debit_precision.decimals != credit_precision.decimals:
+        raise PrecisionUnavailable(
+            f"GL Entry.debit resolves to {debit_precision.decimals} decimals "
+            f"({debit_precision.resolution}) but GL Entry.credit resolves to "
+            f"{credit_precision.decimals} ({credit_precision.resolution}); the platform will not "
+            "choose one for both"
+        )
+    return CurrencyPrecision(
+        currency=debit_precision.currency,
+        decimals=debit_precision.decimals,
+        number_format=debit_precision.number_format,
+        source=(
+            f"{debit_precision.source} and {credit_precision.source} (both amount fields agree)"
+        ),
+        resolution=debit_precision.resolution,
+    )
+
+
 def _required_text(source: Mapping[str, Any], key: str) -> str:
     value = source.get(key)
     if not isinstance(value, str) or not value.strip():
@@ -350,7 +414,9 @@ def _decimal(value: Any) -> Decimal:
 
 
 __all__ = [
+    "COMPANY_CURRENCY_OPTIONS",
     "CurrencyPrecision",
+    "GL_ENTRY_AMOUNT_FIELDS",
     "MAX_PRECISION",
     "NUMBER_FORMAT_PRECISION",
     "NUMBER_FORMAT_SETTING",
@@ -359,4 +425,5 @@ __all__ = [
     "PrecisionConfiguration",
     "PrecisionUnavailable",
     "resolve",
+    "resolve_gl_entry_precision",
 ]

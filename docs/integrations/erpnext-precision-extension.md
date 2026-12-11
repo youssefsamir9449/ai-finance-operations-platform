@@ -27,8 +27,12 @@ narrow role it needs for the documents it writes.
 ### Method
 
 ```
-GET /api/method/finance_platform.api.get_company_gl_precision?company=<Company>&currency=<code>
+GET /api/method/finance_platform.api.get_company_gl_precision?company=<Company>&currency=<code>&field=debit|credit
 ```
+
+- `field` names the GL Entry amount field the answer is about, `debit` or `credit`. The platform
+  asks once per field and requires `field` to match the metadata it returns; any other value is
+  rejected by both sides.
 
 - Authenticated API user only. **Guest is never allowed.**
 - Requires a dedicated role, `Finance Precision Reader`. Never System Manager, never Administrator.
@@ -37,9 +41,10 @@ GET /api/method/finance_platform.api.get_company_gl_precision?company=<Company>&
   arbitrary global defaults or `DefaultValue` records, and it rejects a request for a Company or
   currency the caller is not scoped to.
 - Reads the values internally with the framework's own helpers, and prefers calling
-  `get_field_precision()` itself for the GL Entry `debit`/`credit` DocField with the Company's
-  default currency, so the Site reports what the framework actually resolved rather than a
-  re-implementation of it.
+  `get_field_precision()` itself for the requested GL Entry `debit` or `credit` DocField with the
+  Company's default currency, so the Site reports what the framework actually resolved rather than
+  a re-implementation of it. The two fields are asked for separately, because each carries its own
+  metadata and a Site may have customized one of them.
 - Fails closed when any required value is unavailable.
 
 ### Response
@@ -73,7 +78,7 @@ Frappe wraps a whitelisted method's return value in `message`:
 | Key | Meaning |
 | --- | --- |
 | `company`, `currency` | What the answer is about. Must be the Company and currency that were asked for |
-| `field` | The GL Entry field whose precision was resolved, with its DocType metadata, including any explicit `precision` |
+| `field` | The GL Entry field whose precision was resolved, with its DocType metadata, including any explicit `precision`. `fieldname` must be the field that was asked for |
 | `global_currency_precision.configured` | Whether a global `currency_precision` default exists at all. A configured `0` is a real precision |
 | `global_currency_precision.value` | That value, or null when it is not configured |
 | `global_number_format` | The global `number_format` default the resolution would use |
@@ -89,12 +94,20 @@ Frappe wraps a whitelisted method's return value in `message`:
 `domain/precision.py` parses the response strictly and then **re-derives** the precision from those
 inputs using the pinned precedence (explicit DocField precision, then the global override, then the
 Currency format or the global format, then `NUMBER_FORMAT_MAP`). It then requires the Site's
-`effective_precision` to equal its own answer.
+`effective_precision` to equal its own answer. The debit and credit answers are resolved
+independently from their own metadata and are then required to agree, so a Site that resolves the
+two amount fields differently is refused rather than silently read at one of the two precisions.
 
 Any of the following fails closed, and the posting is not reported as verified:
 
 - a Company or currency other than the one requested;
 - a `field` that is not `GL Entry.debit` or `GL Entry.credit`;
+- a `field` block that is missing, whose `doctype` is not `GL Entry`, whose `fieldname` is not the
+  field that was asked for, whose `fieldtype` is not exactly `Currency`, or whose `options` is not
+  exactly `Company:company:default_currency`. A field whose precision describes something other
+  than a Company-currency amount cannot decide how a GL amount is read;
+- a `debit` and a `credit` answer that resolve to different precisions, different Companies or
+  different currencies. One field's answer is never applied to the other;
 - `configured` not a real boolean, or a configured override with no value, or a value with no
   override;
 - `use_number_format_from_currency` not a real boolean;

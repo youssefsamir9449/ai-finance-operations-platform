@@ -31,7 +31,7 @@ from finance_platform.domain.precision import (
     CurrencyPrecision,
     PrecisionConfiguration,
     PrecisionUnavailable,
-    resolve,
+    resolve_gl_entry_precision,
 )
 from finance_platform.integrations.base import (
     HttpAdapter,
@@ -352,27 +352,36 @@ class ErpNextClient(HttpAdapter):
             f"beyond that range ({name}); the count cannot be trusted"
         )
 
-
     def currency_precision(self, *, company: str, currency: str) -> CurrencyPrecision:
-        """The Company's monetary precision, from the Site's restricted precision method.
+        """The Company's monetary precision for both GL Entry amount fields.
 
         Standard Frappe REST cannot supply this: `DefaultValue` is a child table with no standalone
         read permission and `System Settings` is readable only by System Manager. The configuration
         therefore comes from a narrowly scoped Site-side method, and the platform re-derives the
         precision from the reported inputs and rejects any disagreement with what the Site resolved.
-        There is no fallback to reading `System Settings` or `DefaultValue` directly.
+
+        `debit` and `credit` are asked for separately and each is validated on its own metadata, then
+        their resolved precisions are required to agree. One field's answer is never applied to the
+        other, and there is no fallback to reading `System Settings` or `DefaultValue` directly.
         """
         code = (currency or "").strip().upper()
         if not company or not code:
             raise PrecisionUnavailable(
                 "the Company and its default currency are both required to resolve precision"
             )
+        debit = self._precision_configuration(company=company, currency=code, field_name="debit")
+        credit = self._precision_configuration(company=company, currency=code, field_name="credit")
+        return resolve_gl_entry_precision(debit, credit)
+
+    def _precision_configuration(
+        self, *, company: str, currency: str, field_name: str
+    ) -> PrecisionConfiguration:
         response = self.request(
             "GET",
             f"/api/method/{PRECISION_METHOD}",
-            params={"company": company, "currency": code},
+            params={"company": company, "currency": currency, "field": field_name},
             idempotent=True,
-            operation="read GL precision configuration",
+            operation=f"read GL precision configuration for {field_name}",
         )
         body = json_body(response, service=self.service, operation="currency_precision")
         if not isinstance(body, Mapping) or "message" not in body:
@@ -380,10 +389,12 @@ class ErpNextClient(HttpAdapter):
                 "the precision endpoint did not return a message envelope, so the configuration "
                 "cannot be read"
             )
-        config = PrecisionConfiguration.from_site_response(
-            body["message"], company=company, currency=code
+        return PrecisionConfiguration.from_site_response(
+            body["message"],
+            company=company,
+            currency=currency,
+            field_name=field_name,
         )
-        return resolve(config)
 
     # -- idempotent draft creation ---------------------------------------
     def ensure_draft(

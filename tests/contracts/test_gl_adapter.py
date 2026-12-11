@@ -17,7 +17,7 @@ from finance_platform.domain.gl import (
     expected_gl,
     verify_gl,
 )
-from finance_platform.domain.precision import CurrencyPrecision
+from finance_platform.domain.precision import CurrencyPrecision, PrecisionUnavailable
 from finance_platform.integrations.base import VerificationError
 from finance_platform.integrations.erpnext.client import (
     GLResponseMalformed,
@@ -555,7 +555,10 @@ def test_the_precision_endpoint_is_asked_for_the_company_and_its_currency():
     acts, site = build()
     req, payload, info, draft = submitted(acts, site)
     acts.verify_posting(req, payload, draft.document_name, info.approval_id)
-    assert site.precision_requests == [{"company": COMPANY, "currency": "USD"}]
+    assert site.precision_requests == [
+        {"company": COMPANY, "currency": "USD", "field": "debit"},
+        {"company": COMPANY, "currency": "USD", "field": "credit"},
+    ]
 
 
 def test_the_adapter_never_reads_system_settings_or_defaultvalue_directly():
@@ -687,3 +690,58 @@ def test_an_under_reported_count_with_a_valid_empty_probe_still_verifies():
 
     assert verification.verified is True, verification.detail
 
+
+# -- the two amount fields are resolved from their own metadata -----------------------------------
+def debit_metadata(**overrides) -> dict:
+    field = {
+        "doctype": "GL Entry",
+        "fieldname": "debit",
+        "fieldtype": "Currency",
+        "options": "Company:company:default_currency",
+        "precision": None,
+    }
+    field.update(overrides)
+    return field
+
+
+def test_a_site_that_answers_the_credit_field_with_debit_metadata_is_refused():
+    acts, site = build()
+    _req, _payload, _info, _draft = submitted(acts, site)
+    site.precision_field_overrides = {"credit": {"field": debit_metadata()}}
+
+    with pytest.raises(PrecisionUnavailable) as exc:
+        precision_for(site)
+    assert "credit" in str(exc.value)
+
+
+def test_a_site_whose_two_amount_fields_resolve_to_different_precisions_is_refused():
+    acts, site = build()
+    _req, _payload, _info, _draft = submitted(acts, site)
+    site.precision_field_overrides = {
+        "credit": {"field": debit_metadata(fieldname="credit", precision=4), "effective_precision": 4,
+                   "effective_number_format": ""}
+    }
+
+    with pytest.raises(PrecisionUnavailable) as exc:
+        precision_for(site)
+    assert "debit" in str(exc.value) and "credit" in str(exc.value)
+
+
+def test_a_site_whose_amount_field_is_not_a_company_currency_field_is_refused():
+    acts, site = build()
+    _req, _payload, _info, _draft = submitted(acts, site)
+    site.precision_field_overrides = {"debit": {"field": debit_metadata(options="currency")}}
+
+    with pytest.raises(PrecisionUnavailable) as exc:
+        precision_for(site)
+    assert "Company:company:default_currency" in str(exc.value)
+
+
+def test_a_site_whose_amount_field_is_not_a_currency_field_is_refused():
+    acts, site = build()
+    _req, _payload, _info, _draft = submitted(acts, site)
+    site.precision_field_overrides = {"debit": {"field": debit_metadata(fieldtype="Float")}}
+
+    with pytest.raises(PrecisionUnavailable) as exc:
+        precision_for(site)
+    assert "Float" in str(exc.value)
