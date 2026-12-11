@@ -1,0 +1,233 @@
+"""C11 and C12 on captured evidence: what a bundle can prove, and what it never can.
+
+The rule these tests exist to hold is that a gate does not close on a fixture. Every bundle here is a
+fixture, and the ones that verify completely come back `IMPLEMENTED_NOT_VERIFIED` rather than `CLOSED`,
+because verifying a file proves the verifier and not the Site.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from finance_platform.verification.site_evidence import (
+    BLOCKED,
+    CLOSED,
+    IMPLEMENTED_NOT_VERIFIED,
+    OPEN,
+    EvidenceError,
+    bundle_from_mapping,
+    load_bundle,
+    verify,
+    verify_c11,
+    verify_c12,
+)
+from tests.fakes import precision_message
+from tests.unit.test_gl import COMPANY, VOUCHER, correct_entries, financial
+
+CURRENCY = "USD"
+
+
+def bundle(**overrides) -> dict:
+    """A capture shaped like the one a run on a real Site would produce."""
+    values = {
+        "origin": "fixture",
+        "site_url": "https://staging.erp.example.test",
+        "frappe_version": "15.30.0",
+        "captured_at": "2026-12-11T21:00:00+00:00",
+        "capture_method": "platform.staging.collect-evidence C11/C12",
+        "company": COMPANY,
+        "currency": CURRENCY,
+        "voucher_type": "Purchase Invoice",
+        "voucher_no": VOUCHER,
+        "financial": financial(),
+        "precision": {
+            "debit": precision_message(COMPANY, CURRENCY, "debit"),
+            "credit": precision_message(COMPANY, CURRENCY, "credit"),
+        },
+        "gl_entries": correct_entries(),
+        "count_before": 3,
+        "count_after": 3,
+        "probe_row_found": False,
+    }
+    values.update(overrides)
+    return values
+
+
+def live(**overrides) -> dict:
+    return bundle(origin="live", **overrides)
+
+
+# -- the verifier works, and still refuses to close a gate on a fixture ----
+def test_a_complete_fixture_bundle_verifies_but_does_not_close_a_gate():
+    outcome = verify_c11(bundle_from_mapping(bundle()))
+    assert outcome.status == IMPLEMENTED_NOT_VERIFIED
+    # Every verification check passed; the only check that is not ok is the one that says where the
+    # bundle came from, which is exactly what keeps the gate open.
+    assert [check.name for check in outcome.checks if not check.ok] == ["origin:live"]
+    assert "fixture" in outcome.reason
+
+
+def test_a_complete_live_bundle_closes_c11():
+    outcome = verify_c11(bundle_from_mapping(live()))
+    assert outcome.status == CLOSED
+    assert outcome.closed is True
+
+
+def test_a_complete_live_bundle_closes_c12():
+    outcome = verify_c12(bundle_from_mapping(live()))
+    assert outcome.status == CLOSED
+
+
+def test_both_gates_are_reported_by_verify():
+    outcomes = verify(bundle_from_mapping(live()))
+    assert [outcome.gate for outcome in outcomes] == ["C11", "C12"]
+    assert all(outcome.status == CLOSED for outcome in outcomes)
+
+
+def test_a_gate_this_verifier_does_not_check_is_refused():
+    (outcome,) = verify(bundle_from_mapping(live()), gates=("A18",))
+    assert outcome.status == IMPLEMENTED_NOT_VERIFIED
+    assert "not a Site GL verification" in outcome.reason
+
+
+# -- a bundle that cannot answer is blocked, not passed ----------------
+def test_a_bundle_without_the_precision_answer_is_blocked():
+    raw = bundle()
+    del raw["precision"]
+    with pytest.raises(EvidenceError):
+        bundle_from_mapping(raw)
+
+
+def test_a_precision_answer_for_another_company_is_blocked():
+    raw = live(
+        precision={
+            "debit": precision_message("Another Company LLC", CURRENCY, "debit"),
+            "credit": precision_message("Another Company LLC", CURRENCY, "credit"),
+        }
+    )
+    assert verify_c11(bundle_from_mapping(raw)).status == BLOCKED
+
+
+def test_a_precision_answer_that_does_not_reproduce_is_open():
+    raw = live(
+        precision={
+            "debit": precision_message(COMPANY, CURRENCY, "debit", effective_precision=4),
+            "credit": precision_message(COMPANY, CURRENCY, "credit"),
+        }
+    )
+    outcome = verify_c12(bundle_from_mapping(raw))
+    assert outcome.status == OPEN
+    assert "precision:reproduced" in outcome.reason
+
+
+def test_a_bundle_with_no_gl_entries_is_refused():
+    raw = bundle(gl_entries=[])
+    with pytest.raises(EvidenceError):
+        bundle_from_mapping(raw)
+
+
+def test_a_bundle_that_does_not_say_whether_a_probe_row_was_found_is_refused():
+    raw = bundle()
+    del raw["probe_row_found"]
+    with pytest.raises(EvidenceError):
+        bundle_from_mapping(raw)
+
+
+def test_a_bundle_with_an_unknown_origin_is_refused():
+    with pytest.raises(EvidenceError):
+        bundle_from_mapping(bundle(origin="probably-real"))
+
+
+@pytest.mark.parametrize("field", ["site_url", "frappe_version", "captured_at", "capture_method"])
+def test_a_bundle_that_does_not_identify_its_capture_is_refused(field):
+    raw = bundle()
+    del raw[field]
+    with pytest.raises(EvidenceError):
+        bundle_from_mapping(raw)
+
+
+# -- C11: the ledger has to match the approved effect ------------------
+def test_a_gl_set_that_differs_from_the_expected_effect_is_open():
+    entries = correct_entries()
+    entries[1]["debit"] = 99.00
+    entries[1]["debit_in_account_currency"] = 99.00
+    outcome = verify_c11(bundle_from_mapping(live(gl_entries=entries)))
+    assert outcome.status == OPEN
+    assert "gl:matches" in outcome.reason
+
+
+def test_a_gl_row_from_another_company_is_open():
+    entries = correct_entries()
+    entries[2]["company"] = "Other Company LLC"
+    outcome = verify_c11(bundle_from_mapping(live(gl_entries=entries)))
+    assert outcome.status == OPEN
+
+
+def test_an_unsupported_document_is_blocked_not_closed():
+    raw = live(financial=financial(header={**financial()["header"], "is_return": "1"}))
+    outcome = verify_c11(bundle_from_mapping(raw))
+    assert outcome.status == BLOCKED
+    assert "unsupported" in outcome.reason.lower()
+
+
+# -- C12: precision and Company completeness ---------------------------
+def test_a_row_of_another_company_fails_the_company_check():
+    entries = correct_entries()
+    entries[0]["company"] = "Other Company LLC"
+    outcome = verify_c12(bundle_from_mapping(live(gl_entries=entries)))
+    assert outcome.status == OPEN
+    assert "company:every_row_attributed" in outcome.reason
+
+
+def test_a_count_that_moved_while_the_set_was_read_is_open():
+    outcome = verify_c12(bundle_from_mapping(live(count_before=3, count_after=4)))
+    assert outcome.status == OPEN
+    assert "count:stable" in outcome.reason
+
+
+def test_a_row_past_the_reported_count_is_open():
+    outcome = verify_c12(bundle_from_mapping(live(probe_row_found=True)))
+    assert outcome.status == OPEN
+    assert "count:complete" in outcome.reason
+
+
+def test_fewer_rows_than_the_reported_count_is_open():
+    outcome = verify_c12(bundle_from_mapping(live(count_after=4, count_before=4)))
+    assert outcome.status == OPEN
+    assert "count:complete" in outcome.reason
+
+
+# -- reading a bundle from disk ----------------------------------------
+def test_a_bundle_round_trips_through_a_file(tmp_path):
+    path = tmp_path / "c11-c12.json"
+    path.write_text(json.dumps(bundle()), encoding="utf-8")
+    assert verify_c11(load_bundle(path)).status == IMPLEMENTED_NOT_VERIFIED
+
+
+def test_a_file_that_is_not_a_bundle_is_refused(tmp_path):
+    path = tmp_path / "broken.json"
+    path.write_text("{not json", encoding="utf-8")
+    with pytest.raises(EvidenceError):
+        load_bundle(path)
+
+
+def test_a_missing_file_is_refused(tmp_path):
+    with pytest.raises(EvidenceError):
+        load_bundle(tmp_path / "absent.json")
+
+
+def test_the_outcome_serialises_with_its_checks():
+    payload = verify_c11(bundle_from_mapping(live())).as_dict()
+    assert payload["gate"] == "C11"
+    assert payload["status"] == CLOSED
+    assert {check["name"] for check in payload["checks"]} >= {"gl:matches", "precision:resolved"}
+
+
+def test_the_bundle_serialises_without_losing_the_capture_identity():
+    restored = bundle_from_mapping(bundle()).as_dict()
+    assert restored["site_url"] == "https://staging.erp.example.test"
+    assert restored["capture_method"].startswith("platform.staging")
+    assert Path(".").exists()
