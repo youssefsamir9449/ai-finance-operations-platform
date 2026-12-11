@@ -367,6 +367,7 @@ def test_an_unauthorized_gl_readback_issues_zero_requests():
         build_tool_scope(
             actor,
             run_id="run-gl",
+            site_base_url=reg.get("cust-a").site.base_url,
             customer_id="cust-a",
             site="acme.frappe.test",
             operations=(READ,),
@@ -456,6 +457,7 @@ def test_the_reviewer_principal_can_read_gl_and_the_preparer_cannot():
         build_tool_scope(
             actor,
             run_id="run-review",
+            site_base_url=reg.get("cust-a").site.base_url,
             customer_id="cust-a",
             site="acme.frappe.test",
             operations=(READ, GL),
