@@ -45,6 +45,7 @@ mocked Temporal connection is not a reachable cluster.
 | A16 | **Fail-closed readiness**: the default application probes the agency Site's DocTypes and Temporal connectivity, reports `not_probed` rather than a pass, and validates the Frappe envelope instead of trusting a 2xx | implemented, unit-tested with a deterministic probe; **no real Site or Temporal cluster has answered** |
 | A17 | **Per-customer credential resolution**: each customer's Site and OpenBao secret path come from that customer's binding, with no global customer credential and no fallback to another customer's or the agency's credential | implemented, unit-tested; **no OpenBao deployment has been read** |
 | A18 | **Agency integration user permission boundary**: the agency Frappe user must hold no Submit permission on financial documents, and the roles of both integration users must be inspected on the real Site | design-only; **no Site has been inspected** |
+| A19 | **A durable customer registry**: the production worker must read customer bindings from durable, tenant-isolated storage that can be updated while the worker runs. Until it exists the worker refuses to start outside local and CI | design-only; the `ClientRegistry` protocol is the extension point and no durable implementation exists |
 
 ### Gate A10 — what the availability assessment must contain
 

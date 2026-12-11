@@ -123,6 +123,9 @@ Two boundaries exist and are separate objects, not one object with a nullable cu
 | Point | What is checked | State |
 | --- | --- | --- |
 | Every Frappe client call | The platform operation the call performs, against the authorizer the client was composed with. The default authorizer is `DenyAll`, so an adapter built without an authorization dependency refuses before it builds a request | implemented, unit-tested |
+| The transport itself | An authorizer names the endpoint it is valid for (`transport_base_url`), and a client bound to it refuses to talk to any other URL. A bound client cannot be rebound to another authority, and the agency transport accepts only an agency boundary | implemented, unit-tested |
+| The agency transport's surface | Only the agency DocTypes are reachable through it, every Company-scoped write must name the agency's Company, and there is no submit operation at all | implemented, unit-tested |
+| Document reads | The object key is attributed to a customer at read time; another customer's key, a malformed key, a traversing key or bytes that do not match the receipt's digest are refused before extraction | implemented, unit-tested |
 | Workflow activity | The authenticated principal behind the request's assertion, verified by the platform's identity verifier, then that principal's scope minted for this customer, Site and process, then the specific operation | implemented, unit-tested against mocked transports |
 | Integration gateway | Customer → Site binding, legal entity, credential reference, run, operation allowlist for the actor kind, and the actor-operation policy re-checked on every call | implemented, unit-tested |
 | Approval store | Ownership, lifecycle, expiry, authenticated decision, single-use claim, compare-and-set on every transition | implemented, unit-tested (in-memory store only: Gate A12) |
@@ -130,6 +133,21 @@ Two boundaries exist and are separate objects, not one object with a nullable cu
 | Agency ERPNext adapter | The Company boundary before any request, the agency operation, and a transport with no submit operation at all | implemented, unit-tested |
 | Evidence and document reads | `evidence.read_document` for the principal that prepares, `erpnext.read_gl` for the principal that reviews | implemented, unit-tested |
 | Customer browser → ERPNext UI | **Not the platform.** ERPNext's own role permissions, `User Permission` scoping and document permission checks. This is the one path the gateway cannot see | out of scope by design |
+
+### Identity of the request and of the object
+
+Two things that used to be conventions are now checks:
+
+* **The request.** `APInvoiceRequest` refuses a document receipt that names a different customer or a
+  different process than the request itself. Two identities in one payload is one too many unless they
+  agree, and the refusal happens when the request is built, before any store read or adapter call.
+* **The object.** `storage.read_document` attributes a document key to a customer from the key itself
+  and refuses anything that is not exactly the shape `document_key` produces: another customer's key,
+  `..`, an empty segment, a backslash, a NUL byte, a leading slash or a different number of segments.
+  The bytes must then hash to the digest recorded on the receipt. Every store implementation goes
+  through that function, so a production store cannot be laxer than the in-memory one.
+
+Evidence chains are keyed by (customer, process), because a process id is not globally unique.
 
 ### Call sites reviewed, and the ones that stay outside this boundary
 
