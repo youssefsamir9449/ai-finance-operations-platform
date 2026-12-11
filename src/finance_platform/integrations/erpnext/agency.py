@@ -14,6 +14,11 @@ Three boundaries are enforced here rather than documented and hoped for:
   or `agency_erpnext.create_draft`) against an `AgencyAuthorizer` before it builds a request. The
   adapter is constructed with the agency's own Site, Company and internal actor, and binds that
   boundary onto its transport, so there is no second path that writes without it.
+* **The transport is one choke point.** `_AgencySiteClient.request()` is the only place a request is
+  sent, and it decides the route, the DocType, the Company filter, the parameters it accepts, the
+  Company on a written document and the Company on every returned record. It does not depend on who
+  is calling, so reaching the client directly grants nothing. `AgencySiteTransport` is the facade the
+  rest of the platform holds, and it has no `request` and no submit at all.
 * **Idempotency.** Every create goes through the durable `IdempotentWriter`: one stable key, one
   payload fingerprint, one stored remote reference. Query-before-create is kept as an adoption step,
   never as the guarantee.
@@ -27,8 +32,7 @@ when missing, never invented.
 
 from __future__ import annotations
 
-import threading
-from contextlib import contextmanager
+import json
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 from urllib.parse import unquote
@@ -40,7 +44,7 @@ from finance_platform.domain.idempotency import (
     WriteResult,
 )
 from finance_platform.integrations.base import PermanentError
-from finance_platform.integrations.frappe.client import FrappeClient, _normalise_url
+from finance_platform.integrations.frappe.client import FrappeClient, _json, _normalise_url
 from finance_platform.security.authorization import (
     AgencyAuthorizer,
     AgencyContext,
@@ -95,17 +99,13 @@ AGENCY_COMPANY_SCOPED_DOCTYPES: frozenset[str] = frozenset(
 )
 
 
-class AgencySiteTransport(FrappeClient):
-    """The agency Site's transport: drafts and reads only, on the agency's own DocTypes.
+class _AgencySiteClient(FrappeClient):
+    """The one object that may send a request for the agency Site. Private to this module.
 
-    Three things are structural here rather than left to the typed adapter above it:
-
-    * `SUBMIT_OPERATION = None`, so submission raises `UnsupportedOperation` from the transport
-      itself instead of depending on a permission that a different credential could grant;
-    * `ALLOWED_DOCTYPES`, so a generic call cannot reach any DocType the agency operations do not
-      use;
-    * the Company check, so a generic create or update of a Company-scoped record cannot name another
-      Company even if it never passes through `AgencyErpNext`.
+    The Company, DocType and route rules are enforced here, in `request()` - the single point every
+    call passes through, whether it came from a typed method or from a caller who reached this object
+    directly. Nothing about that enforcement depends on who is calling, on a flag, or on a naming
+    convention: a request either satisfies the boundary or it is refused before it is sent.
     """
 
     service = "agency_frappe"
@@ -116,43 +116,37 @@ class AgencySiteTransport(FrappeClient):
     ALLOWED_DOCTYPES = AGENCY_REQUIRED_DOCTYPES
     COMPANY_SCOPED_DOCTYPES = AGENCY_COMPANY_SCOPED_DOCTYPES
 
-    def __init__(self, *args: Any, **kw: Any) -> None:
-        #: How deep *this thread* is inside one of the transport's own validated methods. `request()`
-        #: refuses a call that is not inside one, so those methods are the only way to send anything.
-        #: It is thread-local on purpose: a shared counter would let one thread's typed read open the
-        #: raw path for another thread's direct call.
-        self._scope = threading.local()
-        super().__init__(*args, **kw)
-
-    @contextmanager
-    def _scoped_call(self, operation: str):  # type: ignore[no-untyped-def]
-        """Mark a call as coming from a method that has already enforced DocType and Company."""
-        depth = getattr(self._scope, "depth", 0)
-        self._scope.depth = depth + 1
-        try:
-            yield
-        finally:
-            self._scope.depth = depth
+    #: The only query parameters each route may carry. Anything else - `or_filters`, a second filter
+    #: dialect, a field list on a single read - is refused rather than forwarded to the Site, because
+    #: a parameter the boundary does not understand is a parameter it cannot reason about.
+    ALLOWED_PARAMS: dict[str, frozenset[str]] = {
+        "list": frozenset({"filters", "fields", "limit_page_length", "limit_start", "order_by"}),
+        "count": frozenset({"filters"}),
+        "get": frozenset(),
+        "create": frozenset(),
+        "update": frozenset(),
+    }
 
     @property
     def company(self) -> str:
-        """The Company this transport may write for, from the authority it was composed with."""
+        """The Company this client may act for, from the authority it was composed with."""
         return str(getattr(self._authorizer, "company", "") or "")
 
     def ensure_authorizer(self, authorizer, *, allow_same_authority: bool = True) -> None:  # type: ignore[no-untyped-def]
-        """Only an agency boundary may drive the agency Site's transport.
+        """Only an agency boundary may drive the agency Site's client.
 
         `DenyAllAuthorizer` is allowed because it is the unbound state: it authorizes nothing, so
-        binding it cannot widen what this transport may do.
+        binding it cannot widen what this client may do.
         """
         if not isinstance(authorizer, (AgencyAuthorizer, DenyAllAuthorizer)):
             raise AgencyRequestRefused(
                 "bind authorizer",
-                "this transport belongs to the agency Site; a non-agency authorization boundary "
+                "this client belongs to the agency Site; a non-agency authorization boundary "
                 "cannot be bound to it",
             )
         super().ensure_authorizer(authorizer, allow_same_authority=allow_same_authority)
 
+    # -- the boundary, at the one point every request passes --------------
     def _check_doctype(self, doctype: str, operation: str) -> None:
         if doctype not in self.ALLOWED_DOCTYPES:
             raise AgencyRequestRefused(
@@ -160,105 +154,40 @@ class AgencySiteTransport(FrappeClient):
                 f"{doctype!r} is not one of the agency DocTypes this transport may touch",
             )
 
-    def _check_company(self, doctype: str, document: Mapping[str, Any], operation: str) -> None:
-        if doctype not in self.COMPANY_SCOPED_DOCTYPES:
-            return
-        company = self.company
-        if not company:
-            raise AgencyRequestRefused(
-                operation,
-                "this transport has no agency Company bound to it, so a Company-scoped record "
-                "cannot be written",
-            )
-        supplied = str(document.get("company") or "").strip()
-        if supplied != company:
-            raise AgencyRequestRefused(
-                operation,
-                f"a {doctype} written through the agency transport must belong to the agency's "
-                f"Company {company!r}, not {supplied or 'no Company'!r}",
-            )
-
-    # -- the raw HTTP path ------------------------------------------------
-    def _permitted_path(self, path: str) -> bool:
-        """Whether a raw path is one of the agency transport's own routes.
-
-        This is the lowest gate: whatever a caller does - a typed method, an inherited generic one,
-        or `request()` directly - the only URLs this transport will send are its own DocType routes
-        and the v2 count route. A path for another DocType, an arbitrary `/api/method/...` RPC or the
-        v1 submit RPC is refused here, before any request is built.
-        """
+    def _route(self, method: str, path: str) -> tuple[str, str]:
+        """What this request would do, or a refusal. The path is parsed, never pattern-matched loosely."""
+        verb = str(method or "").upper()
         cleaned = unquote(path or "").strip()
         segments = [segment for segment in cleaned.split("/") if segment]
         if len(segments) >= 3 and segments[0] == "api" and segments[1] == "resource":
-            return segments[2] in self.ALLOWED_DOCTYPES and len(segments) <= 4
+            if len(segments) == 3:
+                if verb == "GET":
+                    return "list", segments[2]
+                if verb == "POST":
+                    return "create", segments[2]
+            elif len(segments) == 4:
+                if verb == "GET":
+                    return "get", segments[2]
+                if verb == "PUT":
+                    return "update", segments[2]
+            raise AgencyRequestRefused(
+                f"{verb} {path}",
+                "the agency transport only reads, creates and updates the agency DocTypes",
+            )
         if (
             len(segments) == 5
             and segments[0] == "api"
             and segments[1] == "v2"
             and segments[2] == "doctype"
             and segments[4] == "count"
+            and verb == "GET"
         ):
-            return segments[3] in self.ALLOWED_DOCTYPES
-        return False
-
-    def request(self, method, path, **kw):  # type: ignore[no-untyped-def]
-        """The lowest gate, and a closed one.
-
-        A path outside the agency DocTypes is refused, and so is any call that is not being made by
-        one of this transport's own methods. Those methods are where the DocType, the Company and the
-        read scoping are enforced; a raw `request()` would skip all three, so there is no raw path at
-        all. This is deliberately narrower than "allowed routes": an allowed route reached directly
-        would still be an unfiltered list or a write to another Company.
-        """
-        if not self._permitted_path(path):
-            raise AgencyRequestRefused(
-                f"{method} {path}",
-                "this transport only reaches the agency DocTypes it is composed for",
-            )
-        if getattr(self._scope, "depth", 0) == 0:
-            raise AgencyRequestRefused(
-                f"{method} {path}",
-                "the agency transport has no raw request path: reads and writes go through its own "
-                "methods, which enforce the DocType, the Company and the read scoping",
-            )
-        return super().request(method, path, **kw)
-
-    # -- reads ------------------------------------------------------------
-    def get_document(self, doctype: str, name: str) -> dict[str, Any]:
-        self._check_doctype(doctype, f"get {doctype}")
-        with self._scoped_call(f"get {doctype}"):
-            document = super().get_document(doctype, name)
-        self._check_record_company(doctype, document, f"get {doctype}")
-        return document
-
-    def find_documents(self, doctype, filters, *, fields=None, **kw):  # type: ignore[no-untyped-def]
-        self._check_doctype(doctype, f"list {doctype}")
-        scoped_filters = list(filters or [])
-        requested_fields = list(fields) if fields else None
-        if doctype in self.COMPANY_SCOPED_DOCTYPES:
-            scoped_filters = self._scoped_filters(scoped_filters, f"list {doctype}")
-            if requested_fields is not None and "company" not in requested_fields:
-                # The field is fetched so the answer can be attributed, and removed again below, so
-                # a caller that did not ask for it does not receive it.
-                requested_fields = [*requested_fields, "company"]
-        with self._scoped_call(f"list {doctype}"):
-            rows = super().find_documents(
-                doctype, scoped_filters, fields=requested_fields, **kw
-            )
-        if doctype in self.COMPANY_SCOPED_DOCTYPES:
-            for row in rows:
-                self._check_record_company(doctype, row, f"list {doctype}")
-            if fields is not None and "company" not in fields:
-                rows = [{k: v for k, v in row.items() if k != "company"} for row in rows]
-        return rows
-
-    def count_documents(self, doctype: str, filters) -> int:  # type: ignore[no-untyped-def]
-        self._check_doctype(doctype, f"count {doctype}")
-        scoped = list(filters or [])
-        if doctype in self.COMPANY_SCOPED_DOCTYPES:
-            scoped = self._scoped_filters(scoped, f"count {doctype}")
-        with self._scoped_call(f"count {doctype}"):
-            return super().count_documents(doctype, scoped)
+            return "count", segments[3]
+        raise AgencyRequestRefused(
+            f"{verb} {path}",
+            "the agency transport reaches only the agency DocTypes' resource routes and their v2 "
+            "count: no RPC, no submit route, and no other DocType",
+        )
 
     def _scoped_filters(self, filters, operation: str):  # type: ignore[no-untyped-def]
         """The caller's filters plus the agency Company, never a caller's Company.
@@ -271,7 +200,8 @@ class AgencySiteTransport(FrappeClient):
             raise AgencyRequestRefused(
                 operation, "this transport has no agency Company bound to it"
             )
-        for condition in filters:
+        conditions = list(filters or [])
+        for condition in conditions:
             if not isinstance(condition, (list, tuple)) or len(condition) < 3:
                 raise AgencyRequestRefused(operation, f"{condition!r} is not a filter condition")
             fieldname, operator, value = condition[0], condition[1], condition[2]
@@ -283,9 +213,27 @@ class AgencySiteTransport(FrappeClient):
                     f"a Company filter of {value!r} ({operator}) would read beyond the agency's "
                     f"Company {company!r}",
                 )
-        if any(str(condition[0]) == "company" for condition in filters):
-            return filters
-        return [*filters, ["company", "=", company]]
+        if any(str(condition[0]) == "company" for condition in conditions):
+            return conditions
+        return [*conditions, ["company", "=", company]]
+
+    def _check_written_company(self, doctype: str, document, operation: str) -> None:  # type: ignore[no-untyped-def]
+        if doctype not in self.COMPANY_SCOPED_DOCTYPES:
+            return
+        company = self.company
+        if not company:
+            raise AgencyRequestRefused(
+                operation,
+                "this transport has no agency Company bound to it, so a Company-scoped record "
+                "cannot be written",
+            )
+        supplied = str((document or {}).get("company") or "").strip()
+        if supplied != company:
+            raise AgencyRequestRefused(
+                operation,
+                f"a {doctype} written through the agency transport must belong to the agency's "
+                f"Company {company!r}, not {supplied or 'no Company'!r}",
+            )
 
     def _check_record_company(self, doctype: str, document, operation: str) -> None:  # type: ignore[no-untyped-def]
         if doctype not in self.COMPANY_SCOPED_DOCTYPES:
@@ -303,29 +251,174 @@ class AgencySiteTransport(FrappeClient):
                 f"Company {company!r}, not {supplied or 'no Company'!r}",
             )
 
+    def _check_answer(self, route: str, doctype: str, response, operation: str) -> None:  # type: ignore[no-untyped-def]
+        """A filter is what was asked for; the answer is what was received. Check the answer."""
+        if doctype not in self.COMPANY_SCOPED_DOCTYPES:
+            return
+        try:
+            body = response.json()
+        except ValueError:
+            # Not JSON: the typed method's envelope validation refuses it, so there is no row to
+            # attribute here and nothing is returned to a caller.
+            return
+        data = body.get("data") if isinstance(body, Mapping) else None
+        if route == "get":
+            self._check_record_company(doctype, data, operation)
+            return
+        if route == "list" and isinstance(data, list):
+            for row in data:
+                self._check_record_company(doctype, row, operation)
 
+    def request(self, method, path, *, params=None, json=None, **kw):  # type: ignore[no-untyped-def]
+        """Send one request for the agency Site, or refuse it.
+
+        This is the choke point, and it is the whole boundary: the route, the DocType, the Company
+        filter, the fields needed to attribute the answer, the Company on a written document and the
+        Company on every returned record are all decided here, before and after the single call to
+        the framework's client. There is no flag to set and no window to open, so reaching this
+        method directly grants nothing that the typed methods do not.
+        """
+        route, doctype = self._route(method, path)
+        operation = f"{route} {doctype}"
+        self._check_doctype(doctype, operation)
+        scoped_params = dict(params or {})
+        unknown = set(scoped_params) - self.ALLOWED_PARAMS[route]
+        if unknown:
+            raise AgencyRequestRefused(
+                operation,
+                f"the agency transport does not send {sorted(unknown)}: a parameter it does not "
+                "understand is one it cannot keep inside the agency's Company",
+            )
+        scoped = doctype in self.COMPANY_SCOPED_DOCTYPES
+        if scoped:
+            if not self.company:
+                raise AgencyRequestRefused(
+                    operation, "this transport has no agency Company bound to it"
+                )
+            if route in {"list", "count"}:
+                filters = _load_json_param(scoped_params.get("filters"), "filters", operation)
+                scoped_params["filters"] = _json(self._scoped_filters(filters, operation))
+                if route == "list":
+                    fields = _load_json_param(scoped_params.get("fields"), "fields", operation)
+                    if fields is not None and "company" not in fields:
+                        scoped_params["fields"] = _json([*fields, "company"])
+            elif route == "create":
+                self._check_written_company(doctype, json, operation)
+            elif route == "update":
+                # A field the update does not carry is a field it does not change, so an update that
+                # leaves `company` out cannot move the record. One that names it must name ours.
+                if isinstance(json, Mapping) and "company" in json:
+                    self._check_written_company(doctype, json, operation)
+        response = super().request(
+            method, path, params=scoped_params or None, json=json, **kw
+        )
+        if scoped and route in {"get", "list"}:
+            self._check_answer(route, doctype, response, operation)
+        return response
+
+    # -- reads ------------------------------------------------------------
+    def find_documents(self, doctype, filters, *, fields=None, **kw):  # type: ignore[no-untyped-def]
+        """A list read. The Company filter is added by `request()`; the field is not the caller's."""
+        rows = super().find_documents(doctype, filters, fields=fields, **kw)
+        if doctype in self.COMPANY_SCOPED_DOCTYPES and fields is not None and "company" not in fields:
+            # `request()` added `company` so each row could be attributed; a caller that did not ask
+            # for it does not receive it.
+            rows = [{k: v for k, v in row.items() if k != "company"} for row in rows]
+        return rows
+
+
+class AgencySiteTransport:
+    """The agency Site transport, as the rest of the platform holds it.
+
+    It is a facade over one private client, and its supported API is only the validated operations:
+    there is no `request`, no submit and no way to open a privileged window on it. The boundary
+    itself lives in the client's `request()`, so a caller who reaches that client anyway still gets
+    the Company filter, the record check and the route check - there is nothing to skip.
+
+    What this cannot do is stop code that deliberately reaches into another object's internals: in one
+    Python process, `HttpAdapter.request` or the underlying `httpx.Client` can be reached by
+    reflection, and no naming convention changes that. The boundary that holds outside this process is
+    the agency Site credential's own role permissions (Gate A18) and the network policy in front of
+    it, which is why neither is treated as optional.
+    """
+
+    service = "agency_frappe"
+    READ_OPERATION = AGENCY_READ_OPERATION
+    WRITE_OPERATION = AGENCY_WRITE_OPERATION
+    GL_READ_OPERATION = AGENCY_READ_OPERATION
+    SUBMIT_OPERATION = None
+    ALLOWED_DOCTYPES = AGENCY_REQUIRED_DOCTYPES
+    COMPANY_SCOPED_DOCTYPES = AGENCY_COMPANY_SCOPED_DOCTYPES
+
+    def __init__(self, *args: Any, **kw: Any) -> None:
+        self.__site = _AgencySiteClient(*args, **kw)
+
+    # -- what a holder may see -------------------------------------------
+    @property
+    def base_url(self) -> str:
+        return self.__site.base_url
+
+    @property
+    def authorizer(self):  # type: ignore[no-untyped-def]
+        return self.__site.authorizer
+
+    @property
+    def boundary(self):  # type: ignore[no-untyped-def]
+        return self.__site.boundary
+
+    @property
+    def company(self) -> str:
+        return self.__site.company
+
+    def ensure_authorizer(self, authorizer, *, allow_same_authority: bool = True) -> None:  # type: ignore[no-untyped-def]
+        self.__site.ensure_authorizer(authorizer, allow_same_authority=allow_same_authority)
+
+    def bind_authorizer(self, authorizer) -> None:  # type: ignore[no-untyped-def]
+        self.__site.bind_authorizer(authorizer)
+
+    def close(self) -> None:
+        self.__site.close()
+
+    # -- the operations it exists for ------------------------------------
+    def get_document(self, doctype: str, name: str) -> dict[str, Any]:
+        return self.__site.get_document(doctype, name)
+
+    def find_documents(self, doctype, filters, *, fields=None, **kw):  # type: ignore[no-untyped-def]
+        return self.__site.find_documents(doctype, filters, fields=fields, **kw)
+
+    def count_documents(self, doctype: str, filters) -> int:  # type: ignore[no-untyped-def]
+        return self.__site.count_documents(doctype, filters)
 
     def create_document(self, doctype: str, document) -> dict[str, Any]:  # type: ignore[no-untyped-def]
-        self._check_doctype(doctype, f"create {doctype}")
-        self._check_company(doctype, document, f"create {doctype}")
-        with self._scoped_call(f"create {doctype}"):
-            return super().create_document(doctype, document)
+        return self.__site.create_document(doctype, document)
 
     def update_document(self, doctype: str, name: str, document) -> dict[str, Any]:  # type: ignore[no-untyped-def]
-        self._check_doctype(doctype, f"update {doctype}")
-        self._check_company(doctype, document, f"update {doctype}")
-        with self._scoped_call(f"update {doctype}"):
-            return super().update_document(doctype, name, document)
+        return self.__site.update_document(doctype, name, document)
 
     def doctype_available(self, doctype: str) -> bool:
-        """The readiness probe, on the agency DocTypes only.
+        return self.__site.doctype_available(doctype)
 
-        It is a metadata probe: one name column, nothing written, and no row returned to a caller. It
-        is wrapped in the same scope as the typed reads so that it is the only other way to send.
-        """
-        self._check_doctype(doctype, f"probe {doctype}")
-        with self._scoped_call(f"probe {doctype}"):
-            return super().doctype_available(doctype)
+    def supports_field(self, doctype: str, fieldname: str) -> bool:
+        return self.__site.supports_field(doctype, fieldname)
+
+
+def _load_json_param(raw, label: str, operation: str):  # type: ignore[no-untyped-def]
+    """A JSON-encoded list parameter, or a refusal. A shape the boundary cannot read is not sent."""
+    if raw is None:
+        return None
+    value = raw
+    if isinstance(raw, str):
+        try:
+            value = json.loads(raw)
+        except ValueError as exc:
+            raise AgencyRequestRefused(
+                operation, f"the {label} parameter is not valid JSON: {exc}"
+            ) from exc
+    if not isinstance(value, (list, tuple)):
+        raise AgencyRequestRefused(
+            operation, f"the {label} parameter must be a list, not {type(value).__name__}"
+        )
+    return list(value)
 
 
 @dataclass(frozen=True)
