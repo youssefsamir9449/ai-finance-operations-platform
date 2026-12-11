@@ -6,7 +6,7 @@ on:
   push:
     branches: [main, foundation, "fix/**"]
   pull_request:
-    branches: [main, foundation]
+    branches: [main, foundation, "fix/**"]
 
 permissions:
   contents: read
