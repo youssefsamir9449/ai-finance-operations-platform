@@ -15,6 +15,7 @@ from typing import Any
 import httpx
 import pytest
 
+from finance_platform.integrations.base import MalformedResponse
 from finance_platform.integrations.erpnext.client import (
     CUSTOMER_DOCTYPE_POLICY,
     ERP_ROUTE_PARAMS,
@@ -1061,7 +1062,7 @@ def test_company_scoped_empty_list_is_valid_and_keeps_safe_projection(typed):
 def test_customer_list_boundary_refuses_a_malformed_company_list_envelope():
     fake = site()
     _override_json_response(fake, "GET", "/api/resource/Purchase Invoice", {"data": {"name": "PI-1"}})
-    with pytest.raises(Exception):
+    with pytest.raises(MalformedResponse):
         client(fake, ScopedAuthorizer((READ,))).request(
             "GET", "/api/resource/Purchase Invoice", params={"filters": "[]"}
         )
