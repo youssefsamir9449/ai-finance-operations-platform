@@ -136,11 +136,23 @@ class FuorixClient(HttpAdapter):
         self._store_tokens(json_body(response, service=self.service, operation="refresh"))
         return True
 
+    def _clear_tokens(self) -> None:
+        """Drop every credential before a fresh login, so a failure cannot leave one in use."""
+        self._access_token = None
+        self._refresh_token = None
+        self._access_expires_at = None
+
+    def _fresh_login(self) -> None:
+        """Log in from scratch. Raises AuthenticationError when the account is refused."""
+        self._clear_tokens()
+        self.login()
+
     def _reauth(self) -> bool:
         """One re-authentication attempt after a 401: refresh first, then a fresh login.
 
         Re-entrant calls (a 401 on the refresh or login call itself) return False so a rejected
-        credential fails closed instead of looping.
+        credential fails closed instead of looping. A transient or permission failure is never
+        turned into a login attempt: only an AuthenticationError moves to the fallback.
         """
         if self._reauthenticating:
             return False
@@ -151,10 +163,8 @@ class FuorixClient(HttpAdapter):
                     return True
             except AuthenticationError:
                 log.info("refresh token rejected; falling back to a fresh login")
-            self._access_token = None
-            self._refresh_token = None
             try:
-                self.login()
+                self._fresh_login()
             except AuthenticationError:
                 return False
             return True
@@ -162,13 +172,24 @@ class FuorixClient(HttpAdapter):
             self._reauthenticating = False
 
     def _ensure_token(self) -> None:
+        """Ensure a usable access token before a call.
+
+        Proactive and reactive recovery behave the same way: refresh if a refresh token exists,
+        fall back to a fresh login when it is absent or rejected, and fail closed if login fails.
+        A transient failure from the refresh endpoint propagates unchanged, so it keeps its retry
+        and error semantics instead of being mistaken for a dead credential.
+        """
         if not self._access_token:
-            self.login()
+            self._fresh_login()
             return
         expires = self._access_expires_at
         if expires is not None and self._clock() >= expires - REFRESH_SKEW:
-            if not self.refresh():
-                self.login()
+            try:
+                if self.refresh():
+                    return
+            except AuthenticationError:
+                log.info("refresh token rejected during proactive renewal; logging in again")
+            self._fresh_login()
 
     def request(self, *args: Any, **kwargs: Any) -> Any:  # type: ignore[override]
         self._ensure_token()

@@ -106,7 +106,10 @@ class HttpAdapter:
     def _reauth(self) -> bool:
         """Refresh credentials after a 401. Returns True when a retry should be attempted.
 
-        Base adapters have nothing to refresh. Adapters that hold a session override this.
+        Base adapters have nothing to refresh. Adapters that hold a session override this. A 401
+        means the request was rejected before it was processed, so replaying it once after a
+        successful re-authentication cannot double-execute the operation; it is deliberately not
+        gated on the idempotent flag, unlike retries for transient failures.
         """
         return False
 
@@ -124,18 +127,21 @@ class HttpAdapter:
         allow_reauth: bool = True,
     ) -> httpx.Response:
         operation = operation or f"{method.upper()} {path}"
-        merged = {
-            **self._default_headers(),
-            **correlation_headers(),
-            **dict(headers or {}),
-        }
         attempt = 1
         reauthenticated = False
         while True:
             error: ExternalServiceError
+            # Headers are rebuilt on every attempt. An adapter that re-authenticates mid-call
+            # updates its own credentials, so a retry must carry the token the adapter holds
+            # *now*, not the one it held when the call started.
+            attempt_headers = {
+                **self._default_headers(),
+                **correlation_headers(),
+                **dict(headers or {}),
+            }
             try:
                 response = self._client.request(
-                    method, path, params=params, json=json, headers=merged
+                    method, path, params=params, json=json, headers=attempt_headers
                 )
             except httpx.TimeoutException:
                 error = TransientError(self.service, operation, "request timed out")

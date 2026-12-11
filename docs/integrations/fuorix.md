@@ -32,19 +32,33 @@ the platform alone, never an employee's account and never an administrator:
 
 ### Token lifecycle, as implemented
 
-1. On the first call the client logs in with the service account (`POST /api/v1/auth/login`).
-2. It reads the access token's `exp` claim (without verifying the signature — this is only used to
-   schedule a refresh) and refreshes when the token is within 30 seconds of expiry
+1. **First call.** The client logs in with the service account (`POST /api/v1/auth/login`) and keeps
+   the access token and refresh token in memory only.
+2. **Proactive refresh.** It reads the access token's `exp` claim (without verifying the signature —
+   this only schedules a refresh) and, when the token is within 30 seconds of expiry, renews it
    (`POST /api/v1/auth/refresh` with `refresh_token`).
-3. A `401` on any call triggers **exactly one** re-authentication: refresh first, then a fresh login
-   if the refresh token is no longer accepted. The original call is then retried once.
-4. A `403` is a permission the service account does not hold. It is refused immediately and never
-   retried, because retrying cannot grant a permission.
-5. If the account is revoked or the password is wrong, login fails and the client raises
-   `AuthenticationError` without looping (a re-entrant re-auth attempt is refused).
+3. **Proactive fallback.** If there is no refresh token, or the refresh endpoint rejects it, the
+   client does a fresh login. If that login fails, it raises `AuthenticationError`; it never
+   continues with a token it knows is expired.
+4. **Reactive recovery.** A `401` on any call triggers exactly one re-authentication — refresh
+   first, fresh login if the refresh is rejected — and then the original call is retried once, with
+   the credentials the adapter holds at that moment. The base `HttpAdapter` rebuilds request
+   headers on every attempt for exactly this reason: a retry must never carry the token that was
+   just rejected.
+5. **Permission failures.** A `403` is a permission the service account does not hold. It is
+   refused immediately, classified as `ForbiddenError`, and never triggers a credential refresh or a
+   retry, because retrying cannot grant a permission.
+6. **Revoked account.** If login is refused, the client raises `AuthenticationError` and stops. A
+   re-entrant re-authentication attempt is refused, so a rejected credential cannot loop.
+7. **Transient failures stay transient.** A timeout or `5xx` from the refresh endpoint keeps its
+   normal retry and error semantics; it is never mistaken for a dead credential and never turns into
+   a login attempt.
+8. **Credentials are never logged.** Neither the password nor either token appears in a log record or
+   an error message; login and refresh calls opt out of the re-authentication path themselves.
 
 This behaviour lives in `integrations/fuorix/client.py` and `integrations/base.py` (the
-`_reauth()` hook). Configuration, adapter and this document describe the same mechanism.
+`_reauth()` hook and per-attempt header rebuild). Configuration, adapter and this document describe
+the same mechanism.
 
 ## What was verified in the source
 
@@ -100,9 +114,27 @@ anything, and never touches users, roles, teams or the credentials vault.
 - **No live instance** was exercised. Every Fuorix call in the tests is served by a mocked
   transport (`tests/contracts/test_fuorix_adapter.py`).
 
+## Mock-tested vs needing a live instance
+
+| Behaviour | State |
+| --- | --- |
+| Service-account login and token storage | mock-tested |
+| Proactive refresh from `exp`, including a rejected refresh falling back to login | mock-tested |
+| Reactive `401` recovery: one refresh, retry with the refreshed token, no extra login | mock-tested |
+| Stale refresh token: fallback login, retry with the login token | mock-tested |
+| Revoked account: fail closed, no loop, no API call without credentials | mock-tested |
+| `403`: refused, no refresh, no retry | mock-tested |
+| Credentials absent from logs and error messages | mock-tested |
+| That the real Fuorix service user exists, has the intended role, and returns these exact payloads | **needs a live instance** |
+| Fuorix's real token TTLs, refresh rotation policy and rate limits | **needs a live instance** |
+| Whether Fuorix ever issues a machine credential | **upstream gap, unresolved** |
+
+No live Fuorix instance was contacted. Nothing in this document is a claim that a live integration
+was verified.
+
 ## Adapter
 
 `src/finance_platform/integrations/fuorix/client.py`. Read-mostly; the only write is operational
-task creation. Contract tests cover: first-call authentication, proactive refresh from the token's
-`exp`, refresh-then-retry on `401`, fallback to a fresh login when the refresh token is stale, a
-revoked account failing closed without looping, and a `403` refused without retry.
+task creation. Contract tests (`tests/contracts/test_fuorix_adapter.py`) cover every row above that
+is mock-tested; `tests/unit/test_http_adapter.py` covers the shared per-attempt header rebuild that
+makes a refreshed token reach the wire.
