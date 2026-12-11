@@ -933,9 +933,9 @@ class APInvoiceActivities:
         financial = state.request.snapshot.get("financial", {})
         company = str(financial.get("header", {}).get("company", ""))
         currency = str(financial.get("header", {}).get("currency", ""))
-        company_currency = str(document.get("company_currency") or "") or self._binding(
-            request
-        ).company_currency
+        # The Company's own default currency, from the entity binding: GL amounts are posted in the
+        # Company currency, not in the invoice's transaction currency.
+        company_currency = self._binding(request).company_currency
         # Precision is resolved from the Site that stores the amounts, and a Site whose precision
         # cannot be established is a Site whose postings cannot be verified.
         try:

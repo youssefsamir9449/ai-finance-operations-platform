@@ -1,0 +1,20 @@
+{
+  "provenance": {
+    "repository": "frappe/erpnext",
+    "commit": "58f9eef4af9a05a9a37e20d095716f0da49e7edf",
+    "path": "erpnext/accounts/doctype/gl_entry/gl_entry.json",
+    "note": "The two amount fields the expected-effect contract reads. Both are Currency fields whose options resolve to the Company's default currency, and neither declares an explicit precision, so get_field_precision falls through to the currency resolution."
+  },
+  "fields": {
+    "debit": {
+      "fieldtype": "Currency",
+      "options": "Company:company:default_currency",
+      "precision": null
+    },
+    "credit": {
+      "fieldtype": "Currency",
+      "options": "Company:company:default_currency",
+      "precision": null
+    }
+  }
+}

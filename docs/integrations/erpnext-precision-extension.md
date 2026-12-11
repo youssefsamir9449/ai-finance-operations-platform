@@ -32,7 +32,8 @@ GET /api/method/finance_platform.api.get_company_gl_precision?company=<Company>&
 
 - Authenticated API user only. **Guest is never allowed.**
 - Requires a dedicated role, `Finance Precision Reader`. Never System Manager, never Administrator.
-- Returns configuration for the requested Company and its default currency only. It never returns
+- Returns configuration for the requested Company and its default currency only, and rejects a
+  `currency` that is not that Company's default currency. It never returns
   arbitrary global defaults or `DefaultValue` records, and it rejects a request for a Company or
   currency the caller is not scoped to.
 - Reads the values internally with the framework's own helpers, and prefers calling

@@ -537,3 +537,56 @@ def test_a_non_object_response_is_refused():
         PrecisionConfiguration.from_site_response(
             ["not", "a", "mapping"], company="Acme Trading LLC", currency="USD"
         )
+
+
+# -- the GL Entry amount-field metadata the resolution depends on --------------------------------
+def test_the_gl_entry_amount_fields_are_currency_fields_with_no_explicit_precision():
+    """The pinned metadata is the reason the Company's currency decides the precision.
+
+    If a future Site customized `debit` with an explicit precision, that would win instead, which is
+    why the resolver reads the DocField metadata rather than assuming this shape.
+    """
+    import json
+    from pathlib import Path
+
+    fixture_path = (
+        Path(__file__).resolve().parents[1]
+        / "fixtures"
+        / "erpnext_gl_entry_amount_fields.json"
+    )
+    fixture = json.loads(fixture_path.read_text())
+    assert fixture["provenance"]["path"] == "erpnext/accounts/doctype/gl_entry/gl_entry.json"
+    assert fixture["provenance"]["commit"] == "58f9eef4af9a05a9a37e20d095716f0da49e7edf"
+    for name in ("debit", "credit"):
+        field = fixture["fields"][name]
+        assert field["fieldtype"] == "Currency"
+        assert field["options"] == "Company:company:default_currency"
+        assert field["precision"] is None
+
+
+def test_a_site_that_customized_the_amount_field_precision_is_followed():
+    precision = resolve(
+        config(
+            field_precision=6,
+            global_currency_precision_configured=True,
+            global_currency_precision=2,
+            effective_precision=6,
+            effective_number_format="",
+        )
+    )
+    assert precision.decimals == 6
+    assert precision.resolution == "docfield.precision"
+
+
+def test_the_company_currency_is_not_the_invoice_currency():
+    """The resolved precision belongs to the Company's currency, whatever the invoice is in."""
+    precision = resolve(
+        config(
+            currency="AED",
+            global_currency_precision_configured=True,
+            global_currency_precision=2,
+            effective_precision=2,
+            effective_number_format="",
+        )
+    )
+    assert precision.currency == "AED"
