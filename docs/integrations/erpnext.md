@@ -132,6 +132,26 @@ has to be installed on the Site, described in
 [the precision extension contract](erpnext-precision-extension.md). Nothing in this repository
 installs it, and precision verification stays unavailable until it exists.
 
+### The agency transport's own surface
+
+The agency Site has a second, narrower client: `AgencySiteTransport`, the transport `AgencyErpNext`
+drives. It is not the generic client with a flag; it is a separate boundary (ADR-0017), and the
+following are refused by the transport itself, before a request is built:
+
+| Refused at the transport | Because |
+| --- | --- |
+| Any DocType outside the agency set (`Customer`, `Quotation`, `Project`, `Task`, `Timesheet`, `Sales Invoice`, `Payment Entry`) | A generic call cannot reach a DocType the agency operations do not use |
+| Any raw path that is not one of those DocTypes' `/api/resource` routes or the v2 count route | `request()` is the lowest gate: an `/api/method/...` RPC, the v1 submit RPC, an encoded or traversing path and another DocType's route are all refused there |
+| A Company-scoped write that does not name the agency's own Company | The Company belongs to the transport, not to the caller |
+| A read of a Company-scoped record that belongs to another Company, or that names none | The record's Company is checked after the answer arrives, so a Site that ignores the filter cannot hand back a foreign row |
+| A caller Company filter that differs from the agency's, or that would loosen it (`!=`, `like`, `in`, `>`) | The filter is checked rather than trusted |
+| Any submit | `SUBMIT_OPERATION = None`: there is no submit operation to call |
+
+`find_documents` and `count_documents` add the agency Company to the filters themselves. When a caller
+asks for specific fields and does not ask for `company`, the field is fetched for the check and removed
+again, so the caller gets what it asked for and the check still happened. This is the platform refusing
+to be the thing that widens the Site's own permissions, not a replacement for them.
+
 ## Posting verification (the part that matters)
 
 A stored external id is not proof of posting, and a balanced journal is not proof of a correct one.
@@ -333,9 +353,17 @@ Postgres deployment):
   to create again when its claim expires. The next attempt reconciles; if reconciliation finds nothing,
   the record moves to `uncertain` and the write stays blocked, because a lookup that returns nothing is
   not proof that the Site did not create the document;
-- **compare-and-set transitions.** Every state change names the states it may move from, so a stale
-  attempt cannot overwrite a terminal state or invalidate an operation another worker is running. Losing
-  that race is a refusal, not a silent overwrite.
+- **compare-and-set on every transition.** `complete`, `fail`, `mark_uncertain` and `transition` all
+  name the states they may move from, in the durable store and in the in-memory one alike, and the
+  writer settles every outcome through them: a success, an adopted document, a permanent failure, a
+  retryable failure and an unknown exception. A stale attempt cannot overwrite a terminal state or
+  invalidate an operation another worker is running;
+- **losing that race is explicit.** The writer re-reads the record. If it already reached the same
+  successful outcome with the same reference, that reference is the answer. Anything else is a refusal
+  (`OperationInProgress`): a reference this attempt produced is never reported unless it is the one the
+  record holds, because reporting it would hand the next replay a document the record does not own
+  while a second document sat on the Site. A failure this attempt saw is still raised, and the record
+  stays with whoever settled it first.
 
 The pre-read by supplier invoice number is still there, but as an *adoption* step inside the record:
 it can recognise a draft that already exists, and it is not what makes the write safe.

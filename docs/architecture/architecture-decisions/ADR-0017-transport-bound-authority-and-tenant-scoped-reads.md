@@ -30,9 +30,15 @@ authority again (same boundary, Site, Company and customer) and nothing else. Th
 additionally accepts only an agency boundary.
 
 **2. The agency transport is the boundary, not a convenience.** It restricts itself to the agency
-DocTypes, refuses any Company-scoped write that does not name the agency's Company, and has no submit
-operation at all. The typed adapter still validates its own Company; the transport check is what makes
-a generic call unable to bypass it.
+DocTypes *by any path*: `request()` refuses a route that is not one of their `/api/resource` routes or
+the v2 count route, so an inherited generic method, an arbitrary `/api/method/...` RPC, the v1 submit
+RPC and a traversing or encoded path are refused before a request is built. It refuses any
+Company-scoped write that does not name the agency's Company, and it scopes its **reads** the same way:
+lists and counts carry the agency's Company, a caller Company filter is checked rather than trusted,
+and every returned Company-scoped record is checked against the agency's Company, because a filter is
+what the platform asked for and the answer is what it got. It has no submit operation at all. The typed
+adapter still validates its own Company; the transport check is what makes a generic call unable to
+bypass it.
 
 **3. A document is read for one customer.** `storage.read_document` attributes the key to a customer
 and refuses anything that is not exactly the documented key shape, then verifies the bytes against the
@@ -40,10 +46,13 @@ receipt's digest. Every store implementation goes through it. `APInvoiceRequest`
 names a different customer or process than the request, so the two identities cannot disagree in the
 first place.
 
-**4. An interrupted write stays closed.** An expired `pending` claim is not permission to create
-again: reconciliation is attempted, and when it finds nothing the record moves to `uncertain` and the
-write stays blocked. State changes are compare-and-set, so a stale attempt cannot overwrite a terminal
-state.
+**4. An interrupted write stays closed, and every transition is compare-and-set.** An expired
+`pending` claim is not permission to create again: reconciliation is attempted, and when it finds
+nothing the record moves to `uncertain` and the write stays blocked. `complete`, `fail`,
+`mark_uncertain` and `transition` all name the states they may move from, in both stores, and the writer
+settles every outcome through them. Losing the race is explicit: a success whose recorded reference
+matches this attempt's is returned, and anything else is refused rather than reporting a reference the
+record does not hold.
 
 **5. Composition fails closed.** A deployed worker refuses to start without a durable customer registry
 rather than running on an implicit empty in-memory one, and the service account's bindings are re-read

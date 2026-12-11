@@ -124,13 +124,13 @@ Two boundaries exist and are separate objects, not one object with a nullable cu
 | --- | --- | --- |
 | Every Frappe client call | The platform operation the call performs, against the authorizer the client was composed with. The default authorizer is `DenyAll`, so an adapter built without an authorization dependency refuses before it builds a request | implemented, unit-tested |
 | The transport itself | An authorizer names the endpoint it is valid for (`transport_base_url`), and a client bound to it refuses to talk to any other URL. A bound client cannot be rebound to another authority, and the agency transport accepts only an agency boundary | implemented, unit-tested |
-| The agency transport's surface | Only the agency DocTypes are reachable through it, every Company-scoped write must name the agency's Company, and there is no submit operation at all | implemented, unit-tested |
+| The agency transport's surface | Only the agency DocTypes are reachable through it, by any path: `request()` refuses a route that is not one of their `/api/resource` routes or the v2 count route. Every Company-scoped write must name the agency's Company, every Company-scoped **read** is filtered to it and its answer checked against it, and there is no submit operation at all | implemented, unit-tested |
 | Document reads | The object key is attributed to a customer at read time; another customer's key, a malformed key, a traversing key or bytes that do not match the receipt's digest are refused before extraction | implemented, unit-tested |
 | Workflow activity | The authenticated principal behind the request's assertion, verified by the platform's identity verifier, then that principal's scope minted for this customer, Site and process, then the specific operation | implemented, unit-tested against mocked transports |
 | Integration gateway | Customer → Site binding, legal entity, credential reference, run, operation allowlist for the actor kind, and the actor-operation policy re-checked on every call | implemented, unit-tested |
 | Approval store | Ownership, lifecycle, expiry, authenticated decision, single-use claim, compare-and-set on every transition | implemented, unit-tested (in-memory store only: Gate A12) |
 | Submit activity | The service account's pre-minted posting scope, the approval revalidated at the boundary, the canonical snapshot recomputed from the document ERPNext stored, and a refusal on any difference before the claim | implemented, mocked integration-tested |
-| Agency ERPNext adapter | The Company boundary before any request, the agency operation, and a transport with no submit operation at all | implemented, unit-tested |
+| Agency ERPNext adapter | The Company boundary before any request, the agency operation, and a transport with no submit operation at all. Its reads are Company-scoped: a list or count carries the agency's Company, a caller's Company filter is checked rather than trusted, and a returned record naming another Company is refused | implemented, unit-tested |
 | Evidence and document reads | `evidence.read_document` for the principal that prepares, `erpnext.read_gl` for the principal that reviews | implemented, unit-tested |
 | Customer browser → ERPNext UI | **Not the platform.** ERPNext's own role permissions, `User Permission` scoping and document permission checks. This is the one path the gateway cannot see | out of scope by design |
 
@@ -148,6 +148,28 @@ Two things that used to be conventions are now checks:
   through that function, so a production store cannot be laxer than the in-memory one.
 
 Evidence chains are keyed by (customer, process), because a process id is not globally unique.
+
+### The agency transport's read side
+
+A write-side Company rule left the read side open: a list with no Company filter returned every
+Company's rows on the agency Site, a single-record read returned whatever the Site held, and a caller
+holding the transport could reach any URL through `request()`. Three things close that, and all three
+are in the transport rather than in the adapter above it:
+
+* **The raw path.** `request()` accepts only the agency DocTypes' `/api/resource` routes and the v2
+  count route for those DocTypes. An inherited generic method, an `/api/method/...` RPC, the v1 submit
+  RPC, a percent-encoded or traversing path and another DocType's route are refused before a request is
+  built, so there is no second way in.
+* **The filters.** `find_documents` and `count_documents` add the agency Company themselves. A caller
+  that supplies a Company filter is checked: a different Company, or an operator that would loosen the
+  result (`!=`, `like`, `in`, `>`), is refused rather than merged.
+* **The answer.** Every returned Company-scoped record is checked against the agency's Company, because
+  a filter is a request and the Site's answer is what a caller actually gets. A row naming another
+  Company, or naming none, is refused. When the caller did not ask for the `company` field, it is
+  fetched for the check and removed again.
+
+The tests are `tests/security/test_agency_company_scoped_reads.py`. They are unit tests against a fake
+Site: no real Site has been read, so nothing here establishes what a Site's own permissions do.
 
 ### Call sites reviewed, and the ones that stay outside this boundary
 
