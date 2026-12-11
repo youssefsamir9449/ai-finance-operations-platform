@@ -29,13 +29,16 @@ rebound: `bind_authorizer` succeeds only on an unbound client, and `ensure_autho
 authority again (same boundary, Site, Company and customer) and nothing else. The agency transport
 additionally accepts only an agency boundary.
 
-**2. The agency transport is the boundary, not a convenience.** It restricts itself to the agency
-DocTypes and closes its raw path: `request()` refuses a route that is not one of their `/api/resource`
-routes or the v2 count route, and refuses any call not made from inside one of the transport's own
-methods. An inherited generic method, an arbitrary `/api/method/...` RPC, the v1 submit RPC, a
-traversing or encoded path, and a direct call to an otherwise valid route are all refused before a
-request is built, because an allowed route reached directly would still be an unfiltered list or a
-write with no Company check. It refuses any
+**2. The agency transport is the boundary, and it is one choke point, not a window.** The object that
+sends is a private client whose `request()` decides everything: the route (parsed, not pattern-matched:
+no RPC, no submit route, no other DocType, no traversal), the DocType, the Company filter, the query
+parameters it will accept (an `or_filters` parameter is a filter dialect the Company check never sees,
+so it is refused), the Company on a written document, and the Company on every returned record. That
+enforcement does not depend on the caller, on a flag or on a name, so reaching the client directly is
+no better than calling a typed method. The public `AgencySiteTransport` is a facade whose supported API
+has no `request`, no submit and no scope-opening operation at all. An earlier version of this decision
+gated the path and required a typed caller through a context manager; that was a hole, because the
+gate was reachable on the object, and it is recorded here rather than quietly replaced. It refuses any
 Company-scoped write that does not name the agency's Company, and it scopes its **reads** the same way:
 lists and counts carry the agency's Company, a caller Company filter is checked rather than trusted,
 and every returned Company-scoped record is checked against the agency's Company, because a filter is

@@ -70,7 +70,7 @@ reach customer financial data and accounting systems.
 | T42 | Reading the precision configuration quietly grants System Manager or Administrator to the integration account | The configuration comes from a dedicated Site-side method restricted to a dedicated role; the adapter never reads `System Settings`, `DefaultValue` or `Currency` directly, and no privileged grant is made | contract implemented; the Site extension is not installed (Gate C12) |
 | T43 | A GL count is trusted, so an under- or over-reported set is verified as if complete | The count comes from the v2 route with strict envelope validation, the walk is bounded by it, a probe past the counted range catches an under-report, and the count is re-read afterwards | implemented at unit level (`tests/contracts/test_gl_adapter.py`) |
 | T41 | An unauthenticated correction surface lets anyone rewrite an extracted field | No correction activity exists; the operation requires a verifier-authenticated principal with the correction permission and a document-bound record | fail-closed by construction; Gate A13 |
-| T44 | The agency transport reads or writes beyond the agency's Company: another Company's document, a list with no Company filter, or a raw call that skips the checks entirely | The transport adds the agency Company to every list and count, checks every returned Company-scoped record against it, refuses a caller Company filter that differs or loosens, and closes the raw path: `request()` refuses any route outside its own DocTypes and any call not made from inside one of its own methods | implemented at unit level (`tests/security/test_agency_company_scoped_reads.py`) |
+| T44 | The agency transport reads or writes beyond the agency's Company: another Company's document, a list with no Company filter, an `or_filters` parameter, or a call that skips the checks entirely | The boundary is one choke point inside the private client's `request()`: route, DocType, Company filter, parameter allowlist, written Company and returned-record Company are all checked there, so reaching the client directly grants nothing. The public facade exposes no `request` at all | implemented at unit level (`tests/security/test_agency_company_scoped_reads.py`) |
 | T45 | A stale worker overwrites a settled idempotency record: a success becomes a failure or an uncertainty, and the next attempt goes looking for a document that already exists | Every state change is compare-and-set against the states it may move from, in both stores; the writer settles every outcome through those transitions, re-reads on a lost race, and never reports a reference the record does not hold | implemented at unit level (`tests/unit/test_idempotency_cas.py`) |
 
 ## Threat-specific notes
@@ -122,9 +122,14 @@ second document sat on the Site. A failure this attempt saw is still raised to i
 record stays with whoever settled it first.
 
 **T44, the agency's reads.** The Company rule started as a write-side check, which left the reads open
-on a Site that holds more than one Company. The transport now scopes its lists and counts, checks
-every returned record, and refuses any raw path that is not one of its own DocTypes' routes. It is
-still a platform-side control: what the Site's own user permissions allow is unverified (Gate A18).
+on a Site that holds more than one Company. An earlier fix gated the *path* and required the call to
+come from a typed method, which moved the hole rather than closing it: the gate was a caller-reachable
+context manager, so anyone holding the transport could open it. The boundary is now the client's
+`request()` itself - route, DocType, Company filter, parameter allowlist, written and returned Company -
+and the public transport is a facade with no `request` and no submit at all. What remains is a
+process-level assumption: code that deliberately reaches `HttpAdapter.request` or the `httpx.Client`
+underneath the client can still send a request, so the controls that hold outside the process are the
+Site's own user permissions (Gate A18, unverified) and the network policy in front of the Site.
 
 **T15-T22, direct customer access.** Since ADR-0010, a customer works inside their own ERPNext Site
 with their own account. Those requests never touch the platform, so none of the platform's controls

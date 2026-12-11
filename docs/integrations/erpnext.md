@@ -141,7 +141,8 @@ following are refused by the transport itself, before a request is built:
 | Refused at the transport | Because |
 | --- | --- |
 | Any DocType outside the agency set (`Customer`, `Quotation`, `Project`, `Task`, `Timesheet`, `Sales Invoice`, `Payment Entry`) | A generic call cannot reach a DocType the agency operations do not use |
-| Any raw path, including a valid one | `request()` is the lowest gate and it is closed: a path outside those DocTypes' `/api/resource` routes or the v2 count route is refused, and so is any call not made from inside one of the transport's own methods. An `/api/method/...` RPC, the v1 submit RPC, an encoded or traversing path, another DocType's route and a direct call to an allowed route are all refused |
+| Any route other than those DocTypes' `/api/resource` routes and their v2 count | The route is parsed, not pattern-matched: an `/api/method/...` RPC, the v1 or v2 submit route, an encoded or traversing path, a `DELETE` and another DocType's route are refused before a request is built |
+| Any query parameter the boundary does not understand | Each route has an allowlist (`filters`, `fields`, `limit_page_length`, `limit_start`, `order_by` for a list; `filters` for a count; none for a single read or a write). A parameter the boundary cannot reason about - `or_filters` above all - is refused rather than forwarded |
 | A Company-scoped write that does not name the agency's own Company | The Company belongs to the transport, not to the caller |
 | A read of a Company-scoped record that belongs to another Company, or that names none | The record's Company is checked after the answer arrives, so a Site that ignores the filter cannot hand back a foreign row |
 | A caller Company filter that differs from the agency's, or that would loosen it (`!=`, `like`, `in`, `>`) | The filter is checked rather than trusted |
@@ -151,6 +152,13 @@ following are refused by the transport itself, before a request is built:
 asks for specific fields and does not ask for `company`, the field is fetched for the check and removed
 again, so the caller gets what it asked for and the check still happened. This is the platform refusing
 to be the thing that widens the Site's own permissions, not a replacement for them.
+
+All of it lives at one choke point: the private client's `request()`, which every call passes through.
+`AgencySiteTransport` itself is a facade with no `request` and no submit, so holding it does not give a
+caller a raw path or a window to open; reaching the private client directly gets the same checks, not
+fewer. What no Python-level design can stop is code in the same process that reaches `HttpAdapter.request`
+or the `httpx.Client` underneath it; the controls that hold there are the Site's own permissions
+(Gate A18) and the network policy in front of the Site.
 
 ## Posting verification (the part that matters)
 
