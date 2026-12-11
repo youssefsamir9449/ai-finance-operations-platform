@@ -14,7 +14,7 @@ from finance_platform.integrations.base import (
     TransientError,
     VerificationError,
 )
-from finance_platform.integrations.erpnext.client import ErpNextClient
+from finance_platform.integrations.erpnext.client import ErpNextClient, ErpNextCompanyBinding
 from finance_platform.domain.idempotency import InMemoryIdempotencyStore
 from tests.harness import PermissiveAuthorizer
 from tests.fakes import FakeErpNextSite
@@ -69,6 +69,11 @@ def client(site: FakeErpNextSite, *, timeout: float = 5.0) -> ErpNextClient:
         api_key="key",
         api_secret="secret",
         authorizer=PermissiveAuthorizer(),
+        company_binding=ErpNextCompanyBinding(
+            customer_id="cust-a", site="acme.frappe.test", site_base_url="https://erp.example.test",
+            secret_path="customers/cust-a/erpnext", legal_entity="ATL",
+            company="Acme Trading LLC", currency="USD",
+        ),
         idempotency=InMemoryIdempotencyStore(),
         timeout=timeout,
         client=site.client(),
@@ -268,6 +273,11 @@ def test_v1_sites_still_submit_through_frappe_client_submit():
         authorizer=PermissiveAuthorizer(),
         idempotency=InMemoryIdempotencyStore(),
         api_version="v1",
+        company_binding=ErpNextCompanyBinding(
+            customer_id="cust-a", site="acme.frappe.test", site_base_url="https://erp.example.test",
+            secret_path="customers/cust-a/erpnext", legal_entity="ATL",
+            company="Acme Trading LLC", currency="USD",
+        ),
         client=site.client(),
         sleep=lambda _s: None,
     )
