@@ -1,0 +1,38 @@
+{
+  "site_url": "https://staging.erp.example.test",
+  "site_name": "staging-erp",
+  "frappe_major": "15",
+  "companies": [
+    { "name": "Acme Trading LLC", "currency": "USD" },
+    { "name": "Beta Logistics LLC", "currency": "EUR" }
+  ],
+  "users": [
+    {
+      "name": "finplat-agency@staging.example.test",
+      "roles": ["Accounts User", "Sales User"],
+      "secret_ref": "env:FINPLAT_STAGING_AGENCY_SECRET"
+    },
+    {
+      "name": "finplat-customer@staging.example.test",
+      "roles": ["Accounts User"],
+      "secret_ref": "openbao:secret/finplat/staging/customer"
+    }
+  ],
+  "extension": {
+    "name": "finance_platform_staging",
+    "version": "0.1.0",
+    "methods": [
+      "finance_platform_staging.api.version",
+      "finance_platform_staging.api.install",
+      "finance_platform_staging.api.remove",
+      "finance_platform_staging.api.ensure_permissions",
+      "finance_platform_staging.api.user_roles",
+      "finance_platform_staging.api.company_isolation",
+      "finance_platform_staging.api.approval_single_use",
+      "finance_platform_staging.api.posting_effect",
+      "finance_platform_staging.api.gl_completeness"
+    ]
+  },
+  "evidence_dir": "evidence",
+  "gates": ["A18", "C10", "C11", "C12"]
+}
