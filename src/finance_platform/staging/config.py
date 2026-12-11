@@ -1,0 +1,208 @@
+"""The staging configuration: what a staging deployment is, and what it must never contain.
+
+The file this reads describes a Site, its Companies, the integration users the platform acts as, the
+Site extension the gates need, and where evidence goes. It carries **references** to secrets, never
+secrets: an environment variable name or a secret-manager path. A literal password, token or API key in
+the file is refused, because a configuration in Git is a configuration everybody can read.
+
+Two more refusals are deliberate and come from the platform's own rules rather than from Frappe's:
+an integration user may not hold `System Manager` or `Administrator`, and a Site URL has to be HTTPS
+unless it is loopback.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Mapping
+
+#: Roles an integration user may never hold. The platform never grants them, and a staging
+#: configuration that asks for them is refused rather than quietly honoured.
+FORBIDDEN_ROLES = frozenset({"System Manager", "Administrator"})
+
+#: Keys that carry a secret. Each must be a reference (`env:NAME` or `openbao:path`), never a value.
+SECRET_KEYS = frozenset({"password", "token", "api_key", "api_secret", "secret", "client_secret"})
+
+#: The gates this kit can verify against a Site, and the ones it cannot.
+SITE_GATES = ("A18", "C10", "C11", "C12")
+NON_SITE_GATES = ("A12", "A13", "A19")
+
+
+class StagingConfigError(ValueError):
+    """The configuration cannot be used, and nothing will be deployed from it."""
+
+
+@dataclass(frozen=True)
+class IntegrationUser:
+    """An integration user the platform acts as: a name, its roles, and where its secret lives."""
+
+    name: str
+    roles: tuple[str, ...]
+    secret_ref: str
+
+
+@dataclass(frozen=True)
+class CompanyConfig:
+    name: str
+    currency: str
+
+
+@dataclass(frozen=True)
+class ExtensionSpec:
+    """The Site extension the gates need: its name, its version and the methods it must expose."""
+
+    name: str
+    version: str
+    methods: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class StagingConfig:
+    site_url: str
+    site_name: str
+    frappe_major: str
+    companies: tuple[CompanyConfig, ...]
+    users: tuple[IntegrationUser, ...]
+    extension: ExtensionSpec
+    evidence_dir: str
+    gates: tuple[str, ...]
+
+    @property
+    def host(self) -> str:
+        return self.site_url.split("://", 1)[-1].split("/", 1)[0]
+
+
+def load(path: str | Path) -> StagingConfig:
+    """Read and validate a staging configuration. Raises `StagingConfigError` on anything doubtful."""
+    file = Path(path)
+    if not file.is_file():
+        raise StagingConfigError(f"no staging configuration at {file}")
+    try:
+        raw = json.loads(file.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        raise StagingConfigError(f"{file} is not valid JSON: {exc}") from exc
+    if not isinstance(raw, Mapping):
+        raise StagingConfigError(f"{file} must contain an object")
+    _refuse_inline_secrets(raw, where=str(file))
+    return from_mapping(raw)
+
+
+def from_mapping(raw: Mapping[str, Any]) -> StagingConfig:
+    """Build a configuration from an already-parsed mapping, validating every field."""
+    _refuse_inline_secrets(raw, where="the configuration")
+    site_url = _text(raw, "site_url")
+    if not (site_url.startswith("https://") or _is_loopback(site_url)):
+        raise StagingConfigError(
+            f"site_url {site_url!r} must be HTTPS: a staging Site carries customer data"
+        )
+    site_name = _text(raw, "site_name")
+    frappe_major = str(raw.get("frappe_major") or "").strip()
+    if not frappe_major.isdigit():
+        raise StagingConfigError("frappe_major must be the pinned major version, e.g. \"15\"")
+
+    companies = tuple(_company(entry) for entry in _list(raw, "companies"))
+    if not companies:
+        raise StagingConfigError("a staging Site needs at least one Company")
+    if len({company.name for company in companies}) != len(companies):
+        raise StagingConfigError("company names must be unique")
+
+    users = tuple(_user(entry) for entry in _list(raw, "users"))
+    if not users:
+        raise StagingConfigError("a staging Site needs at least one integration user")
+    if len({user.name for user in users}) != len(users):
+        raise StagingConfigError("integration user names must be unique")
+
+    extension = _extension(raw.get("extension"))
+    gates = tuple(str(gate).strip() for gate in _list(raw, "gates"))
+    unknown = sorted(set(gates) - set(SITE_GATES))
+    if unknown:
+        raise StagingConfigError(
+            f"this kit verifies {', '.join(SITE_GATES)} against a Site, not {', '.join(unknown)}"
+        )
+    return StagingConfig(
+        site_url=site_url.rstrip("/"),
+        site_name=site_name,
+        frappe_major=frappe_major,
+        companies=companies,
+        users=users,
+        extension=extension,
+        evidence_dir=str(raw.get("evidence_dir") or "evidence"),
+        gates=gates,
+    )
+
+
+def _refuse_inline_secrets(raw: Any, *, where: str) -> None:
+    """Any secret-shaped key must hold a reference, and a reference has a documented form."""
+    if isinstance(raw, Mapping):
+        for key, value in raw.items():
+            if str(key).lower() in SECRET_KEYS:
+                if not isinstance(value, str) or not value.startswith(("env:", "openbao:")):
+                    raise StagingConfigError(
+                        f"{where}: {key!r} must be a reference (env:NAME or openbao:path), never a "
+                        "literal secret; configuration is committed and shared"
+                    )
+            _refuse_inline_secrets(value, where=where)
+    elif isinstance(raw, list):
+        for entry in raw:
+            _refuse_inline_secrets(entry, where=where)
+
+
+def _company(entry: Any) -> CompanyConfig:
+    if not isinstance(entry, Mapping):
+        raise StagingConfigError(f"a company entry must be an object, not {entry!r}")
+    return CompanyConfig(
+        name=_text(entry, "name"), currency=_text(entry, "currency")
+    )
+
+
+def _user(entry: Any) -> IntegrationUser:
+    if not isinstance(entry, Mapping):
+        raise StagingConfigError(f"an integration user must be an object, not {entry!r}")
+    roles = tuple(str(role).strip() for role in _list(entry, "roles"))
+    forbidden = sorted(set(roles) & FORBIDDEN_ROLES)
+    if forbidden:
+        raise StagingConfigError(
+            f"{entry.get('name')!r} asks for {', '.join(forbidden)}: the platform never grants an "
+            "integration account System Manager or Administrator"
+        )
+    if not roles:
+        raise StagingConfigError(f"{entry.get('name')!r} needs at least one role")
+    secret_ref = _text(entry, "secret_ref")
+    if not secret_ref.startswith(("env:", "openbao:")):
+        raise StagingConfigError(
+            f"{entry.get('name')!r} secret_ref must be env:NAME or openbao:path"
+        )
+    return IntegrationUser(name=_text(entry, "name"), roles=roles, secret_ref=secret_ref)
+
+
+def _extension(raw: Any) -> ExtensionSpec:
+    if not isinstance(raw, Mapping):
+        raise StagingConfigError("the Site extension must be described as an object")
+    methods = tuple(str(method).strip() for method in _list(raw, "methods"))
+    if not methods:
+        raise StagingConfigError("the Site extension must declare the methods the gates call")
+    return ExtensionSpec(
+        name=_text(raw, "name"), version=_text(raw, "version"), methods=methods
+    )
+
+
+def _text(raw: Mapping[str, Any], key: str) -> str:
+    value = raw.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise StagingConfigError(f"{key} is required and must be non-empty text")
+    return value.strip()
+
+
+def _list(raw: Mapping[str, Any], key: str) -> list[Any]:
+    value = raw.get(key)
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise StagingConfigError(f"{key} must be a list")
+    return value
+
+
+def _is_loopback(url: str) -> bool:
+    host = url.split("://", 1)[-1].split("/", 1)[0].split(":", 1)[0]
+    return url.startswith("http://") and host in {"localhost", "127.0.0.1", "::1"}
