@@ -12,6 +12,7 @@ from datetime import date
 from decimal import Decimal
 
 import pytest
+from pydantic import ValidationError
 from temporalio.exceptions import ApplicationError
 
 from finance_platform.domain.approvals import (
@@ -195,21 +196,21 @@ def test_an_unknown_approval_id_cannot_submit():
     refuses(acts, site, lambda: acts.submit_document(req, "apr-unknown", draft.document_name, WORKFLOW))
 
 
+@pytest.mark.parametrize("field", ["customer_id", "process_id"])
+def test_a_request_cannot_carry_another_customers_or_processes_document(field):
+    """The receipt and the request must name the same customer and the same process.
+
+    This is refused when the request is built, before any adapter is asked to do anything: a payload
+    with two identities is one identity too many unless they agree.
+    """
+    values = {"customer_id": "cust-b"} if field == "customer_id" else {"process_id": "proc-2"}
+    with pytest.raises(ValidationError):
+        request(**values)
+
+
 @pytest.mark.parametrize(
     "field,value,acceptable",
     [
-        # A different customer is stopped by the service account's scope before the approval is read.
-        (
-            "customer_id",
-            "cust-b",
-            {
-                "ScopeViolation",
-                "ApprovalOwnershipMismatch",
-                "UnknownLegalEntity",
-                "CrossCustomerAccess",
-            },
-        ),
-        ("process_id", "proc-2", {"ScopeViolation", "ApprovalOwnershipMismatch"}),
         # A legal entity that is not part of that Site's binding cannot even be resolved.
         (
             "legal_entity",

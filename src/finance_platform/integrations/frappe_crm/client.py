@@ -33,7 +33,7 @@ from finance_platform.domain.idempotency import (
     IdempotentWriter,
 )
 from finance_platform.integrations.base import PermanentError
-from finance_platform.integrations.frappe.client import FrappeClient
+from finance_platform.integrations.frappe.client import FrappeClient, _normalise_url
 from finance_platform.security.authorization import (
     AgencyAuthorizer,
     AgencyContext,
@@ -198,6 +198,11 @@ class FrappeCrmClient(FrappeClient):
             resolved = DenyAllAuthorizer(
                 "the CRM client was constructed without an agency authorization boundary"
             )
+        if site and _normalise_url(site) != _normalise_url(base_url):
+            raise CrmRequestRefused(
+                "__init__",
+                f"the CRM client talks to {base_url!r} but its authority names {site!r}",
+            )
         super().__init__(
             base_url,
             api_key=api_key,
@@ -207,6 +212,16 @@ class FrappeCrmClient(FrappeClient):
         )
         self._idempotency = idempotency
         self._writer = IdempotentWriter(store=idempotency) if idempotency is not None else None
+
+    def ensure_authorizer(self, authorizer, *, allow_same_authority: bool = True) -> None:  # type: ignore[no-untyped-def]
+        """Only an agency boundary may drive the CRM client. `DenyAll` is the unbound state."""
+        if not isinstance(authorizer, (AgencyAuthorizer, DenyAllAuthorizer)):
+            raise CrmRequestRefused(
+                "bind authorizer",
+                "this client belongs to the agency's CRM; a non-agency authorization boundary "
+                "cannot be bound to it",
+            )
+        super().ensure_authorizer(authorizer, allow_same_authority=allow_same_authority)
 
     # -- helpers ---------------------------------------------------------
     def _writer_or_refuse(self, operation: str) -> IdempotentWriter:

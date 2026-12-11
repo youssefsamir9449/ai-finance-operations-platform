@@ -61,6 +61,10 @@ def _json(value: Any) -> str:
     return json.dumps(value)
 
 
+def _normalise_url(value: str) -> str:
+    return (value or "").strip().rstrip("/").lower()
+
+
 class FrappeClient(HttpAdapter):
     """A Frappe Site, addressed by DocType and document name.
 
@@ -96,9 +100,13 @@ class FrappeClient(HttpAdapter):
         if api_version not in API_VERSIONS:
             raise ValueError("api_version must be 'v1' or 'v2'")
         self._api_version = api_version
-        self._authorizer: OperationAuthorizer = authorizer or DenyAllAuthorizer(
+        self._authorizer: OperationAuthorizer = DenyAllAuthorizer(
             "this Frappe client was constructed without an authorization dependency"
         )
+        if authorizer is not None:
+            # Through the hook, so a subclass that only accepts its own boundary (the agency
+            # transports) refuses a foreign authorizer at construction as well as on rebinding.
+            self.ensure_authorizer(authorizer)
 
     def _default_headers(self) -> dict[str, str]:
         return {
@@ -117,25 +125,45 @@ class FrappeClient(HttpAdapter):
     def boundary(self) -> AuthorizationBoundary:
         return self._authorizer.boundary
 
-    def bind_authorizer(self, authorizer: OperationAuthorizer) -> None:
-        """Attach the boundary this client acts on, once.
+    def _check_boundary_site(self, authorizer: OperationAuthorizer) -> None:
+        """The authority must name the endpoint this client actually talks to.
 
-        Composition happens after construction for the adapters that wrap a transport (the agency
-        ERPNext adapter binds its own boundary onto the client it was given). Rebinding is only
-        allowed onto the same customer and Site, so a second scope for the same customer can be
-        bound for a new run while a different customer's authority cannot be installed.
+        An authorizer is a statement about one Site. If it names a different one, the request would
+        be authorized for one Site and sent to another, so it is refused before the first call.
         """
-        current = self._authorizer
-        if not isinstance(current, DenyAllAuthorizer):
-            same_site = getattr(current, "site", None) == getattr(authorizer, "site", None)
-            same_customer = getattr(current, "customer_id", None) == getattr(
-                authorizer, "customer_id", None
+        expected = getattr(authorizer, "transport_base_url", "") or ""
+        if not expected:
+            return
+        if _normalise_url(expected) != _normalise_url(self.base_url):
+            raise AuthorizationError(
+                "the authorization boundary names "
+                f"{expected!r} but this client talks to {self.base_url!r}"
             )
-            if not (same_site and same_customer):
-                raise AuthorizationError(
-                    "this client is already bound to another authorization boundary"
-                )
-        self._authorizer = authorizer
+
+    def bind_authorizer(self, authorizer: OperationAuthorizer) -> None:
+        """Attach the boundary this client acts on, once, and never to a different authority.
+
+        A transport is composed for one boundary. Rebinding it - to another Site, another Company,
+        another customer or a more privileged principal - is refused, because a transport that can
+        change hands is a transport whose authority is decided by whoever holds it last.
+        """
+        self.ensure_authorizer(authorizer, allow_same_authority=False)
+
+    def ensure_authorizer(
+        self, authorizer: OperationAuthorizer, *, allow_same_authority: bool = True
+    ) -> None:
+        """Bind an unbound client, accept the same authority again, refuse anything else."""
+        current = self._authorizer
+        if isinstance(current, DenyAllAuthorizer):
+            self._check_boundary_site(authorizer)
+            self._authorizer = authorizer
+            return
+        if allow_same_authority and _same_authority(current, authorizer):
+            return
+        raise AuthorizationError(
+            "this client is already bound to an authorization boundary; it cannot be rebound to "
+            "another authority"
+        )
 
     def _authorize(self, operation: str | None) -> None:
         if operation is None:
@@ -336,6 +364,24 @@ class FrappeClient(HttpAdapter):
         except PermanentError:
             return False
         return True
+
+
+def _same_authority(left: OperationAuthorizer, right: OperationAuthorizer) -> bool:
+    """Whether two authorizers describe the same boundary, Site and subject."""
+    if left is right:
+        return True
+    if getattr(left, "boundary", None) != getattr(right, "boundary", None):
+        return False
+    if _normalise_url(getattr(left, "transport_base_url", "") or "") != _normalise_url(
+        getattr(right, "transport_base_url", "") or ""
+    ):
+        return False
+    for attribute in ("company", "customer_id"):
+        left_value = getattr(left, attribute, None)
+        right_value = getattr(right, attribute, None)
+        if left_value != right_value:
+            return False
+    return True
 
 
 __all__ = ["API_VERSIONS", "FrappeClient", "UnsupportedOperation"]
