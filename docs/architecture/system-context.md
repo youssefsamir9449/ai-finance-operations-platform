@@ -54,8 +54,10 @@ That creates three different kinds of worker, and they must not blur:
    Agent, and records the mappings: customer key to CRM organization/contact/deal, to the agency
    ERPNext `Customer` and project, and to the customer's Site and legal entities. Every step is
    idempotent and re-runnable.
-2. **Document intake.** A supplier invoice arrives (email, upload, or customer portal). The platform
-   stores the original, extracts it with Docling, and starts a Temporal workflow instance.
+2. **Document intake.** A supplier invoice arrives by email or by an upload the agency performs on
+   the customer's behalf. There is no customer portal: it is deferred (ADR-0015), so the platform does
+   not read documents from one, and no document claims that it does. The platform stores the original,
+   extracts it with Docling, and starts a Temporal workflow instance.
 3. **Finance process.** The workflow runs deterministic validation, asks a bounded Euron agent for
    analysis, produces a payload, requests human approval bound to that exact payload, creates the
    draft in the customer's ERPNext Site, submits only after approval, reads the document back, and

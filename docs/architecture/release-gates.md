@@ -6,8 +6,22 @@ gate never opens because a role, a permission or a provider exists. Labels used 
 `accepted decision` · `initial-launch requirement` · `future capability` · `pre-launch gate` ·
 `implemented` · `unit-tested` · `integration-tested` · `live-verified`
 
-Today every gate is open. Nothing in this repository is `integration-tested` or `live-verified`
-against a real external system.
+Today every gate is open. Nothing in this repository is `live-verified` against a real external
+system. Some conditions are `implemented` and `unit-tested`, and some are `mocked
+integration-tested`; those labels say what was exercised, and none of them closes a gate that needs a
+real Site, a real identity provider or a real Temporal cluster.
+
+Four states are kept apart throughout, and a gate's evidence names which one it has:
+
+| State | What it means |
+| --- | --- |
+| `implemented` | The code path exists and is the one production calls |
+| `unit-tested` | Tests drive that code path with deterministic doubles |
+| `mocked integration-tested` | Tests drive the real adapter, request builder and response validation against an `httpx` transport double that speaks the upstream shapes |
+| `live-verified` | The behaviour was observed against a real external system, with evidence. **Nothing in this repository is here** |
+
+A passing mock test never closes a live gate: a mocked 2xx is not a Site's permission check, and a
+mocked Temporal connection is not a reachable cluster.
 
 ## Gate A — Initial customer launch (Viewer only)
 
@@ -25,7 +39,12 @@ against a real external system.
 | A10 | **Service-by-service regional availability assessment for the actual first deployment target**, completed before a provider and region are committed to and before any infrastructure commitment to a customer | design-only |
 | A11 | **Qualified legal review completed** before any customer-facing contractual commitment about residency, localisation, cross-border transfer, retention or deletion | design-only; not started |
 | A12 | **Durable approval persistence**: approvals and posting claims survive restart and coordinate across workers, with compare-and-set transitions and an atomic create-or-get on a uniqueness constraint | design-only (in-memory store only, marked non-durable; it now offers `create_or_get`, but a process-local lock is not durability) |
-| A13 | **Authenticated approver identity**: a configured identity provider resolves assertions into principal claims; the platform verifier refuses everything until then | design-only (verifier protocol exists, no provider) |
+| A13 | **Authenticated approver identity**: a configured identity provider resolves assertions into principal claims; the platform verifier refuses everything until then | design-only (verifier protocol exists and now carries every privileged activity; no provider) |
+| A14 | **Agency and customer authorization scopes enforced on the real execution paths**: CRM, agency ERPNext, customer ERPNext reads, drafts, GL readback, evidence reads and Euron runs all authorize before any outbound call; an adapter composed without an authorization dependency refuses everything | implemented, unit-tested against mocked transports; **not live-verified** |
+| A15 | **Durable idempotency for external writes**: stable key, payload fingerprint, unique-key claim, stored remote reference, conflict on a reused key with a different payload, uncertain state for an ambiguous outcome, reconciliation instead of blind retry | implemented, tested against the real store and the shipped migration; **remote reconciliation needs the `platform_operation_key` custom field on the Site, which no Site has been inspected for** |
+| A16 | **Fail-closed readiness**: the default application probes the agency Site's DocTypes and Temporal connectivity, reports `not_probed` rather than a pass, and validates the Frappe envelope instead of trusting a 2xx | implemented, unit-tested with a deterministic probe; **no real Site or Temporal cluster has answered** |
+| A17 | **Per-customer credential resolution**: each customer's Site and OpenBao secret path come from that customer's binding, with no global customer credential and no fallback to another customer's or the agency's credential | implemented, unit-tested; **no OpenBao deployment has been read** |
+| A18 | **Agency integration user permission boundary**: the agency Frappe user must hold no Submit permission on financial documents, and the roles of both integration users must be inspected on the real Site | design-only; **no Site has been inspected** |
 
 ### Gate A10 — what the availability assessment must contain
 

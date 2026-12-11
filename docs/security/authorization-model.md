@@ -113,16 +113,54 @@ row-level security.
 
 ## Enforcement points
 
-| Point | What is checked |
+Two boundaries exist and are separate objects, not one object with a nullable customer:
+
+| Boundary | Bound to | May hold |
+| --- | --- | --- |
+| Agency (`security/authorization.py: AgencyContext`) | The agency's own Frappe Site and legal Company, and an internal actor with no customer binding | `internal_operations` only: `crm.read_record`, `crm.write_record`, `agency_erpnext.read_document`, `agency_erpnext.create_draft`. Any customer operation is refused |
+| Customer (`CustomerContext`) | One customer, that customer's Site, one legal entity, that customer's credential reference, one run | The customer operations its actor kind may hold: `erpnext.read_document`, `erpnext.create_draft`, `erpnext.read_gl`, `erpnext.submit_document`, `euron.start_agent_run`, `approval.request`, `evidence.read_document` |
+
+| Point | What is checked | State |
+| --- | --- | --- |
+| Every Frappe client call | The platform operation the call performs, against the authorizer the client was composed with. The default authorizer is `DenyAll`, so an adapter built without an authorization dependency refuses before it builds a request | implemented, unit-tested |
+| Workflow activity | The authenticated principal behind the request's assertion, verified by the platform's identity verifier, then that principal's scope minted for this customer, Site and process, then the specific operation | implemented, unit-tested against mocked transports |
+| Integration gateway | Customer → Site binding, legal entity, credential reference, run, operation allowlist for the actor kind, and the actor-operation policy re-checked on every call | implemented, unit-tested |
+| Approval store | Ownership, lifecycle, expiry, authenticated decision, single-use claim, compare-and-set on every transition | implemented, unit-tested (in-memory store only: Gate A12) |
+| Submit activity | The service account's pre-minted posting scope, the approval revalidated at the boundary, the canonical snapshot recomputed from the document ERPNext stored, and a refusal on any difference before the claim | implemented, mocked integration-tested |
+| Agency ERPNext adapter | The Company boundary before any request, the agency operation, and a transport with no submit operation at all | implemented, unit-tested |
+| Evidence and document reads | `evidence.read_document` for the principal that prepares, `erpnext.read_gl` for the principal that reviews | implemented, unit-tested |
+| Customer browser → ERPNext UI | **Not the platform.** ERPNext's own role permissions, `User Permission` scoping and document permission checks. This is the one path the gateway cannot see | out of scope by design |
+
+### Call sites reviewed, and the ones that stay outside this boundary
+
+Every direct Frappe call in the repository was searched for and either put behind an authorizer or
+listed here with its reason:
+
+| Path | Disposition |
 | --- | --- |
-| API entry | Actor identity, permission for the operation, customer binding |
-| Workflow activity | The activity re-derives the `ActorContext` from the instance's stored scope; it does not trust a value passed in the payload |
-| Integration gateway | Customer → Site binding, legal entity, credential selection, operation allowlist for the actor kind; the service account must hold the submit operation for that Site |
-| Approval store | Ownership, lifecycle, expiry, authenticated decision, single-use claim, compare-and-set on every transition |
-| Submit activity | Recomputes the canonical snapshot from the document ERPNext stored and refuses on any difference, before claiming the approval |
-| ERPNext call | Only the per-customer credential for that Site; `company` always explicit |
-| Evidence read | Customer and process-instance scope |
-| Customer browser → ERPNext UI | **Not the platform.** ERPNext's own role permissions, `User Permission` scoping and document permission checks. This is the one path the gateway cannot see |
+| `FrappeClient` (generic) | Authorizes every read, write and submit against its own operation map. Default `DenyAll` |
+| `ErpNextClient` (customer Site) | The generic map, plus GL reads. The worker composes it with the customer's own credential; the activity binds the authenticated principal's scope to it |
+| `FrappeCrmClient` | Agency operations only, `SUBMIT_OPERATION = None` |
+| `AgencyErpNext` / `AgencySiteTransport` | Agency operations only, Company enforced before any request, no submit path at all |
+| `EuronClient.start_agent_run` | Authorized by the only caller, `analyse_with_agent`, with the customer's own client from the worker factory. The client itself holds no authorizer because there is no second caller; if one is added, it must go through the same activity boundary |
+| `DoclingClient` (via the extractor protocol) | Reached only from `extract_document`, after `evidence.read_document` is authorized for the authenticated principal |
+| `FrappePressClient` | **Outside this boundary, deliberately.** Press is internal infrastructure for Site lifecycle (ADR-0008). It is not reachable from any workflow or activity, holds no customer financial data, and no customer or agency document path calls it. It is named here so the omission is a decision rather than an oversight |
+| `OpenBaoClient` | Reached only from the worker's credential resolver, for the customer's own secret path. It is the source of credentials, not a customer data path |
+
+### What is still a prerequisite before production exposure
+
+Nothing in this table is live-verified. The following are missing, and the affected operations fail
+closed without them:
+
+1. **An identity provider.** `UnavailableIdentityVerifier` is the production default and refuses every
+   assertion, so no activity can resolve a principal. Gate A13.
+2. **A durable approval store.** `InMemoryApprovalStore` loses approvals on restart, so no approval can
+   be recorded in a deployment. Gate A12.
+3. **The approval surface that mints a posting scope.** A posting scope is derived from a recorded
+   human approval; until that surface exists, `submit_document` refuses every posting because no scope
+   was minted. This is the honest state, not an oversight.
+4. **A real Site's permission configuration.** The integration users' roles, and specifically the
+   absence of submit permission for the agency user, are unverified. Gate A18.
 
 ## Agency identities, privilege and break-glass
 

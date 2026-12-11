@@ -1,0 +1,78 @@
+# Readiness
+
+`/healthz` answers one question: is this process running and able to answer. It is cheap, it touches
+nothing external, and it is not coupled to readiness.
+
+`/readyz` answers three questions, and keeps them apart.
+
+| Question | Field | What it means |
+| --- | --- | --- |
+| Is this deployment configured? | `integrations`, `required_missing` | The settings a deployed process needs are present and complete. Nothing has been asked of any external system |
+| Does the Site have what the platform uses? | `capabilities`, `capability_missing`, `capabilities_probed` | The agency Site was asked whether each DocType the adapters use is readable by the configured credential |
+| Are the dependencies that have no DocTypes reachable? | `dependencies`, `dependency_missing` | Temporal answered a connection attempt |
+
+`scope` says which of these were actually answered: `configuration_only` when no probe was taken, and
+`configuration_and_capabilities` when one was.
+
+## What each check proves, and what it does not
+
+| Check | Proves | Does not prove |
+| --- | --- | --- |
+| Configuration | The process has a Site URL, a credential reference and a Company for the agency, and a host for Temporal | That any of them is reachable, valid, or authorised |
+| `doctype_available` | The endpoint answered, the credential authenticated, and the DocType is readable. The response is validated as a Frappe resource-list envelope, so a 2xx with `data: null`, a non-list, a non-object row or an HTML page is a malformed answer and is refused rather than counted as a pass | That the DocType exists with the fields the adapter writes, that the user may create, update, submit or cancel, or that a document operation will be authorised |
+| Temporal connectivity | A gRPC connection to the configured host and namespace was established and closed. A configured hostname, including a default, is not evidence of this | That the task queue has workers, that the namespace holds the workflows, or that an activity will complete |
+
+The distinctions the endpoint does **not** collapse:
+
+- **endpoint connectivity** — something answered on the host and port;
+- **authentication** — the credential was accepted;
+- **DocType existence** — the app that ships it is installed;
+- **read permissions** — this credential can read it;
+- **write permissions** — nothing here checks this;
+- **operation authorization** — nothing here checks this, and nothing should: probing it by creating
+  a real financial document would be a real posting.
+
+The response's `unverified` list names what readiness deliberately does not prove, so a reader does not
+have to infer it:
+
+- per-customer ERPNext Site capability, which is resolved per customer at execution time;
+- write, submit and cancel permission of the integration users;
+- operation authorization on the Sites;
+- live end-to-end behaviour against a real Frappe, ERPNext or Temporal deployment.
+
+## Fail-closed rules
+
+1. Outside local development, a deployment with required integrations configured but **no probe taken**
+   is not ready (`probe: not_probed`).
+2. A probe that could not be taken is reported as unavailable with the reason, never as a pass. The
+   reason is truncated and never contains a credential.
+3. A required dependency with no probe is `temporal:not_probed` in `dependency_missing`, which is not
+   ready.
+4. Only integrations this deployment has configured are probed. Readiness for an integration that is
+   not configured is not a claim about it; it is `unconfigured` in `integrations` and, outside local
+   development, in `required_missing`.
+5. Development may be convenient: a local process with nothing configured reports ready, with
+   `scope: configuration_only` and an empty capability set. It never reports capabilities it did not
+   check.
+
+## How it is composed
+
+`finance_platform.api.app:app` is the default application, and it uses the real provider:
+`integrations/readiness.py:deployment_capabilities` probes the agency Site (CRM and agency ERPNext
+DocTypes) and Temporal from this deployment's own settings, at the moment readiness is evaluated.
+Nothing is probed at import, so importing the module cannot become a network call.
+
+`create_app(..., capabilities=..., temporal_probe=...)` exists so a test can supply a deterministic
+provider. Supplying neither is not a way to skip the checks: the default provider is what a deployed
+process uses.
+
+## What a deployment still has to verify by hand
+
+The checks above are automated. These are not, and each is a release gate rather than a readiness
+field:
+
+- the roles of the agency and customer integration users, and specifically that the agency user holds
+  no Submit permission on financial documents;
+- the presence of the `platform_operation_key` and `platform_opportunity_id` custom fields;
+- a real Temporal namespace with workers on the task queue;
+- an identity provider, so that any privileged operation can be authorized at all.

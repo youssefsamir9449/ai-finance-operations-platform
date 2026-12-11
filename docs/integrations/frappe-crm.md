@@ -65,9 +65,33 @@ No other route is used. There is no generic "write any DocType" method in the ad
 | `ensure_organization(organization_name)` | Pre-read by `organization_name`; a replay returns the existing organization | Empty name |
 | `ensure_lead(email, first_name, status, …)` | Pre-read by `email`; a replay returns the existing lead | Empty or non-address email, empty `first_name`, empty `status` |
 | `update_lead(name, changes)` | Not applicable: an update is explicit | A field outside the allowlist, or an empty change set |
-| `ensure_deal(organization, status, …)` | Pre-read of the organization's deals; an existing deal in that status is returned | Empty organization or status |
+| `ensure_deal(external_opportunity_id, organization, status, …)` | Exact lookup by the opportunity identifier; the same identifier is always the same Deal | Empty opportunity identifier, organization or status; a Site that cannot store the identifier |
 | `find_deal` / `get_deal` / `find_lead_by_email` | Reads | Empty identifiers |
 | `missing_doctypes()` | Read-only probe | — |
+
+## Deal identity
+
+An organization plus a status does not identify a sales opportunity: one customer can have two
+opportunities at the same stage, and a Deal's status changes as the opportunity moves. A Deal is
+therefore identified by the platform's own opportunity identifier, stored on the Deal in a custom
+field:
+
+| Item | Value |
+| --- | --- |
+| Field | `platform_opportunity_id` |
+| DocType | `CRM Deal` |
+| Fieldtype | Data, unique, not mandatory |
+| Added by | The Site administrator, as a deployment prerequisite. The integration user must not need System Manager to read or write it |
+
+The adapter checks for the field (`deal_identity_supported`) and **refuses to create a Deal** when the
+Site does not have it: a Deal the platform could not find again is a duplicate waiting to happen. The
+lookup is an exact filter on that field, so a matching opportunity is found however old it is and
+however many Deals the organization has.
+
+`find_deals_for_organization` remains, paginated, as a diagnostic read. It is never used to decide
+identity, and no code path calls it to answer "does this opportunity exist".
+
+No claim is made that the field exists on any real Site: none has been inspected.
 
 **A status is never invented.** `status` is a Link to `CRM Lead Status` / `CRM Deal Status`, tables
 the Site defines. The caller supplies the value; the platform does not guess a default, because a
@@ -91,9 +115,13 @@ guessed status would be a real record in the agency's CRM.
 - **No live Site.** No Frappe Site exists for this project. The adapter is exercised against an
   `httpx` transport double that replays the pinned routes and envelopes. Nothing here is evidence of
   live behaviour, and the deployment must not report CRM as verified.
-- **Duplicate leads are possible under concurrency.** The CRM does not enforce uniqueness on `email`,
-  so the pre-read is an idempotency mechanism, not a constraint. Two concurrent creates can produce
-  two leads; that is documented rather than hidden behind a retry that would make it worse.
+- **Lead uniqueness comes from the platform's record, not from the CRM.** The CRM does not enforce
+  uniqueness on `email`, so a create claims the durable idempotency key `crm:lead:<address>` before it
+  sends anything; two concurrent attempts cannot both create, and a replay returns the recorded lead.
+  A Lead created outside the platform, or by an older version that did not record one, is adopted by
+  the pre-read when it is the first row for that address.
+- **Deal identity needs a custom field.** Without `platform_opportunity_id` on the Site, Deal creation
+  is refused. That is a deployment prerequisite, not a fallback.
 - **Statuses and owners are Site data.** The adapter validates that a status is present, not that the
   Site has that status. A wrong value is refused by the Site and surfaces as a permanent error.
 - **Contacts are framework records.** A CRM contact is a `Contact` linked from the deal's child table;

@@ -21,10 +21,10 @@ of it exists today.
 | Bounded agent analysis | `EuronClient.start_agent_run` + schema validation of the result | mocked HTTP transport |
 | Approval | `domain/approvals.py`: single-use authorization with a compare-and-set lifecycle, bound to customer, process, workflow instance, Site, legal entity, Company and a canonical snapshot | unit + contract + security tests |
 | Approver identity | `security/identity.py`: verifier protocol, refusing production verifier, explicit test verifier | unit + security tests; **no provider exists** |
-| Draft creation | `ErpNextClient.create_draft` | mocked HTTP transport |
-| Submit after approval | `submit_document`: gateway scope check, boundary revalidation, atomic claim, `ErpNextClient.submit`, read-back after every outcome | mocked HTTP transport |
+| Draft creation | `create_draft`: the authenticated preparer's scope is minted for this customer and process, bound to the client, and the draft goes through the durable idempotency record | mocked HTTP transport |
+| Submit after approval | `submit_document`: the service account's pre-minted scope, boundary revalidation, atomic claim, `ErpNextClient.submit`, read-back after every outcome | mocked HTTP transport |
 | Read-back verification | `verify_posting`: docstatus plus the expected accounting effect (`domain/gl.py`) compared against every GL entry for the voucher, read through the real adapter with the complete field list and a proven-complete paged read | unit + contract tests, ERPNext-shaped records (`tests/contracts/test_gl_adapter.py`) |
-| Evidence | `domain/evidence.py` hash-linked chain | unit + contract tests |
+| Evidence | `domain/evidence.py` hash-linked chain; reading the customer's document or evidence object requires `evidence.read_document` for the authenticated principal | unit + contract tests |
 | Orchestration | `temporal/workflows/ap_invoice.py` | not executed against a Temporal server |
 
 **This is a mock.** No Docling service, no Euron project, no ERPNext Site and no Temporal cluster

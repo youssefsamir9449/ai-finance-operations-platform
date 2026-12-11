@@ -11,8 +11,11 @@ does.
 2. **No direct database access to an upstream system.** Integrations speak HTTP APIs. A migration
    in this repository never targets another system's schema.
 3. **Money is `Decimal`.** No floats, no LLM output in a financial calculation.
-4. **Every external write is idempotent.** Carry an idempotency key derived from the business
-   payload, and make a replay return the original result.
+4. **Every external write goes through the durable idempotency record.** A create claims a stable
+   key with a payload fingerprint before it sends anything, a replay returns the recorded remote
+   reference, a different payload under the same key is a conflict, and an ambiguous outcome is
+   recorded as uncertain instead of being retried. A pre-read is an adoption step, never the
+   guarantee: `finance_platform.domain.idempotency` and `storage/sql_idempotency.py`.
 5. **Every claim in a document is either verified or marked unresolved.** Do not describe an
    interface as a working integration.
 6. **No secrets, tokens or customer document contents in logs, fixtures or tests.**
