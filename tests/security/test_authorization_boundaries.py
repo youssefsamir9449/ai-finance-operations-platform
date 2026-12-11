@@ -509,8 +509,12 @@ def test_the_agency_adapter_exposes_no_raw_client_and_no_submit_path():
     assert not hasattr(adapter, "client")
     assert not hasattr(adapter, "_client")
     assert not hasattr(adapter, "submit_document")
-    with pytest.raises(UnsupportedOperation):
-        transport.submit_document("Sales Invoice", "SINV-0001")
+    # The transport itself no longer offers a submit method, which is the stronger form of the same
+    # rule: submission is absent rather than refused.
+    assert not hasattr(transport, "submit_document")
+    assert not hasattr(transport, "request")
+    with pytest.raises(AttributeError):
+        transport.submit_document("Sales Invoice", "SINV-0001")  # type: ignore[attr-defined]
     assert site.requests == []
 
 

@@ -18,7 +18,6 @@ from finance_platform.integrations.erpnext.agency import (
     AgencyRequestRefused,
     AgencySiteTransport,
 )
-from finance_platform.integrations.frappe.client import UnsupportedOperation
 from finance_platform.integrations.frappe_crm.client import CRM_REQUIRED_DOCTYPES, FrappeCrmClient
 from finance_platform.security.authorization import (
     AgencyAuthorizer,
@@ -205,10 +204,15 @@ def test_the_agency_transport_still_writes_its_own_company():
 
 
 def test_submission_remains_structurally_impossible():
+    # The agency transport is a facade whose supported API has no submit operation at all, so this is
+    # stronger than the refusal it used to assert: there is no method to call, and nothing reaches
+    # the Site.
     fake = site()
     bound = transport(fake, authorizer=authorizer())
-    with pytest.raises(UnsupportedOperation):
-        bound.submit_document(QUOTATION, "QUO-0001")
+    assert not hasattr(bound, "submit_document")
+    with pytest.raises(AttributeError):
+        bound.submit_document(QUOTATION, "QUO-0001")  # type: ignore[attr-defined]
+    assert AgencySiteTransport.SUBMIT_OPERATION is None
     assert fake.requests == []
 
 

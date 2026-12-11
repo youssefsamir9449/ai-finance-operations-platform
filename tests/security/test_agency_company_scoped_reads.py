@@ -17,6 +17,7 @@ import pytest
 
 from finance_platform.integrations.erpnext.agency import (
     AGENCY_COMPANY_SCOPED_DOCTYPES,
+    _AgencySiteClient,
     AGENCY_REQUIRED_DOCTYPES,
     CUSTOMER,
     PAYMENT_ENTRY,
@@ -233,13 +234,53 @@ def test_a_count_of_another_doctype_is_refused():
     assert fake.requests == []
 
 
-# -- the raw request path ----------------------------------------------
-def test_a_raw_request_cannot_reach_another_doctype():
+# -- the supported API has no raw request at all ------------------------
+def test_the_transport_exposes_no_raw_request_and_no_privileged_window():
+    """The old hole: a caller holding the transport opened a window and sent an unvalidated request.
+
+    The supported API now has neither the window nor a raw request to open it with, and a caller who
+    tries the old sequence gets an AttributeError before anything reaches the Site.
+    """
     fake = site()
+    bound = transport(fake)
+    for name in ("request", "_scoped_call", "_scope", "submit_document", "_client"):
+        assert not hasattr(bound, name), name
+    with pytest.raises(AttributeError):
+        bound.request("GET", f"/api/resource/{QUOTATION}")  # type: ignore[attr-defined]
+    with pytest.raises(AttributeError):
+        bound._scoped_call("raw")  # type: ignore[attr-defined]
+    assert fake.requests == []
+
+
+def test_the_object_that_sends_is_not_part_of_the_supported_api():
+    fake = site()
+    bound = transport(fake)
+    public = {name for name in dir(bound) if not name.startswith("_")}
+    assert "request" not in public
+    assert "submit_document" not in public
+    assert {"get_document", "find_documents", "count_documents", "create_document"} <= public
+
+
+# -- the choke point: reaching the sending object grants nothing --------
+def site_client(fake: FakeFrappeSite, *, company: str = AGENCY) -> _AgencySiteClient:
+    """A direct handle on the object that sends, standing in for a caller who reached it."""
+    return _AgencySiteClient(
+        SITE_A,
+        api_key="integration-key",
+        api_secret="integration-secret",
+        client=fake.client(),
+        sleep=lambda _s: None,
+        authorizer=authorizer(company=company),
+    )
+
+
+def test_a_direct_request_cannot_reach_another_doctype():
+    fake = site()
+    bound = site_client(fake)
     with pytest.raises(AgencyRequestRefused):
-        transport(fake).request("GET", "/api/resource/User/Administrator")
+        bound.request("GET", "/api/resource/User/Administrator")
     with pytest.raises(AgencyRequestRefused):
-        transport(fake).request("POST", "/api/resource/User", json={"email": "x@example.test"})
+        bound.request("POST", "/api/resource/User", json={"email": "x@example.test"})
     assert fake.requests == []
 
 
@@ -254,39 +295,55 @@ def test_a_raw_request_cannot_reach_another_doctype():
         "/api/resource/Quotation/../User/Administrator",
         "/api/resource/%2e%2e/User",
         "/api/v2/doctype/User/count",
+        "/api/v2/document/Quotation/QUO-0001/method/submit",
         "/api/resource/",
         "/",
     ],
 )
-def test_a_raw_request_cannot_reach_a_route_outside_the_agency_doctypes(path: str):
+def test_a_direct_request_cannot_reach_a_route_outside_the_agency_doctypes(path: str):
     fake = site()
     with pytest.raises(AgencyRequestRefused):
-        transport(fake).request("GET", path)
+        site_client(fake).request("GET", path)
     assert fake.requests == []
 
 
-@pytest.mark.parametrize(
-    "path",
-    [
-        f"/api/resource/{QUOTATION}",
-        f"/api/resource/{QUOTATION}/QUO-0001",
-        f"/api/v2/doctype/{QUOTATION}/count",
-        f"/api/resource/{SALES_INVOICE.replace(' ', '%20')}",
-    ],
-)
-def test_the_raw_request_path_is_closed_even_for_agency_routes(path: str):
-    """An allowed route reached directly would still be an unfiltered list or an unchecked write."""
+def test_a_direct_request_cannot_delete_or_post_to_a_document_route():
     fake = site()
-    fake.rows[QUOTATION] = [quotation("QUO-0001", AGENCY)]
+    bound = site_client(fake)
     with pytest.raises(AgencyRequestRefused):
-        transport(fake).request("GET", path, idempotent=True)
+        bound.request("DELETE", f"/api/resource/{QUOTATION}/QUO-0001")
+    with pytest.raises(AgencyRequestRefused):
+        bound.request("POST", f"/api/resource/{QUOTATION}/QUO-0001", json={})
     assert fake.requests == []
 
 
-def test_a_raw_write_cannot_create_a_record_for_another_company():
+def test_a_direct_list_request_still_carries_the_company_filter():
+    """The enforcement is at the choke point, so a direct list is as scoped as a typed one."""
+    fake = site()
+    fake.rows[QUOTATION] = [
+        quotation("QUO-0001", AGENCY),
+        quotation("QUO-0002", OTHER_COMPANY),
+    ]
+    rows = site_client(fake).request("GET", f"/api/resource/{QUOTATION}").json()["data"]
+    assert [row["name"] for row in rows] == ["QUO-0001"]
+    assert ["company", "=", AGENCY] in sent_filters(fake)
+
+
+def test_a_direct_count_request_still_carries_the_company_filter():
+    fake = site()
+    fake.rows[QUOTATION] = [
+        quotation("QUO-0001", AGENCY),
+        quotation("QUO-0002", OTHER_COMPANY),
+    ]
+    count = site_client(fake).request("GET", f"/api/v2/doctype/{QUOTATION}/count").json()["data"]
+    assert count == 1
+    assert ["company", "=", AGENCY] in sent_filters(fake)
+
+
+def test_a_direct_write_cannot_create_a_record_for_another_company():
     fake = site()
     with pytest.raises(AgencyRequestRefused):
-        transport(fake).request(
+        site_client(fake).request(
             "POST",
             f"/api/resource/{QUOTATION}",
             json={"company": OTHER_COMPANY, "party_name": "Acme Trading LLC"},
@@ -294,29 +351,97 @@ def test_a_raw_write_cannot_create_a_record_for_another_company():
     assert fake.requests == []
 
 
-def test_a_raw_list_cannot_skip_the_company_filter():
+def test_a_direct_write_must_name_the_agency_company():
+    fake = site()
+    with pytest.raises(AgencyRequestRefused):
+        site_client(fake).request(
+            "POST", f"/api/resource/{QUOTATION}", json={"party_name": "Acme Trading LLC"}
+        )
+    assert fake.requests == []
+
+
+def test_a_direct_update_cannot_move_a_record_to_another_company():
+    fake = site()
+    fake.rows[PROJECT] = [{"name": "PROJ-0001", "company": AGENCY}]
+    with pytest.raises(AgencyRequestRefused):
+        site_client(fake).request(
+            "PUT", f"/api/resource/{PROJECT}/PROJ-0001", json={"company": OTHER_COMPANY}
+        )
+    assert fake.requests == []
+
+
+def test_a_direct_update_that_does_not_touch_the_company_is_allowed():
+    fake = site()
+    fake.rows[PROJECT] = [{"name": "PROJ-0001", "company": AGENCY}]
+    response = site_client(fake).request(
+        "PUT", f"/api/resource/{PROJECT}/PROJ-0001", json={"status": "Open"}
+    )
+    assert response.status_code == 200
+    assert fake.requests[-1][3] == {"status": "Open"}
+
+
+def test_a_direct_single_document_read_is_company_checked():
+    fake = site()
+    fake.rows[QUOTATION] = [quotation("QUO-0002", OTHER_COMPANY)]
+    with pytest.raises(AgencyRequestRefused):
+        site_client(fake).request("GET", f"/api/resource/{QUOTATION}/QUO-0002")
+
+
+def test_a_direct_list_that_answers_with_a_foreign_row_is_refused():
+    fake = site()
+    fake.overrides[f"/api/resource/{QUOTATION}"] = lambda _request: _json_response(
+        {"data": [quotation("QUO-0003", OTHER_COMPANY)]}
+    )
+    with pytest.raises(AgencyRequestRefused):
+        site_client(fake).request("GET", f"/api/resource/{QUOTATION}")
+
+
+@pytest.mark.parametrize(
+    ("route", "path", "params"),
+    [
+        ("list", f"/api/resource/{QUOTATION}", {"or_filters": '[["company", "=", "Other"]]'}),
+        ("list", f"/api/resource/{QUOTATION}", {"fields": '["name"]', "group_by": "company"}),
+        ("count", f"/api/v2/doctype/{QUOTATION}/count", {"or_filters": "[]"}),
+        ("get", f"/api/resource/{QUOTATION}/QUO-0001", {"fields": '["name"]'}),
+    ],
+)
+def test_a_direct_request_cannot_carry_a_parameter_the_boundary_does_not_understand(
+    route: str, path: str, params: dict[str, Any]
+):
+    """An `or_filters` parameter is a filter dialect the Company check never sees, so it is refused."""
+    fake = site()
+    fake.rows[QUOTATION] = [quotation("QUO-0002", OTHER_COMPANY)]
+    with pytest.raises(AgencyRequestRefused):
+        site_client(fake).request("GET", path, params=params)
+    assert fake.requests == []
+
+
+def test_a_direct_request_with_unreadable_parameters_is_refused():
+    fake = site()
+    bound = site_client(fake)
+    with pytest.raises(AgencyRequestRefused):
+        bound.request("GET", f"/api/resource/{QUOTATION}", params={"filters": "not json"})
+    with pytest.raises(AgencyRequestRefused):
+        bound.request("GET", f"/api/resource/{QUOTATION}", params={"filters": '{"company": "x"}'})
+    assert fake.requests == []
+
+
+# -- concurrency: nothing ambient, so nothing to borrow -----------------
+def test_a_typed_read_in_another_thread_grants_nothing_to_a_direct_request():
+    import threading
+
     fake = site()
     fake.rows[QUOTATION] = [
         quotation("QUO-0001", AGENCY),
         quotation("QUO-0002", OTHER_COMPANY),
     ]
-    with pytest.raises(AgencyRequestRefused):
-        transport(fake).request("GET", f"/api/resource/{QUOTATION}")
-    assert fake.requests == []
-
-
-def test_a_raw_request_from_another_thread_cannot_ride_a_scoped_call():
-    """The scope is per thread: one thread's typed read must not open the raw path for another."""
-    import threading
-
-    fake = site()
     inside = threading.Event()
     release = threading.Event()
 
     def slow(_request):  # type: ignore[no-untyped-def]
         inside.set()
         release.wait(5)
-        return _json_response({"data": []})
+        return _json_response({"data": [quotation("QUO-0001", AGENCY)]})
 
     fake.overrides[f"/api/resource/{QUOTATION}"] = slow
     bound = transport(fake)
@@ -332,12 +457,59 @@ def test_a_raw_request_from_another_thread_cannot_ride_a_scoped_call():
     thread.start()
     assert inside.wait(5)
     try:
+        # While the typed read is in flight in the other thread, a direct request is still refused.
         with pytest.raises(AgencyRequestRefused):
-            bound.request("GET", f"/api/resource/{QUOTATION}")
+            site_client(fake).request("GET", "/api/method/frappe.client.get_list")
     finally:
         release.set()
         thread.join()
     assert errors == []
+
+
+def test_two_concurrent_typed_reads_both_stay_scoped():
+    import threading
+
+    fake = site()
+    fake.rows[QUOTATION] = [
+        quotation("QUO-0001", AGENCY),
+        quotation("QUO-0002", OTHER_COMPANY),
+    ]
+    bound = transport(fake)
+    barrier = threading.Barrier(2)
+    results: list[list[dict[str, Any]]] = []
+
+    def read() -> None:
+        barrier.wait()
+        results.append(bound.find_documents(QUOTATION, []))
+
+    threads = [threading.Thread(target=read) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert [len(rows) for rows in results] == [1, 1]
+    for _method, _path, params, _payload in fake.requests:
+        assert ["company", "=", AGENCY] in json.loads(params["filters"])
+
+
+def test_a_refused_request_leaves_no_window_open():
+    """After a refusal, the next request is scoped exactly as it would have been before it."""
+    fake = site()
+    fake.rows[QUOTATION] = [quotation("QUO-0001", AGENCY)]
+    bound = site_client(fake)
+    with pytest.raises(AgencyRequestRefused):
+        bound.request("GET", "/api/method/frappe.client.submit")
+    rows = bound.request("GET", f"/api/resource/{QUOTATION}").json()["data"]
+    assert [row["name"] for row in rows] == ["QUO-0001"]
+    assert ["company", "=", AGENCY] in sent_filters(fake)
+
+
+def test_a_nested_typed_call_stays_scoped():
+    """`supports_field` runs a list read underneath; it is scoped like any other list."""
+    fake = site()
+    fake.rows[QUOTATION] = [quotation("QUO-0001", AGENCY)]
+    assert transport(fake).supports_field(QUOTATION, "platform_operation_key") is True
+    assert ["company", "=", AGENCY] in sent_filters(fake)
 
 
 def test_the_readiness_probe_still_works_on_an_agency_doctype():
