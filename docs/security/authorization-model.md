@@ -358,3 +358,30 @@ surface is not built yet. When it is, it must:
 | Customer offboarding | Revoke ERPNext API user and Euron project key, remove platform mappings, retain evidence per the contract, delete documents on the agreed schedule |
 
 None of this is automated yet.
+## Customer ERPNext DocType and operation authority
+
+The customer ERPNext request boundary uses an explicit DocType-operation allowlist. In its initial
+accounting scope only `Purchase Invoice` and `GL Entry` are enabled. Unknown DocTypes and
+unapproved operations are denied before transport even when the caller has a broad platform
+operation grant. Resource-route availability does not imply customer integration authority.
+
+The initial policy is deliberately asymmetric:
+
+- `Purchase Invoice`: list, GET and metadata probe require `erpnext.read_document`; create and
+  update require `erpnext.create_draft`; submit requires `erpnext.submit_document` and the
+  existing document-read ownership check. All are Company-bound. Update requires a checked read
+  before writing and validates the returned document after writing.
+- `GL Entry`: list, individual GET, count, the metadata name-only probe and the GL completeness
+  probe require `erpnext.read_gl`. Create, update and submit are not exposed, regardless of the
+  caller's other grants. Normal result rows require Company attribution.
+
+`READ` and `GL_READ` are intentionally distinct capabilities. A customer GL read must not also
+require document-read, and document-read must not substitute for GL-read. Draft-write does not
+authorize reads. Submit alone is insufficient because current Site ownership must first be read and
+validated. The typed Frappe helpers use a narrow authorization hook; the customer ERPNext override
+resolves it through the same DocType-operation policy used at `request()`. Other Frappe subclasses
+retain their existing generic operation mapping.
+
+The allowlist is a platform-side request guard, not a claim about the ERPNext API user's roles or
+Site-side User Permissions. Real Site verification and the staging-dependent controls remain open.
+

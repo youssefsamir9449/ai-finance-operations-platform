@@ -560,3 +560,45 @@ fails closed, but no Site runs it, so no precision has ever been resolved from a
 - Frappe's permission model was reviewed at the call site (`doc.check_permission`), not exercised.
   Which role the platform's API user needs for `submit` on a Purchase Invoice is a question for the
   first real Site.
+
+## Customer DocType-operation allowlist (default deny)
+
+The customer ERPNext client has one explicit, immutable policy registry,
+`CUSTOMER_DOCTYPE_POLICY`. A route being supported by Frappe is not authority to use its
+DocType. The request boundary resolves the canonical parsed DocType and operation against this
+registry before authorization or transport. An unknown DocType, or an operation absent from its
+entry, is refused before an HTTP request. The typed helpers use the same registry and cannot widen
+the set.
+
+| Customer DocType | List / GET / metadata probe | Count / GL probe | Create / update | Submit | Company scope |
+| --- | --- | --- | --- | --- | --- |
+| `Purchase Invoice` | `erpnext.read_document` | Not allowed | `erpnext.create_draft` | `erpnext.submit_document` | Mandatory |
+| `GL Entry` | `erpnext.read_gl` | `erpnext.read_gl` | Denied | Denied | Mandatory |
+
+`Purchase Invoice` update also reads and validates the current document using document-read
+authority before writing, refuses Company reassignment, and validates the update response's identity
+and Company. Submit also reads the current Site document and checks ownership before the supported
+version-specific submit call. The V1 submit body is rebuilt from that Site-read document; caller values
+are not forwarded. Existing approval, workflow, service-account, snapshot and idempotency controls
+remain required above this transport boundary.
+
+`GL Entry` is read-only even when the authority also grants draft-write and submit. A write or submit
+route is denied by the DocType policy before transport. Ordinary GL rows must carry the bound Company.
+The one-name metadata probe and the GL completeness probe remain separate request contracts: metadata
+requests only `fields=["name"]` and a one-row limit; the GL completeness probe carries the approved
+Company and voucher filters plus its offset. Both use GL-read for GL Entry, and neither treats the
+name-only response as an ordinary Company-attributed GL row.
+
+Document-read and GL-read are separate authorities. GL list, individual GET, count and completeness
+probes require GL-read alone. Purchase Invoice list, metadata probe and GET require document-read;
+draft create/update require draft-write, with the update ownership read also requiring document-read.
+Submit requires submit plus the existing document-read ownership check. A generic read or write grant
+does not imply access to another DocType or operation.
+
+A future customer DocType must not be added because its endpoint exists or because another client
+already uses it. Its workflow owner must first define the allowed operations, the operation authority
+for each, Company scope and source of Company identity, input constraints, response and ownership
+checks, submission semantics, and the typed workflow that needs it. Add the entry and zero-network
+refusal tests in the same reviewed change. Validate the resulting behavior against a real Site before
+claiming Site permissions or tenant isolation. No such Site verification is established here.
+

@@ -136,3 +136,29 @@ per privileged call so they cannot go stale.
 
 It does not provide the durable customer registry, the identity provider or the durable approval store.
 Those remain Gates A19, A13 and A12, and the affected operations stay refused until they exist.
+**2e. Customer DocTypes and operations are allowlisted, not inferred from routes.** The customer
+`ErpNextClient` has one immutable `CUSTOMER_DOCTYPE_POLICY` registry. Its only initial entries are
+`Purchase Invoice` and `GL Entry`; each entry names the allowed operations, required platform
+authority, Company-scope flag and response/ownership checks. An unknown DocType or an operation
+missing from its entry is refused before transport. A resource URL that Frappe happens to serve is
+not an allowlist entry. The derived compatibility sets are views of this registry, not independent
+policy sources.
+
+`Purchase Invoice` list, GET and metadata probe use document-read; create and update use draft-write;
+submit uses submit plus a Site-read ownership check. Update checks ownership before PUT and checks the
+returned identity and Company afterwards. `GL Entry` list, GET, count and both name-only probe
+contracts use GL-read and are read-only. GL writes and submit remain refused even if the authorizer
+grants write or submit. Company attribution remains mandatory for normal GL rows; both probe
+contracts retain their distinct name-only request shapes.
+
+Typed methods call a narrow authorization hook. The customer override resolves the DocType and typed
+operation through the same policy as the actual request boundary, so typed GL reads need GL-read only,
+not an unrelated document-read grant. The default hook preserves generic Frappe behavior for agency
+and CRM subclasses.
+
+A future DocType needs a separately reviewed business workflow and a complete policy entry covering
+operations, authorities, Company binding, response/ownership validation, and submit semantics. Neither
+endpoint availability nor a grant for another DocType is sufficient. Unit tests against mocked
+transports do not prove ERPNext Site permissions, User Permissions or production tenant isolation.
+Gate A18 and the staging-dependent gates remain open pending real-Site verification.
+

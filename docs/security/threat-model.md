@@ -197,3 +197,23 @@ listed explicitly in the ADR-0013 inventory.
   are the only enforcement today.
 - Customer-facing ERPNext access is decided (ADR-0010) but unconfigured: no Site, no user, no
   permission set, no executed isolation test.
+## Customer ERPNext DocType default-deny boundary
+
+A customer integration route must pass two independent decisions before transport: its canonical
+route shape must be supported, and its DocType-operation pair must be present in the explicit customer
+accounting policy. The second decision is default-deny. A valid resource URL for `Journal Entry`,
+`Payment Entry`, `Sales Invoice` or another unlisted DocType is not permission to access it.
+Likewise, a broad draft-write grant cannot make `GL Entry` writable.
+
+The approved initial set is `Purchase Invoice` and `GL Entry`. Purchase Invoice reads require
+document-read, draft writes require draft-write, and submission requires submit plus a verified
+document-read ownership step. GL Entry list/get/count/probes are read-only and require GL-read.
+Company binding and response attribution remain mandatory for Company-scoped operations. Direct
+requests and typed helpers resolve the same policy; the generic Frappe hook is unchanged for agency
+and CRM clients.
+
+This removes arbitrary DocType reachability at the platform request boundary. It does not configure
+or prove the ERPNext Site's own user roles, User Permissions, API permissions or network restrictions.
+No real customer Site has been validated, so Gate A18 and the other staging-dependent gates remain
+open.
+
