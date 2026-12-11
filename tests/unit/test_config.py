@@ -58,7 +58,11 @@ def test_debug_logging_is_refused_in_production():
 
 def test_secrets_are_not_in_repr():
     settings = Settings(
-        fuorix={"base_url": "https://fuorix.example.test", "token": "super-secret-token"}  # type: ignore[arg-type]
+        fuorix={
+            "base_url": "https://fuorix.example.test",
+            "service_email": "svc-platform@agency.test",
+            "service_password": "super-secret-token",
+        }  # type: ignore[arg-type]
     )
     assert "super-secret-token" not in repr(settings)
     assert settings.fuorix.state() is IntegrationState.CONFIGURED

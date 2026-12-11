@@ -1,14 +1,27 @@
 """Fuorix over `/api/v1`.
 
-Read-mostly by design. The only write the platform performs is creating an operational task for a
-human. Fuorix keeps its own accounting-shaped records; the platform never writes them and never
-treats them as a ledger.
+Authentication is one story, implemented here and nowhere else:
+
+- the platform holds the credentials of a **dedicated Fuorix service account** (never an employee's
+  account) in OpenBao, at `secret/data/platform/fuorix`;
+- it logs in with `POST /api/v1/auth/login` (email + password) and receives an access token and a
+  refresh token, which live in memory only;
+- the access token's `exp` claim is read so a token is refreshed before it expires;
+- a `401` triggers exactly one refresh (`POST /api/v1/auth/refresh`), falling back to a fresh login
+  if the refresh token is no longer valid, and then the original call is retried once;
+- a `403` is a permission the service account does not hold: refused, never retried.
+
+Fuorix has no machine-credential type, so a service user account is the mechanism. That is a
+workaround for an upstream gap, and it is what the code implements.
 """
 
 from __future__ import annotations
 
+import base64
+import json
 from dataclasses import dataclass
-from typing import Any, Mapping
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable, Mapping
 
 from pydantic import SecretStr
 
@@ -23,11 +36,28 @@ from finance_platform.logging import get_logger
 
 log = get_logger("finance_platform.integrations.fuorix")
 
+#: Refresh this long before the access token's `exp`, to avoid racing the clock.
+REFRESH_SKEW = timedelta(seconds=30)
+
 
 def _secret(value: SecretStr | str | None) -> str | None:
     if value is None:
         return None
     return value.get_secret_value() if isinstance(value, SecretStr) else value
+
+
+def jwt_expiry(token: str) -> datetime | None:
+    """Read `exp` from a JWT without verifying it. Used only to schedule a refresh."""
+    try:
+        payload_b64 = token.split(".")[1]
+        padded = payload_b64 + "=" * (-len(payload_b64) % 4)
+        claims = json.loads(base64.urlsafe_b64decode(padded))
+        exp = claims.get("exp")
+        if isinstance(exp, (int, float)):
+            return datetime.fromtimestamp(float(exp), tz=timezone.utc)
+    except (IndexError, ValueError, TypeError):
+        return None
+    return None
 
 
 @dataclass(frozen=True)
@@ -45,37 +75,106 @@ class FuorixClient(HttpAdapter):
         self,
         base_url: str,
         *,
-        token: SecretStr | str | None = None,
+        service_email: str,
+        service_password: SecretStr | str,
         timeout: float = 10.0,
+        clock: Callable[[], datetime] | None = None,
         **kw: Any,
     ) -> None:
         super().__init__(base_url, timeout=timeout, **kw)
-        self._token = _secret(token)
+        self._email = service_email
+        self._password = _secret(service_password) or ""
+        self._clock = clock or (lambda: datetime.now(tz=timezone.utc))
+        self._access_token: str | None = None
+        self._refresh_token: str | None = None
+        self._access_expires_at: datetime | None = None
+        self.login_count = 0
+        self.refresh_count = 0
+        self._reauthenticating = False
 
+    # -- credentials -----------------------------------------------------
     def _default_headers(self) -> dict[str, str]:
         headers = {"Accept": "application/json", "Content-Type": "application/json"}
-        if self._token:
-            headers["Authorization"] = f"Bearer {self._token}"
+        if self._access_token:
+            headers["Authorization"] = f"Bearer {self._access_token}"
         return headers
 
-    def authenticate(self, *, email: str, password: SecretStr | str) -> None:
-        """Exchange a service user's credentials for a short-lived access token.
+    def _store_tokens(self, body: Mapping[str, Any]) -> None:
+        access = body.get("access_token")
+        if not access:
+            raise AuthenticationError(self.service, "login", "no access token in response")
+        self._access_token = str(access)
+        refresh = body.get("refresh_token")
+        self._refresh_token = str(refresh) if refresh else self._refresh_token
+        self._access_expires_at = jwt_expiry(self._access_token)
 
-        Fuorix exposes a user login, not a machine credential: see the gap recorded in
-        docs/integrations/fuorix.md.
-        """
-        response = self.request(
+    def login(self) -> None:
+        """Authenticate the service account. Raises AuthenticationError when refused."""
+        response = super().request(
             "POST",
             "/api/v1/auth/login",
-            json={"email": email, "password": _secret(password)},
+            json={"email": self._email, "password": self._password},
             operation="login",
+            allow_reauth=False,
         )
-        body = json_body(response, service=self.service, operation="login")
-        token = body.get("access_token") if isinstance(body, dict) else None
-        if not token:
-            raise AuthenticationError(self.service, "login", "no access token in response")
-        self._token = str(token)
+        self.login_count += 1
+        self._store_tokens(json_body(response, service=self.service, operation="login"))
+        log.info("fuorix service account authenticated")
 
+    def refresh(self) -> bool:
+        """Refresh the access token. Returns False when the refresh token is unusable."""
+        if not self._refresh_token:
+            return False
+        response = super().request(
+            "POST",
+            "/api/v1/auth/refresh",
+            json={"refresh_token": self._refresh_token},
+            operation="refresh",
+            allow_reauth=False,
+        )
+        self.refresh_count += 1
+        self._store_tokens(json_body(response, service=self.service, operation="refresh"))
+        return True
+
+    def _reauth(self) -> bool:
+        """One re-authentication attempt after a 401: refresh first, then a fresh login.
+
+        Re-entrant calls (a 401 on the refresh or login call itself) return False so a rejected
+        credential fails closed instead of looping.
+        """
+        if self._reauthenticating:
+            return False
+        self._reauthenticating = True
+        try:
+            try:
+                if self.refresh():
+                    return True
+            except AuthenticationError:
+                log.info("refresh token rejected; falling back to a fresh login")
+            self._access_token = None
+            self._refresh_token = None
+            try:
+                self.login()
+            except AuthenticationError:
+                return False
+            return True
+        finally:
+            self._reauthenticating = False
+
+    def _ensure_token(self) -> None:
+        if not self._access_token:
+            self.login()
+            return
+        expires = self._access_expires_at
+        if expires is not None and self._clock() >= expires - REFRESH_SKEW:
+            if not self.refresh():
+                self.login()
+
+    def request(self, *args: Any, **kwargs: Any) -> Any:  # type: ignore[override]
+        self._ensure_token()
+        return super().request(*args, **kwargs)
+
+    # -- reads -----------------------------------------------------------
     def get_client(self, client_id: str) -> dict[str, Any]:
         response = self.request(
             "GET", f"/api/v1/clients/{client_id}", idempotent=True, operation="get client"
@@ -119,6 +218,7 @@ class FuorixClient(HttpAdapter):
                 return str(row.get("id"))
         return None
 
+    # -- the one write ---------------------------------------------------
     def ensure_task(
         self,
         *,

@@ -49,7 +49,11 @@ class PermanentError(ExternalServiceError):
 
 
 class AuthenticationError(PermanentError):
-    pass
+    """Credentials were rejected. One re-authentication attempt is allowed."""
+
+
+class ForbiddenError(PermanentError):
+    """Credentials are valid but the identity lacks the permission. Never retried."""
 
 
 class NotFoundError(PermanentError):
@@ -99,6 +103,13 @@ class HttpAdapter:
     def _default_headers(self) -> dict[str, str]:
         return {"Accept": "application/json"}
 
+    def _reauth(self) -> bool:
+        """Refresh credentials after a 401. Returns True when a retry should be attempted.
+
+        Base adapters have nothing to refresh. Adapters that hold a session override this.
+        """
+        return False
+
     # -- request path ----------------------------------------------------
     def request(
         self,
@@ -110,6 +121,7 @@ class HttpAdapter:
         headers: Mapping[str, str] | None = None,
         idempotent: bool = False,
         operation: str | None = None,
+        allow_reauth: bool = True,
     ) -> httpx.Response:
         operation = operation or f"{method.upper()} {path}"
         merged = {
@@ -118,6 +130,7 @@ class HttpAdapter:
             **dict(headers or {}),
         }
         attempt = 1
+        reauthenticated = False
         while True:
             error: ExternalServiceError
             try:
@@ -132,6 +145,19 @@ class HttpAdapter:
                 if response.status_code < 400:
                     return response
                 error = self._error_for(response, operation)
+
+            if (
+                isinstance(error, AuthenticationError)
+                and allow_reauth
+                and not reauthenticated
+            ):
+                if self._reauth():
+                    reauthenticated = True
+                    log.info(
+                        "credentials refreshed after 401",
+                        extra={"service": self.service, "operation": operation},
+                    )
+                    continue
 
             if error.retryable and idempotent and attempt < self._retry.max_attempts:
                 delay = self._retry.delay_for(attempt)
@@ -168,9 +194,13 @@ class HttpAdapter:
             pass
 
         kwargs: dict[str, Any] = {"status_code": status, "code": code}
-        if status in (401, 403):
+        if status == 401:
             return AuthenticationError(
                 self.service, operation, f"authentication rejected ({status})", **kwargs
+            )
+        if status == 403:
+            return ForbiddenError(
+                self.service, operation, f"permission denied ({status}): {message}", **kwargs
             )
         if status == 404:
             return NotFoundError(self.service, operation, f"not found: {message}", **kwargs)

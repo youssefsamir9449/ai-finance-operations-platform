@@ -11,61 +11,98 @@ service projects and milestones, operational tasks, staff and teams, time tracki
 portal, and operational billing for agency services. The platform reads what it needs and creates
 operational tasks. It never mirrors Fuorix records and never writes accounting data into Fuorix.
 
+## Authentication: one mechanism
+
+Fuorix authenticates **users** with email and password and issues an access token and a refresh
+token (`backend/app/api/v1/auth.py`: `POST /login`, `POST /refresh`, `POST /logout`; response shape
+`Token{access_token, refresh_token, token_type}` in `backend/app/schemas/auth.py`). There is no
+machine-credential type in the reviewed source.
+
+The platform therefore uses **one dedicated Fuorix service account** — a user account created for
+the platform alone, never an employee's account and never an administrator:
+
+| Aspect | What it is |
+| --- | --- |
+| Identity | `svc-platform@<agency-domain>`, one account, owned by the platform's operations team |
+| Role | The narrowest role that can read clients, projects and tasks and create operational tasks. No finance module, no expenses, no user or role administration, no credentials vault, no email sending |
+| Where the credentials live | OpenBao, `secret/data/platform/fuorix`, fields `email` and `password` |
+| Where they are configured | `FINPLAT_FUORIX__SERVICE_EMAIL`, `FINPLAT_FUORIX__SERVICE_PASSWORD` (local development only) |
+| Where tokens live | Memory, for the lifetime of the client. Never written to disk, never logged, never in a prompt |
+| Rotation | Rotate the service account password in Fuorix, write a new version to OpenBao, restart the adapter. No code change |
+
+### Token lifecycle, as implemented
+
+1. On the first call the client logs in with the service account (`POST /api/v1/auth/login`).
+2. It reads the access token's `exp` claim (without verifying the signature — this is only used to
+   schedule a refresh) and refreshes when the token is within 30 seconds of expiry
+   (`POST /api/v1/auth/refresh` with `refresh_token`).
+3. A `401` on any call triggers **exactly one** re-authentication: refresh first, then a fresh login
+   if the refresh token is no longer accepted. The original call is then retried once.
+4. A `403` is a permission the service account does not hold. It is refused immediately and never
+   retried, because retrying cannot grant a permission.
+5. If the account is revoked or the password is wrong, login fails and the client raises
+   `AuthenticationError` without looping (a re-entrant re-auth attempt is refused).
+
+This behaviour lives in `integrations/fuorix/client.py` and `integrations/base.py` (the
+`_reauth()` hook). Configuration, adapter and this document describe the same mechanism.
+
 ## What was verified in the source
 
 | Fact | Where |
 | --- | --- |
 | FastAPI application with a versioned router tree | `backend/app/main.py` (imports 36 routers under `app.api.v1`) |
-| JWT bearer authentication, access + refresh tokens, token versioning | `backend/app/api/v1/auth.py` (`POST /login`, `POST /refresh`, `POST /logout`), `backend/app/api/deps.py::get_current_user`, `app/core/security.py::decode_token`, `token_version_matches` |
-| Connector (MCP) tokens are restricted to an allowlist of routes, default closed | `backend/app/core/mcp_policy.py`, enforced in `deps.py::_enforce_connector` |
-| Role-based access with row-level scoping (Admin, Manager, Employee, QA, Client) | `backend/app/models/user.py`, `role.py`, README "RBAC" section |
-| Finance records are operational billing, not a ledger | `backend/app/models/finance.py` (`Invoice`, `InvoiceItem`, `Payment`, `Expense`; `Numeric(14,2)`, status `draft/sent/paid/overdue`) |
-| Client, project, task, quote and agreement CRUD endpoints | `backend/app/api/v1/{clients,projects,tasks,quotes,agreements}.py` |
-| A thin MCP server that calls the REST API as the signed-in user | `mcp/server.py` (module docstring: "This process is a thin API client") |
-| A substantial backend test suite | `backend/tests/` (includes `test_finance_integrity.py`, `test_money_visibility.py`, `test_permissions.py`) |
+| Email/password login returning an access and a refresh token | `backend/app/api/v1/auth.py`, `backend/app/schemas/auth.py` (`LoginRequest`, `RefreshRequest`, `Token`) |
+| Refresh endpoint and refresh-token validation | `backend/app/api/v1/auth.py:104`, `backend/app/services/auth_service.py::refresh_access_token` |
+| Token versioning revokes every session on password reset | `backend/app/api/v1/auth.py` (`token_version` increment), `deps.py::get_current_user` |
+| Connector (MCP) tokens are restricted to an allowlist of routes, default closed | `backend/app/core/mcp_policy.py` |
+| Role-based access with row-level scoping (Admin, Manager, Employee, QA, Client) | `backend/app/models/user.py`, `role.py`, README "RBAC" |
+| Finance records are operational billing, not a ledger | `backend/app/models/finance.py` (`Invoice`, `InvoiceItem`, `Payment`, `Expense`) |
+| Client, project, task, quote and agreement endpoints | `backend/app/api/v1/{clients,projects,tasks,quotes,agreements}.py` |
+| A thin MCP server that calls the REST API as the signed-in user | `mcp/server.py` |
+| A substantial backend test suite | `backend/tests/` (includes `test_finance_integrity.py`, `test_permissions.py`) |
 
 ## Contract implemented by this platform
 
-Base URL `FINPLAT_FUORIX__BASE_URL`; all paths under `/api/v1`.
+Base URL `FINPLAT_FUORIX__BASE_URL`; paths under `/api/v1`.
 
 | Operation | Method and path | Used for |
 | --- | --- | --- |
-| Authenticate a service user | `POST /auth/login` | Obtain an access token for a scoped service account |
+| Authenticate the service account | `POST /auth/login` | Obtain access and refresh tokens |
+| Refresh | `POST /auth/refresh` | Extend a session before expiry |
 | Read a customer | `GET /clients/{client_id}` | Resolve the Fuorix client behind a platform customer |
-| List a customer's projects | `GET /projects` | Find the service project an engagement runs under |
+| List projects | `GET /projects` | Find the service project an engagement runs under |
+| Read a task | `GET /tasks/{task_id}` | Confirm a task exists before referencing it |
+| Search tasks | `GET /tasks?project_id=&search=` | Idempotency check before creating a task |
 | Create an operational task | `POST /tasks` | Ask a human to act (for example, request a corrected invoice) |
-| Read a task | `GET /tasks/{task_id}` | Confirm the task exists before referencing it |
 
-Authentication: `Authorization: Bearer <access token>` obtained from `/auth/login` with a dedicated
-service user. The service user holds the narrowest role that permits the operations above; the
-platform never uses an admin account. Tokens are held in `SecretStr`, refreshed on 401 once, and
-never logged.
+`POST /tasks` is the only write. The platform never calls Fuorix's finance writes, never deletes
+anything, and never touches users, roles, teams or the credentials vault.
 
 ## Behaviour the platform must respect
 
-- Fuorix enforces its own RBAC and row scoping; a platform call succeeds only within the service
-  user's role. A denial is a permanent error, not something to retry.
-- `POST /tasks` is a write without a native idempotency key. The platform derives an idempotency key
-  from (customer, process instance, step) and checks for an existing open task with the same
-  reference before creating a second one. Residual race documented in the adapter.
-- Deletes are never called. The platform does not delete Fuorix records.
-- The platform does not call `/finance/*` writes: Fuorix billing is Fuorix's, and the agency's
-  statutory accounting is in the agency's own ERPNext Site.
+- Fuorix enforces its own RBAC and row scoping; a call succeeds only within the service account's
+  role. A denial is permanent.
+- `POST /tasks` has no native idempotency key, so the platform searches for an existing open task
+  with the same process reference before creating one. Residual race documented in the adapter.
+- Deletes are never called.
 
 ## Gaps and unverified areas
 
-- No dedicated machine-to-machine credential was found in the reviewed source: authentication is a
-  user login producing a JWT. A long-lived service identity (or a documented API-key mechanism) is
-  an open question for Fuorix. Until it exists, the platform stores a service-user credential in
-  OpenBao and refreshes it, which is a workaround, not a design.
-- Webhooks: `backend/app/api/v1/webhooks.py` implements a Calendly receiver; there is no general
-  outbound event stream the platform can subscribe to. Fuorix-side change detection therefore needs
-  polling or a future feature. Recorded as a gap.
-- Rate limits: `backend/app/core/rate_limit.py` exists but the published limits for API clients were
-  not established from the source.
+- **No machine credential upstream.** A service user account is a workaround: it is a real user
+  row in Fuorix, subject to password policy and to being disabled like any user. A purpose-built
+  API credential (scoped token or service principal) is the correct long-term shape and is a gap to
+  raise upstream. Until then, the service account is locked down by role, owned by operations, and
+  its password rotates on a schedule.
+- **No outbound event stream.** `backend/app/api/v1/webhooks.py` implements a Calendly receiver
+  only. Change detection needs polling or a future Fuorix feature.
+- **Rate limits** exist in the source (`backend/app/core/rate_limit.py`) but the published limits
+  for API clients were not established.
+- **No live instance** was exercised. Every Fuorix call in the tests is served by a mocked
+  transport (`tests/contracts/test_fuorix_adapter.py`).
 
 ## Adapter
 
 `src/finance_platform/integrations/fuorix/client.py`. Read-mostly; the only write is operational
-task creation. Contract tests in `tests/contracts/test_fuorix_adapter.py` cover timeout, 401
-refresh, 403 permanent failure, duplicate task creation and 5xx retry.
+task creation. Contract tests cover: first-call authentication, proactive refresh from the token's
+`exp`, refresh-then-retry on `401`, fallback to a fresh login when the refresh token is stale, a
+revoked account failing closed without looping, and a `403` refused without retry.

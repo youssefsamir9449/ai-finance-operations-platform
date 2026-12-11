@@ -48,12 +48,22 @@ def _state(*, required: bool, values: tuple[object, ...]) -> IntegrationState:
 
 
 class FuorixSettings(_Section):
+    """A dedicated Fuorix service account, not an employee account.
+
+    Fuorix authenticates users with email and password and issues an access and a refresh token;
+    it has no machine-credential type. The platform therefore holds one dedicated service user's
+    credentials in OpenBao and logs in as that user. See docs/integrations/fuorix.md.
+    """
+
     base_url: str | None = None
-    token: SecretStr | None = None
+    service_email: str | None = None
+    service_password: SecretStr | None = None
     timeout_seconds: float = Field(default=10.0, gt=0)
 
     def state(self) -> IntegrationState:
-        return _state(required=True, values=(self.base_url, self.token))
+        return _state(
+            required=True, values=(self.base_url, self.service_email, self.service_password)
+        )
 
 
 class EuronSettings(_Section):
