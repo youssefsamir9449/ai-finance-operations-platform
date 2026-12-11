@@ -161,6 +161,63 @@ The precision method is authorized as a GL read, not a document read: it exists 
 effect, and a caller that may read documents should not thereby be able to read the precision
 configuration.
 
+### Registry-derived Company binding
+
+The customer Company boundary is not inferred from an invoice. `APInvoiceActivities._binding()`
+resolves the requested customer and legal-entity code through the trusted `ClientRegistry`, then
+builds `SiteBindingInfo` from the registry's Site name, base URL, credential reference, legal-entity
+code, Company name and currency. The worker's customer factory copies those values into the frozen
+`ErpNextCompanyBinding` with `from_site_binding()`. Before using the client, the activity compares
+the factory's complete binding to the independently resolved expected binding. A factory that
+returns an unbound or differently bound client is refused. The worker also resolves the customer
+credential from that same registry record and checks that its endpoint and secret reference agree.
+
+`CustomerAuthorizer` is bound to that same customer, Site, endpoint, credential reference, legal
+entity, Company and currency; the gateway re-resolves the registry mapping on each authorization.
+The request boundary refuses to bind a customer authority whose identity does not match the
+immutable Company binding. The invoice payload, workflow signal and agent output may describe the
+transaction, but none can select or replace the Company, Site, endpoint, legal entity or credential.
+
+The explicitly Company-scoped DocTypes in this workflow are `Purchase Invoice` and `GL Entry`.
+This is an allowlist, not an assumption that every ERPNext DocType carries a `company` field.
+For these two types, the boundary enforces the bound Company on list and count filters; normal list
+reads also fetch and validate Company attribution. A single-document read, create, update and
+submit are checked against the same Company. Create requires the Company in the outbound document
+and validates the response. Update reads and validates ownership before `PUT`, refuses a Company
+change, and validates the response. Submit reads and validates the current document before the
+version-specific submit route. Precision reads require the exact bound Company and currency.
+
+Two one-column probes are deliberately different from a normal list. The metadata probe is exactly
+`fields=["name"]` and `limit_page_length=1`, with no caller query parameters beyond those two; the
+boundary adds the trusted Company filter, but does not append `company` to the response fields or
+require a Company field in the returned name-only row. The GL completeness probe is a one-row
+`GL Entry` query with the approved voucher and Company filters and an offset; it also requests only
+`name`. Its result is used only to detect a row beyond the counted range, not consumed as an owned
+GL record. Normal GL pages still request Company and reject any row with missing or foreign
+Company attribution. GL list/probe/count requests are authorized as GL reads at the request
+boundary, not merely as ordinary document reads.
+
+Malformed GL response envelopes and row shapes remain `GLResponseMalformed`; a structurally
+readable GL row whose Company attribution is absent or foreign is an isolation failure translated
+by the typed GL adapter to `GLResultIncomplete`, so it cannot be consumed by posting verification.
+Pagination/count disagreement, an extra row beyond the count, and an unreadable completeness probe
+also fail as incomplete. None of these cases is converted to an empty result.
+
+The submit route is tied to the configured API version. A v2 client accepts only the v2 document
+submit route and no caller-supplied document body; a v1 client accepts only
+`frappe.client.submit` with a document reference. In either case the client reads the current Site
+document under the same Company boundary and uses that read-back document, not caller-supplied
+fields. Submission requires both document-read/ownership and submit authorization. A client with
+`SUBMIT_OPERATION = None` cannot submit through either direct or typed paths.
+
+Ownership reads before update or submit are preconditions, not locks. A change at the Site between
+the read and write is a time-of-check/time-of-use window; only the customer's actual ERPNext
+permissions and deployment/network controls can close that window. All checks described here are
+unit-tested against mocked transports. No real customer Site has been tested, so Site permissions,
+atomic isolation, deployment and tenant isolation remain unverified; Gate A18 and the staging
+verification gates remain open.
+
+
 ### The agency transport's own surface
 
 The agency Site has a second, narrower client: `AgencySiteTransport`, the transport `AgencyErpNext`
