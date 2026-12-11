@@ -64,6 +64,33 @@ field value, so a change between the read and the write is closed only by the Si
 permissions (Gate A18, never inspected) and the network policy. The platform does not claim atomicity
 it does not have, and an update needs read authority as well as write authority.
 
+**2c. The customer Company is derived from the registry, not the invoice.** The activity resolves
+the requested customer and legal-entity code through `ClientRegistry` to a `SiteBindingInfo` with
+customer, Site, URL, credential reference, legal entity, Company and currency. The worker factory
+copies those values into a frozen `ErpNextCompanyBinding`; the activity compares the factory result
+with the independently resolved binding before using it. The `CustomerAuthorizer` and the gateway
+must describe the same customer, Site, endpoint, credential reference, legal entity, Company and
+currency. A mismatch or absent binding refuses the Company-scoped call. The invoice payload,
+workflow signal and agent output cannot provide or override any of those values. The initial explicit
+Company-scoped DocTypes are `Purchase Invoice` and `GL Entry`, not every DocType in ERPNext.
+
+**2d. A probe is not a list, and a GL response has three distinct failure classes.** The metadata
+probe is exactly one `name` field and a one-row limit; its request receives the bound Company filter,
+but neither an added Company response column nor a Company field in the one-column result is
+required. The GL completeness probe is a filtered one-row `GL Entry` request with the same
+name-only contract and an offset, used only to detect rows beyond the count. Normal GL pages still
+request and validate Company attribution. Malformed response shapes remain `GLResponseMalformed`;
+a readable row with missing or foreign Company attribution is an isolation refusal surfaced as
+`GLResultIncomplete`; count/page disagreement and extra rows are also incomplete results. No
+malformed or unreadable response is converted to an empty set.
+
+Submit routes are bound to the client's configured API version. V2 uses only the v2 document submit
+route and accepts no caller-supplied document body. V1 uses only `frappe.client.submit` with a
+doctype/name reference. Both paths read the current Site document and validate Company ownership
+before submitting; v1 discards caller-supplied document fields in favour of the read-back document.
+Submission requires read/ownership plus submit authority, and a client with `SUBMIT_OPERATION =
+None` has no direct or typed submit path.
+
 **3. A document is read for one customer.** `storage.read_document` attributes the key to a customer
 and refuses anything that is not exactly the documented key shape, then verifies the bytes against the
 receipt's digest. Every store implementation goes through it. `APInvoiceRequest` refuses a receipt that
@@ -88,6 +115,13 @@ per privileged call so they cannot go stale.
   must build a new client, which is what the activity factories already do.
 - The agency transport is narrower than the generic client: a new agency DocType needs to be added to
   its allowlist deliberately, and a new Company-scoped DocType needs its Company field named.
+- The customer Company binding is defense in depth derived from the trusted registry; it does not
+  replace ERPNext's own role permissions, User Permissions or network controls. Company-scoped
+  reads, create, update and submit are checked in the customer request boundary, but read-before-write
+  is not an atomic lock. Gate A18 and real-Site/staging verification remain open.
+- The metadata and GL completeness probes deliberately request only `name`; their Company filter is
+  constructed from the immutable binding, not from caller data. Normal GL rows still need an explicit
+  matching Company before they can reach posting verification.
 - A document read now costs one hash of the bytes. That is the price of proving the object is the one
   the receipt describes, and it happens before extraction rather than after.
 - A blocked write is a visible, resolvable state rather than a silent retry. Operators will see
