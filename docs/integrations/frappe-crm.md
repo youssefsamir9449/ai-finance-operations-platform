@@ -22,8 +22,10 @@ generic call to reach another app's records on the same Site.
 The write policy is default-deny, and it is enforced at the request boundary, so a typed method, an
 inherited generic `create_document`/`update_document` and a direct `request()` all get the same answer.
 A DocType with no entry cannot be written at all; a DocType with an entry but no key for an operation
-cannot be written that way. "No policy" is never read as "no limits", so a future CRM DocType, or a new
-operation on an existing one, is refused until somebody decides what it may write and says so here.
+cannot be written that way; and an operation whose allowlist is empty is refused too. "No policy" is
+never read as "no limits", so a future CRM DocType, or a new operation on an existing one, is refused
+until somebody decides what it may write and says so here. The create-only idempotency field cannot
+rescue an empty policy either: the empty allowlist is refused before any create-only field is added.
 
 | DocType | Create | Update | Read | Fields |
 | --- | --- | --- | --- | --- |

@@ -339,10 +339,21 @@ class FrappeCrmClient(FrappeClient):
                 + ", ".join(sorted(policy))
                 + " is supported on it",
             )
-        if operation == "create":
-            allowed = allowed | self.CREATE_ONLY_FIELDS.get(doctype, frozenset())
+        if not allowed:
+            # An empty allowlist is a refusal, not a permission that happens to permit nothing: with
+            # an empty payload it would let a write through, and the create-only allowance below
+            # would make it look non-empty for a payload that carried only that field.
+            raise CrmRequestRefused(
+                label,
+                f"the platform does not {operation} a {doctype}: its {operation} policy allows no "
+                "fields, and an empty allowlist is a refusal rather than permission",
+            )
         if not isinstance(payload, Mapping):
             raise CrmRequestRefused(label, "a write must carry an object payload")
+        if operation == "create":
+            # Only a create, and only the fields declared for this DocType: an allowance never
+            # rescues an empty policy, because the empty policy is refused above.
+            allowed = allowed | self.CREATE_ONLY_FIELDS.get(doctype, frozenset())
         refused = sorted(set(payload) - allowed)
         if refused:
             # The typed operations restrict which fields the platform may write (a lead's
