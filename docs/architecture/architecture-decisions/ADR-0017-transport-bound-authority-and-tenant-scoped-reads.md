@@ -52,13 +52,16 @@ caller who reaches the sending method directly is decided by the same authority:
 nothing sends nothing, and a read grant does not authorize a write. The typed methods keep their own
 authorization as the first check; the boundary check is the same authority, never a weaker one.
 
-**2b. An update must establish ownership, and the limit of that is stated.** A Company-scoped update
-reads the target document through the authorized, Company-checked path before the `PUT` and refuses a
-document belonging to another Company, naming none, or unreadable; the response's Company is validated
-afterwards. This is a precondition, not a lock: Frappe's REST surface has no conditional update on a
-field value, so a change between the read and the write is closed only by the Site's own role
-permissions (Gate A18, never inspected) and the network policy. The platform does not claim atomicity
-it does not have, and an update needs read authority as well as write authority.
+**2b. An update establishes ownership inside the write, not before it.** The first version of this
+decision read the target document before the `PUT` and stated the residual: a read is a precondition,
+not a lock, and a Company change in between was closed only by the Site's role permissions. That is
+true and it is not good enough, so the path changed. A Company-scoped document is no longer written
+through the resource routes: the transport refuses that route and sends one named Site-side method,
+which locks the document, checks its Company, refuses a reassignment, checks the caller's write
+permission and applies an allowlisted field set in one transaction. The client validates the Company
+in the answer. A Site without the method refuses the update - fail closed - rather than falling back.
+The atomicity is the Site's transaction, and whether the Site provides it is Gate A18, which needs a
+real Site and is `BLOCKED`.
 
 **3. A document is read for one customer.** `storage.read_document` attributes the key to a customer
 and refuses anything that is not exactly the documented key shape, then verifies the bytes against the
