@@ -33,7 +33,12 @@ from finance_platform.domain.idempotency import (
     IdempotentWriter,
 )
 from finance_platform.integrations.base import PermanentError
-from finance_platform.integrations.frappe.client import FrappeClient, _normalise_url
+from finance_platform.integrations.frappe.client import (
+    ROUTE_PARAMS,
+    FrappeClient,
+    _normalise_url,
+    resource_route,
+)
 from finance_platform.security.authorization import (
     AgencyAuthorizer,
     AgencyContext,
@@ -212,6 +217,43 @@ class FrappeCrmClient(FrappeClient):
         )
         self._idempotency = idempotency
         self._writer = IdempotentWriter(store=idempotency) if idempotency is not None else None
+
+    #: The DocTypes the CRM operations need. A request for anything else never leaves this client.
+    ALLOWED_DOCTYPES = CRM_REQUIRED_DOCTYPES
+    #: The query parameters each route may carry. A parameter the client cannot reason about - such
+    #: as `or_filters`, which is a filter dialect no check here sees - is refused, not forwarded.
+    ALLOWED_PARAMS = ROUTE_PARAMS
+
+    def request(self, method, path, *, params=None, json=None, **kw):  # type: ignore[no-untyped-def]
+        """Send one request for the agency's CRM, or refuse it.
+
+        The operations above are purpose-specific, but this client inherits generic reads and writes
+        from the Frappe client, so the DocType boundary has to be enforced where the request is sent
+        rather than only in the methods this class happens to define. Only the CRM DocTypes' resource
+        routes and their v2 count exist here: no `/api/method/...` RPC, no submit route, no other
+        DocType, and no parameter this client does not understand.
+        """
+        parsed = resource_route(method, path)
+        if parsed is None:
+            raise CrmRequestRefused(
+                f"{method} {path}",
+                "the CRM client reaches only the CRM DocTypes' resource routes and their v2 count: "
+                "no RPC, no submit route, and no other DocType",
+            )
+        route, doctype = parsed
+        if doctype not in self.ALLOWED_DOCTYPES:
+            raise CrmRequestRefused(
+                f"{route} {doctype}",
+                f"{doctype!r} is not one of the CRM DocTypes this client may touch",
+            )
+        unknown = set(params or {}) - self.ALLOWED_PARAMS[route]
+        if unknown:
+            raise CrmRequestRefused(
+                f"{route} {doctype}",
+                f"the CRM client does not send {sorted(unknown)}: a parameter it does not understand "
+                "is one it cannot keep inside its own records",
+            )
+        return super().request(method, path, params=params, json=json, **kw)
 
     def ensure_authorizer(self, authorizer, *, allow_same_authority: bool = True) -> None:  # type: ignore[no-untyped-def]
         """Only an agency boundary may drive the CRM client. `DenyAll` is the unbound state."""

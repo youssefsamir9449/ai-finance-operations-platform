@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import json
 from typing import Any, ClassVar, Mapping, Sequence
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 from pydantic import SecretStr
 
@@ -59,6 +59,51 @@ def _secret(value: SecretStr | str) -> str:
 
 def _json(value: Any) -> str:
     return json.dumps(value)
+
+
+#: The query parameters each route may carry. A parameter a boundary does not understand is a
+#: parameter it cannot reason about, so the transports that enforce one refuse anything outside it.
+ROUTE_PARAMS: dict[str, frozenset[str]] = {
+    "list": frozenset({"filters", "fields", "limit_page_length", "limit_start", "order_by"}),
+    "count": frozenset({"filters"}),
+    "get": frozenset(),
+    "create": frozenset(),
+    "update": frozenset(),
+}
+
+
+def resource_route(method: str, path: str) -> tuple[str, str] | None:
+    """What a Frappe resource path would do, or None if it is not one of the routes below.
+
+    Parsed rather than pattern-matched, because a boundary that reads a path loosely is a boundary
+    that can be walked out of: a percent-encoded segment is decoded first, and only the exact shapes
+    below are recognised. `/api/method/...` RPCs, the submit routes, a traversal and any other path
+    shape return None.
+    """
+    verb = str(method or "").upper()
+    segments = [segment for segment in unquote(path or "").strip().split("/") if segment]
+    if len(segments) >= 3 and segments[0] == "api" and segments[1] == "resource":
+        if len(segments) == 3:
+            if verb == "GET":
+                return "list", segments[2]
+            if verb == "POST":
+                return "create", segments[2]
+        elif len(segments) == 4:
+            if verb == "GET":
+                return "get", segments[2]
+            if verb == "PUT":
+                return "update", segments[2]
+        return None
+    if (
+        len(segments) == 5
+        and segments[0] == "api"
+        and segments[1] == "v2"
+        and segments[2] == "doctype"
+        and segments[4] == "count"
+        and verb == "GET"
+    ):
+        return "count", segments[3]
+    return None
 
 
 def _normalise_url(value: str) -> str:

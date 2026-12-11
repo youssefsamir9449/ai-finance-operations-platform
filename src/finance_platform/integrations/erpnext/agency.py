@@ -44,7 +44,13 @@ from finance_platform.domain.idempotency import (
     WriteResult,
 )
 from finance_platform.integrations.base import PermanentError
-from finance_platform.integrations.frappe.client import FrappeClient, _json, _normalise_url
+from finance_platform.integrations.frappe.client import (
+    ROUTE_PARAMS,
+    FrappeClient,
+    _json,
+    _normalise_url,
+    resource_route,
+)
 from finance_platform.security.authorization import (
     AgencyAuthorizer,
     AgencyContext,
@@ -116,16 +122,9 @@ class _AgencySiteClient(FrappeClient):
     ALLOWED_DOCTYPES = AGENCY_REQUIRED_DOCTYPES
     COMPANY_SCOPED_DOCTYPES = AGENCY_COMPANY_SCOPED_DOCTYPES
 
-    #: The only query parameters each route may carry. Anything else - `or_filters`, a second filter
-    #: dialect, a field list on a single read - is refused rather than forwarded to the Site, because
-    #: a parameter the boundary does not understand is a parameter it cannot reason about.
-    ALLOWED_PARAMS: dict[str, frozenset[str]] = {
-        "list": frozenset({"filters", "fields", "limit_page_length", "limit_start", "order_by"}),
-        "count": frozenset({"filters"}),
-        "get": frozenset(),
-        "create": frozenset(),
-        "update": frozenset(),
-    }
+    #: The query parameters each route may carry. Anything else - `or_filters`, a second filter
+    #: dialect, a field list on a single read - is refused rather than forwarded to the Site.
+    ALLOWED_PARAMS = ROUTE_PARAMS
 
     @property
     def company(self) -> str:
@@ -156,38 +155,14 @@ class _AgencySiteClient(FrappeClient):
 
     def _route(self, method: str, path: str) -> tuple[str, str]:
         """What this request would do, or a refusal. The path is parsed, never pattern-matched loosely."""
-        verb = str(method or "").upper()
-        cleaned = unquote(path or "").strip()
-        segments = [segment for segment in cleaned.split("/") if segment]
-        if len(segments) >= 3 and segments[0] == "api" and segments[1] == "resource":
-            if len(segments) == 3:
-                if verb == "GET":
-                    return "list", segments[2]
-                if verb == "POST":
-                    return "create", segments[2]
-            elif len(segments) == 4:
-                if verb == "GET":
-                    return "get", segments[2]
-                if verb == "PUT":
-                    return "update", segments[2]
+        parsed = resource_route(method, path)
+        if parsed is None:
             raise AgencyRequestRefused(
-                f"{verb} {path}",
-                "the agency transport only reads, creates and updates the agency DocTypes",
+                f"{method} {path}",
+                "the agency transport reaches only the agency DocTypes' resource routes and their "
+                "v2 count: no RPC, no submit route, and no other DocType",
             )
-        if (
-            len(segments) == 5
-            and segments[0] == "api"
-            and segments[1] == "v2"
-            and segments[2] == "doctype"
-            and segments[4] == "count"
-            and verb == "GET"
-        ):
-            return "count", segments[3]
-        raise AgencyRequestRefused(
-            f"{verb} {path}",
-            "the agency transport reaches only the agency DocTypes' resource routes and their v2 "
-            "count: no RPC, no submit route, and no other DocType",
-        )
+        return parsed
 
     def _scoped_filters(self, filters, operation: str):  # type: ignore[no-untyped-def]
         """The caller's filters plus the agency Company, never a caller's Company.

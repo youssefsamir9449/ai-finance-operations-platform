@@ -18,7 +18,11 @@ from finance_platform.integrations.erpnext.agency import (
     AgencyRequestRefused,
     AgencySiteTransport,
 )
-from finance_platform.integrations.frappe_crm.client import CRM_REQUIRED_DOCTYPES, FrappeCrmClient
+from finance_platform.integrations.frappe_crm.client import (
+    CRM_LEAD,
+    CRM_REQUIRED_DOCTYPES,
+    FrappeCrmClient,
+)
 from finance_platform.security.authorization import (
     AgencyAuthorizer,
     AgencyContext,
@@ -251,3 +255,54 @@ def test_a_crm_client_whose_authority_names_another_site_is_refused():
             sleep=lambda _s: None,
         )
     assert fake.requests == []
+
+
+# -- the CRM client's own DocType boundary -------------------------------
+def crm_client(fake: FakeFrappeSite) -> FrappeCrmClient:
+    return FrappeCrmClient(
+        SITE_A,
+        api_key="k",
+        api_secret="s",
+        site=SITE_A,
+        company=AGENCY,
+        actor=agency_actor(),
+        client=fake.client(),
+        sleep=lambda _s: None,
+    )
+
+
+def test_the_crm_client_refuses_a_doctype_outside_its_own():
+    """It inherits generic reads and writes, so the boundary has to hold where the request is sent."""
+    fake = site()
+    bound = crm_client(fake)
+    with pytest.raises(Exception):
+        bound.get_document("Sales Invoice", "SINV-0001")
+    with pytest.raises(Exception):
+        bound.create_document("Sales Invoice", {"company": AGENCY})
+    with pytest.raises(Exception):
+        bound.find_documents("User", [])
+    assert fake.requests == []
+
+
+def test_the_crm_client_refuses_an_rpc_submit_or_parameter_it_does_not_know():
+    fake = site()
+    bound = crm_client(fake)
+    for method, path in (
+        ("POST", "/api/method/frappe.client.submit"),
+        ("POST", "/api/v2/document/CRM Deal/DEAL-1/method/submit"),
+        ("GET", "/api/resource/CRM Lead/../User"),
+        ("DELETE", "/api/resource/CRM Lead/LEAD-1"),
+    ):
+        with pytest.raises(Exception):
+            bound.request(method, path)
+    with pytest.raises(Exception):
+        bound.request("GET", "/api/resource/CRM Lead", params={"or_filters": "[]"})
+    assert fake.requests == []
+
+
+def test_the_crm_client_still_reads_and_writes_its_own_doctypes():
+    fake = site()
+    fake.rows[CRM_LEAD] = [{"name": "LEAD-1", "email": "buyer@acme.test"}]
+    bound = crm_client(fake)
+    assert bound.get_document(CRM_LEAD, "LEAD-1")["name"] == "LEAD-1"
+    assert bound.find_documents(CRM_LEAD, [["email", "=", "buyer@acme.test"]])
