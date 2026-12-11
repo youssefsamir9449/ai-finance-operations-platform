@@ -340,9 +340,15 @@ def test_gl_list_requires_gl_read_not_document_read():
 
 def test_individual_gl_entry_read_requires_gl_read_not_document_read():
     fake = site()
-    fake.gl_entries["PI-1"] = [{
-        "name": "GLE-1", "doctype": "GL Entry", "company": "Acme Trading LLC",
-    }]
+    original = fake.handle
+    def handle(request_: httpx.Request) -> httpx.Response:
+        if request_.url.path == "/api/resource/GL%20Entry/GLE-1":
+            fake.requests.append((request_.method, "/api/resource/GL Entry/GLE-1"))
+            return httpx.Response(200, json={"data": {
+                "name": "GLE-1", "doctype": "GL Entry", "company": "Acme Trading LLC",
+            }})
+        return original(request_)
+    fake.handle = handle
     with pytest.raises(OperationNotPermitted):
         client(fake, ScopedAuthorizer((READ,))).request(
             "GET", "/api/resource/GL Entry/GLE-1",
