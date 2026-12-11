@@ -17,6 +17,7 @@ from finance_platform.domain.integration_mappings import (
 from finance_platform.security.context import (
     ActorContext,
     ActorKind,
+    AuthorizationError,
     CrossCustomerAccess,
     Permission,
     build_tool_scope,
@@ -40,7 +41,6 @@ def registry() -> InMemoryClientRegistry:
         (
             CustomerRecord(
                 customer_id="cust-a",
-                fuorix_client_id="fuorix-a",
                 site=ErpNextSiteBinding(
                     site_name="acme.frappe.test",
                     base_url="https://erp.example.test",
@@ -52,7 +52,6 @@ def registry() -> InMemoryClientRegistry:
             ),
             CustomerRecord(
                 customer_id="cust-b",
-                fuorix_client_id="fuorix-b",
                 site=ErpNextSiteBinding(
                     site_name="btl.frappe.test",
                     base_url="https://erp.example.test",
@@ -304,3 +303,59 @@ def test_changing_customer_site_credential_or_entity_cannot_bypass_authorization
     ):
         with pytest.raises(Exception):
             gateway.authorize(GatewayRequest(**{**base, **override}))
+
+
+# -- the agency stack: CRM and the agency's own ERPNext ---------------------------
+CRM_READ = "crm.read_record"
+CRM_WRITE = "crm.write_record"
+AGENCY_READ = "agency_erpnext.read_document"
+AGENCY_WRITE = "agency_erpnext.create_draft"
+AGENCY_OPERATIONS = (CRM_READ, CRM_WRITE, AGENCY_READ, AGENCY_WRITE)
+
+
+@pytest.mark.parametrize("operation", AGENCY_OPERATIONS)
+def test_agency_operations_are_internal_and_never_carry_a_customer_scope(operation):
+    granted = actor(
+        ActorKind.COMPANY_AGENT, granted=frozenset({Permission.INTERNAL_OPERATIONS})
+    )
+    assert authorize_operation(granted, operation) is Permission.INTERNAL_OPERATIONS
+    with pytest.raises(OperationNotPermitted):
+        authorize_operation(granted, operation, customer_id="cust-a")
+
+
+@pytest.mark.parametrize("operation", AGENCY_OPERATIONS)
+def test_a_customer_scoped_agent_can_never_hold_an_agency_operation(operation):
+    for kind in (
+        ActorKind.CLIENT_FINANCE_AGENT,
+        ActorKind.RISK_QUALITY_AGENT,
+        ActorKind.HUMAN_APPROVER,
+        ActorKind.SERVICE_ACCOUNT,
+    ):
+        with pytest.raises(OperationNotPermitted):
+            authorize_operation(actor(kind), operation)
+
+
+def test_crm_write_does_not_imply_erpnext_submit_authority():
+    """Agency CRM access is its own permission; it never widens a posting or customer scope."""
+    granted = actor(
+        ActorKind.COMPANY_AGENT, granted=frozenset({Permission.INTERNAL_OPERATIONS})
+    )
+    assert authorize_operation(granted, CRM_WRITE) is Permission.INTERNAL_OPERATIONS
+    with pytest.raises(OperationNotPermitted):
+        authorize_operation(granted, SUBMIT, customer_id="cust-a", legal_entity="ATL")
+    with pytest.raises(AuthorizationError):
+        authorize_operation(granted, READ, customer_id="cust-a")
+
+
+def test_agency_operations_cannot_be_minted_into_a_customer_scope():
+    with pytest.raises(Exception):
+        build_tool_scope(
+            actor(
+                ActorKind.COMPANY_AGENT,
+                granted=frozenset({Permission.INTERNAL_OPERATIONS}),
+            ),
+            run_id="run-1",
+            customer_id="cust-a",
+            site="acme.frappe.test",
+            operations=(CRM_READ,),
+        )

@@ -26,7 +26,6 @@ def registry() -> InMemoryClientRegistry:
         (
             CustomerRecord(
                 customer_id="cust-a",
-                fuorix_client_id="fuorix-a",
                 site=ErpNextSiteBinding(
                     site_name="acme.frappe.test",
                     base_url="https://acme.frappe.test",
@@ -41,7 +40,6 @@ def registry() -> InMemoryClientRegistry:
             ),
             CustomerRecord(
                 customer_id="cust-b",
-                fuorix_client_id="fuorix-b",
                 site=ErpNextSiteBinding(
                     site_name="beta.frappe.test",
                     base_url="https://beta.frappe.test",
@@ -127,7 +125,7 @@ def test_tool_scope_is_explicit_and_operation_limited():
         run_id="run-1",
         customer_id="cust-a",
         site="acme.frappe.test",
-        operations=("erpnext.read_document", "fuorix.read_client"),
+        operations=("erpnext.read_document", "erpnext.create_draft"),
     )
     assert scope.permits("erpnext.read_document")
     assert not scope.permits("erpnext.submit_document")

@@ -34,12 +34,11 @@ from finance_platform.domain.precision import (
     resolve_gl_entry_precision,
 )
 from finance_platform.integrations.base import (
-    HttpAdapter,
     MalformedResponse,
     VerificationError,
-    document_list,
     json_body,
 )
+from finance_platform.integrations.frappe.client import FrappeClient
 from finance_platform.logging import get_logger
 
 log = get_logger("finance_platform.integrations.erpnext")
@@ -68,21 +67,20 @@ class PostingUnverifiable(VerificationError):
     """A posting cannot be verified against the expected accounting effect."""
 
 
-def _secret(value: SecretStr | str) -> str:
-    return value.get_secret_value() if isinstance(value, SecretStr) else value
-
-
-def _json(value: Any) -> str:
-    return json.dumps(value)
-
-
 @dataclass(frozen=True)
 class DraftResult:
     document: Mapping[str, Any]
     created: bool
 
 
-class ErpNextClient(HttpAdapter):
+class ErpNextClient(FrappeClient):
+    """ERPNext for one customer Site: reads, drafts, submission and GL verification.
+
+    Everything HTTP-generic comes from `FrappeClient`. What is specific here is the GL contract: which
+    fields are required, how completeness is established, how precision is resolved, and the one
+    verification path that may report a posting as verified.
+    """
+
     service = "erpnext"
 
     def __init__(
@@ -95,26 +93,16 @@ class ErpNextClient(HttpAdapter):
         api_version: str = "v2",
         **kw: Any,
     ) -> None:
-        super().__init__(base_url, timeout=timeout, **kw)
-        self._api_key = _secret(api_key)
-        self._api_secret = _secret(api_secret)
-        if api_version not in ("v1", "v2"):
-            raise ValueError("api_version must be 'v1' or 'v2'")
-        self._api_version = api_version
+        super().__init__(
+            base_url,
+            api_key=api_key,
+            api_secret=api_secret,
+            timeout=timeout,
+            api_version=api_version,
+            **kw,
+        )
 
-    def _default_headers(self) -> dict[str, str]:
-        return {
-            "Accept": "application/json",
-            "Content-Type": "application/json",
-            "Authorization": f"token {self._api_key}:{self._api_secret}",
-        }
-
-    # -- reads -----------------------------------------------------------
-    def get_document(self, doctype: str, name: str) -> dict[str, Any]:
-        path = f"/api/resource/{quote(doctype)}/{quote(name, safe='')}"
-        response = self.request("GET", path, idempotent=True, operation=f"get {doctype}")
-        return json_body(response, service=self.service, operation="get_document")["data"]
-
+    # -- the GL-specific error contract ----------------------------------
     def find_documents(
         self,
         doctype: str,
@@ -124,104 +112,27 @@ class ErpNextClient(HttpAdapter):
         limit: int = 20,
         limit_start: int = 0,
         order_by: str | None = None,
-    ) -> list[dict[str, Any]]:
-        params: dict[str, Any] = {"filters": _json(filters), "limit_page_length": limit}
-        if fields:
-            params["fields"] = _json(list(fields))
-        if limit_start:
-            params["limit_start"] = limit_start
-        if order_by:
-            params["order_by"] = order_by
-        path = f"/api/resource/{quote(doctype)}"
-        response = self.request(
-            "GET", path, params=params, idempotent=True, operation=f"list {doctype}"
-        )
-        body = json_body(response, service=self.service, operation=f"list {doctype}")
+    ) -> list[Mapping[str, Any]]:
+        """A malformed list is a GL refusal, not a generic one, so callers keep one error type."""
         try:
-            return document_list(
-                body, service=self.service, operation=f"list {doctype}"
+            return super().find_documents(
+                doctype,
+                filters,
+                fields=fields,
+                limit=limit,
+                limit_start=limit_start,
+                order_by=order_by,
             )
         except MalformedResponse as exc:
             raise GLResponseMalformed(
                 f"the {doctype} list response was malformed: {exc.message}"
             ) from exc
 
-    # -- writes ----------------------------------------------------------
-    def create_document(self, doctype: str, document: Mapping[str, Any]) -> dict[str, Any]:
-        path = f"/api/resource/{quote(doctype)}"
-        response = self.request(
-            "POST", path, json=dict(document), operation=f"create {doctype}"
-        )
-        return json_body(response, service=self.service, operation="create_document")["data"]
-
-    def update_document(
-        self, doctype: str, name: str, document: Mapping[str, Any]
-    ) -> dict[str, Any]:
-        path = f"/api/resource/{quote(doctype)}/{quote(name, safe='')}"
-        response = self.request(
-            "PUT", path, json=dict(document), operation=f"update {doctype}"
-        )
-        return json_body(response, service=self.service, operation="update_document")["data"]
-
-    def submit_document(self, doctype: str, name: str) -> dict[str, Any]:
-        """Submit the document the Site already holds.
-
-        Two paths, chosen by configuration, because they are not equivalent upstream:
-
-        * ``api_version="v2"`` (default): ``POST /api/v2/document/<doctype>/<name>/method/submit``.
-          This is the route the framework's own deprecation notice points at.
-        * ``api_version="v1"``: ``POST /api/method/frappe.client.submit`` with the document body.
-          Frappe marks this RPC deprecated from 2026-12-03 and removes it in v18, so it is a
-          compatibility path for Sites that do not expose v2, not the default.
-
-        Neither path is trusted for the posting claim: the caller verifies by read-back.
-        """
-        if self._api_version == "v2":
-            path = f"/api/v2/document/{quote(doctype)}/{quote(name, safe='')}/method/submit"
-            response = self.request("POST", path, json={}, operation=f"submit {doctype}")
-        else:
-            document = self.get_document(doctype, name)
-            response = self.request(
-                "POST",
-                "/api/method/frappe.client.submit",
-                json={"doc": document},
-                operation=f"submit {doctype}",
-            )
-        body = json_body(response, service=self.service, operation="submit_document")
-        if isinstance(body, dict):
-            return body.get("message") or body.get("data") or {}
-        return {}
-
-    def count_documents(
-        self, doctype: str, filters: Sequence[Sequence[Any]]
-    ) -> int:
-        """How many rows the Site says match, so a paged read can prove it read them all.
-
-        This uses the framework's v2 count route, which is the supported one: the v1
-        `frappe.client.get_count` RPC is deprecated and is not used, not even as a fallback.
-        The v2 handler wraps its return value as `{"data": <count>}`.
-        """
-        path = f"/api/v2/doctype/{quote(doctype)}/count"
-        response = self.request(
-            "GET",
-            path,
-            params={"filters": _json(filters)},
-            idempotent=True,
-            operation=f"count {doctype}",
-        )
-        body = json_body(response, service=self.service, operation="count_documents")
-        if not isinstance(body, Mapping) or "data" not in body:
-            raise GLResultIncomplete(
-                f"the Site did not answer the v2 count for {doctype} with a data envelope, so "
-                "completeness of a paged read cannot be established"
-            )
-        count = body["data"]
-        if isinstance(count, bool) or not isinstance(count, int) or count < 0:
-            raise GLResultIncomplete(
-                f"the Site reported {count!r} as the {doctype} row count, which is not a "
-                "non-negative integer"
-            )
-        return count
+    def count_documents(self, doctype: str, filters: Sequence[Sequence[Any]]) -> int:
+        try:
+            return super().count_documents(doctype, filters)
+        except MalformedResponse as exc:
+            raise GLResultIncomplete(exc.message) from exc
 
     def gl_entries(
         self,

@@ -64,7 +64,6 @@ def registry() -> InMemoryClientRegistry:
         (
             CustomerRecord(
                 customer_id="cust-a",
-                fuorix_client_id="fuorix-a",
                 site=ErpNextSiteBinding(
                     site_name="acme.frappe.test",
                     base_url="https://erp.example.test",
@@ -76,7 +75,6 @@ def registry() -> InMemoryClientRegistry:
             ),
             CustomerRecord(
                 customer_id="cust-b",
-                fuorix_client_id="fuorix-b",
                 site=ErpNextSiteBinding(
                     site_name="btl.frappe.test",
                     base_url="https://erp.example.test",

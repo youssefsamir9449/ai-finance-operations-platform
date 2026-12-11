@@ -48,23 +48,24 @@ def _state(*, required: bool, values: tuple[object, ...]) -> IntegrationState:
     return IntegrationState.CONFIGURED
 
 
-class FuorixSettings(_Section):
-    """A dedicated Fuorix service account, not an employee account.
+class AgencyFrappeSettings(_Section):
+    """The agency's own Frappe Site, which hosts Frappe CRM and the agency's ERPNext.
 
-    Fuorix authenticates users with email and password and issues an access and a refresh token;
-    it has no machine-credential type. The platform therefore holds one dedicated service user's
-    credentials in OpenBao and logs in as that user. See docs/integrations/fuorix.md.
+    One credential section, not two: CRM and the agency's ERPNext are apps on the same Site, so they
+    share the transport, the credential and the failure model, and are separated by typed clients and
+    the roles the integration user holds. The credential is a dedicated integration user's API
+    key/secret held in OpenBao, never an employee account and never an Administrator. See
+    docs/integrations/frappe-crm.md and docs/architecture/architecture-decisions/ADR-0015.
     """
 
     base_url: str | None = None
-    service_email: str | None = None
-    service_password: SecretStr | None = None
-    timeout_seconds: float = Field(default=10.0, gt=0)
+    api_key: SecretStr | None = None
+    api_secret: SecretStr | None = None
+    api_version: Literal["v1", "v2"] = "v2"
+    timeout_seconds: float = Field(default=20.0, gt=0)
 
     def state(self) -> IntegrationState:
-        return _state(
-            required=True, values=(self.base_url, self.service_email, self.service_password)
-        )
+        return _state(required=True, values=(self.base_url, self.api_key, self.api_secret))
 
 
 class EuronSettings(_Section):
@@ -128,15 +129,24 @@ class TemporalSettings(_Section):
 
 @dataclass(frozen=True)
 class ReadinessReport:
-    """Per-dependency readiness, reported by /readyz and used at startup."""
+    """Per-dependency readiness, reported by /readyz and used at startup.
+
+    Two different questions are kept apart. `states` and `required_missing` answer whether this
+    deployment is configured; `capabilities` and `capability_missing` answer whether the Site it
+    talks to actually has the apps and DocTypes the platform uses. A deployment is ready only when
+    both are satisfied, and a capability probe that was never taken is reported as absent rather
+    than assumed to pass.
+    """
 
     environment: str
     states: dict[str, str] = field(default_factory=dict)
     required_missing: tuple[str, ...] = ()
+    capabilities: dict[str, str] = field(default_factory=dict)
+    capability_missing: tuple[str, ...] = ()
 
     @property
     def ready(self) -> bool:
-        return not self.required_missing
+        return not self.required_missing and not self.capability_missing
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -144,12 +154,14 @@ class ReadinessReport:
             "environment": self.environment,
             "integrations": dict(self.states),
             "required_missing": list(self.required_missing),
+            "capabilities": dict(self.capabilities),
+            "capability_missing": list(self.capability_missing),
         }
 
 
 #: Dependencies a deployed process must have. Local and CI runs need none of them.
 PRODUCTION_REQUIRED: tuple[str, ...] = (
-    "fuorix",
+    "agency_frappe",
     "euron",
     "erpnext",
     "frappe_press",
@@ -172,7 +184,7 @@ class Settings(BaseSettings):
     service_name: str = "finance-platform"
     log_level: str = "INFO"
 
-    fuorix: FuorixSettings = Field(default_factory=FuorixSettings)
+    agency_frappe: AgencyFrappeSettings = Field(default_factory=AgencyFrappeSettings)
     euron: EuronSettings = Field(default_factory=EuronSettings)
     erpnext: ErpNextSettings = Field(default_factory=ErpNextSettings)
     frappe_press: FrappePressSettings = Field(default_factory=FrappePressSettings)
@@ -182,7 +194,7 @@ class Settings(BaseSettings):
 
     def sections(self) -> dict[str, _Section]:
         return {
-            "fuorix": self.fuorix,
+            "agency_frappe": self.agency_frappe,
             "euron": self.euron,
             "erpnext": self.erpnext,
             "frappe_press": self.frappe_press,

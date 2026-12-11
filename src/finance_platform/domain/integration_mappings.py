@@ -71,11 +71,27 @@ class EuronBinding:
 
 
 @dataclass(frozen=True)
+class AgencyReferences:
+    """The agency-side records that belong to one customer.
+
+    These are references, never copies: the platform is the authority for the mapping, and the CRM
+    and the agency ERPNext own the records themselves. Any of them may be empty until that step of
+    the engagement has happened.
+    """
+
+    crm_organization: str = ""
+    crm_contact: str = ""
+    crm_deal: str = ""
+    erpnext_customer: str = ""
+    agency_project: str = ""
+
+
+@dataclass(frozen=True)
 class CustomerRecord:
     customer_id: str
-    fuorix_client_id: str
     site: ErpNextSiteBinding
     euron: EuronBinding
+    agency: AgencyReferences = AgencyReferences()
 
 
 class ClientRegistry(Protocol):

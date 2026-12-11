@@ -28,7 +28,6 @@ def registry() -> InMemoryClientRegistry:
     def record(customer: str, site: str, secret: str, entity: str, project: str) -> CustomerRecord:
         return CustomerRecord(
             customer_id=customer,
-            fuorix_client_id=f"fuorix-{customer}",
             site=ErpNextSiteBinding(
                 site_name=site,
                 base_url=f"https://{site}",
@@ -63,7 +62,7 @@ def gateway_with_scope(actor: ActorContext, **scope_kw) -> IntegrationGateway:
         run_id="run-a",
         customer_id=scope_kw.get("customer_id", "cust-a"),
         site=scope_kw.get("site", "acme.frappe.test"),
-        operations=scope_kw.get("operations", ("erpnext.read_document", "fuorix.read_client")),
+        operations=scope_kw.get("operations", ("erpnext.read_document",)),
     )
     gw.register_scope(scope)
     return gw

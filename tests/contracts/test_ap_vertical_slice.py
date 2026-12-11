@@ -63,7 +63,6 @@ def registry() -> InMemoryClientRegistry:
         (
             CustomerRecord(
                 customer_id="cust-a",
-                fuorix_client_id="fuorix-a",
                 site=ErpNextSiteBinding(
                     site_name="acme.frappe.test",
                     base_url="https://erp.example.test",

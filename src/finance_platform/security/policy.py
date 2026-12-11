@@ -28,10 +28,13 @@ OPERATIONS: dict[str, Permission] = {
     "erpnext.read_gl": Permission.REVIEW_EVIDENCE,
     # Euron
     "euron.start_agent_run": Permission.PREPARE_TRANSACTION,
-    # Fuorix
-    "fuorix.read_client": Permission.READ_CUSTOMER_DOCUMENTS,
-    # Agency-internal operations never touch customer financial data
+    # Agency-internal operations never touch customer financial data. They are the agency's own CRM
+    # and ERPNext records, so they require internal operations and never a customer scope.
     "agency.internal_operation": Permission.INTERNAL_OPERATIONS,
+    "crm.read_record": Permission.INTERNAL_OPERATIONS,
+    "crm.write_record": Permission.INTERNAL_OPERATIONS,
+    "agency_erpnext.read_document": Permission.INTERNAL_OPERATIONS,
+    "agency_erpnext.create_draft": Permission.INTERNAL_OPERATIONS,
     # Approval and evidence
     "approval.record_decision": Permission.APPROVE_TRANSACTION,
     "evidence.read": Permission.REVIEW_EVIDENCE,
@@ -45,7 +48,6 @@ CUSTOMER_OPERATIONS: frozenset[str] = frozenset(
         "erpnext.submit_document",
         "erpnext.read_gl",
         "euron.start_agent_run",
-        "fuorix.read_client",
     }
 )
 

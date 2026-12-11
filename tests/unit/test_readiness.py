@@ -1,0 +1,144 @@
+"""Readiness: configuration is one question, a Site's actual capabilities are another.
+
+A deployment that has credentials but a Site without the CRM app must not report itself ready, and a
+probe that could not be taken must not read as either answer.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from finance_platform.config import Environment, Settings
+from finance_platform.integrations.erpnext.agency import AGENCY_REQUIRED_DOCTYPES, AgencyErpNext
+from finance_platform.integrations.frappe.client import FrappeClient
+from finance_platform.integrations.frappe_crm.client import CRM_REQUIRED_DOCTYPES, FrappeCrmClient
+from finance_platform.integrations.readiness import (
+    CapabilityCheck,
+    CapabilityReport,
+    check_agency_frappe,
+    deployment_readiness,
+)
+from tests.frappe_fake import FakeFrappeSite
+
+AGENCY = "Agency Studio LLC"
+
+
+def site(*, missing: set[str] | None = None, forbidden: set[str] | None = None) -> FakeFrappeSite:
+    fake = FakeFrappeSite()
+    for doctype in (*CRM_REQUIRED_DOCTYPES, *AGENCY_REQUIRED_DOCTYPES):
+        fake.rows.setdefault(doctype, [])
+    fake.missing.update(missing or set())
+    fake.forbidden.update(forbidden or set())
+    return fake
+
+
+def clients(fake: FakeFrappeSite) -> tuple[FrappeCrmClient, AgencyErpNext]:
+    common = {
+        "api_key": "integration-key",
+        "api_secret": "integration-secret",
+        "client": fake.client(),
+        "sleep": lambda _s: None,
+    }
+    crm = FrappeCrmClient("https://agency.frappe.test", **common)  # type: ignore[arg-type]
+    base = FrappeClient("https://agency.frappe.test", **common)  # type: ignore[arg-type]
+    return crm, AgencyErpNext(base, company=AGENCY)
+
+
+# -- the capability report ------------------------------------------------
+def test_a_complete_agency_site_is_ready():
+    fake = site()
+    crm, agency = clients(fake)
+    report = check_agency_frappe(crm=crm, agency=agency)
+    assert report.ready is True
+    assert report.missing == ()
+    assert set(report.as_dict()) >= {f"crm:{CRM_REQUIRED_DOCTYPES[0]}"}
+
+
+def test_a_site_without_the_crm_app_is_not_ready():
+    fake = site(missing={"CRM Lead", "CRM Deal"})
+    crm, agency = clients(fake)
+    report = check_agency_frappe(crm=crm, agency=agency)
+    assert report.ready is False
+    assert "crm:CRM Lead" in report.missing
+    assert report.as_dict()["crm:CRM Deal"] == "missing"
+
+
+def test_a_credential_without_a_role_is_not_ready():
+    fake = site(forbidden={"Sales Invoice"})
+    crm, agency = clients(fake)
+    report = check_agency_frappe(crm=crm, agency=agency)
+    assert report.missing == ("agency_erpnext:Sales Invoice",)
+
+
+def test_an_integration_that_is_not_supplied_is_not_claimed():
+    fake = site()
+    crm, _agency = clients(fake)
+    report = check_agency_frappe(crm=crm)
+    assert all(check.name.startswith("crm:") for check in report.checks)
+
+
+def test_an_empty_report_is_ready_because_nothing_was_claimed():
+    assert CapabilityReport().ready is True
+    assert CapabilityReport().missing == ()
+
+
+# -- merging with configuration readiness ---------------------------------
+def test_a_capability_failure_makes_the_deployment_not_ready_even_when_configured():
+    settings = Settings(
+        environment=Environment.LOCAL,
+        agency_frappe={
+            "base_url": "https://agency.frappe.test",
+            "api_key": "k",
+            "api_secret": "s",
+        },  # type: ignore[arg-type]
+    )
+    assert settings.readiness().ready is True
+
+    report = deployment_readiness(
+        settings, CapabilityReport((CapabilityCheck("crm:CRM Lead", False),))
+    )
+    assert report.ready is False
+    assert report.capability_missing == ("crm:CRM Lead",)
+    assert report.as_dict()["status"] == "degraded"
+    assert report.as_dict()["integrations"]["agency_frappe"] == "configured"
+
+
+def test_both_failures_are_reported_together():
+    settings = Settings(environment=Environment.PRODUCTION)
+    report = deployment_readiness(
+        settings, CapabilityReport((CapabilityCheck("crm:CRM Lead", False),))
+    )
+    assert "agency_frappe" in report.required_missing
+    assert report.capability_missing == ("crm:CRM Lead",)
+
+
+def test_no_probe_means_no_capability_claim():
+    settings = Settings(environment=Environment.LOCAL)
+    report = deployment_readiness(settings)
+    assert report.capabilities == {}
+    assert report.ready is True
+
+
+# -- the probe itself -----------------------------------------------------
+def test_the_probe_reads_the_doctypes_and_writes_nothing():
+    fake = site()
+    crm, agency = clients(fake)
+    check_agency_frappe(crm=crm, agency=agency)
+    assert fake.writes() == []
+    assert all(method == "GET" for method, _path, _params, _payload in fake.requests)
+
+
+def test_a_rejected_credential_during_the_probe_is_not_read_as_a_missing_app():
+    from finance_platform.integrations.base import AuthenticationError
+
+    fake = site()
+    crm, _agency = clients(fake)
+    fake.overrides["/api/resource/CRM Lead"] = lambda _r: _unauthorized()
+    with pytest.raises(AuthenticationError):
+        crm.missing_doctypes()
+
+
+def _unauthorized():  # type: ignore[no-untyped-def]
+    import httpx
+
+    return httpx.Response(401, json={"exc_type": "AuthenticationError"})
