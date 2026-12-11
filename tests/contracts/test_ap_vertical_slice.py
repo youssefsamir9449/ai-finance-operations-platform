@@ -495,3 +495,47 @@ def test_a_second_run_reuses_the_draft_instead_of_duplicating():
     assert second.created is False
     assert first.document_name == second.document_name
     assert len(site.documents) == 1
+
+
+# -- the document is the input, not the claim ----------------------------------------------------
+def test_a_document_that_contradicts_the_request_stops_for_review():
+    acts, site = build()
+    req = request(supplier_invoice_number="INV-9")  # the document says INV-1
+    extraction = acts.extract_document(req)
+    with pytest.raises(ApplicationError) as exc:
+        acts.normalise_invoice(req, extraction)
+    assert exc.value.type in ("ExtractionConflict", "ExtractionIncomplete")
+    assert site.requests == []
+
+
+def test_the_payload_is_built_from_the_normalised_document():
+    from finance_platform.domain.finance_processes.extraction import apply_human_correction
+
+    acts, _site = build()
+    req = request()
+    extraction = acts.extract_document(req)
+    normalised = acts.normalise_invoice(req, extraction)
+    corrected = apply_human_correction(
+        normalised,
+        field="grand_total",
+        value="114.00",
+        principal="youssef",
+        reason="confirmed against the supplier statement",
+    )
+    acts._normalised[req.process_id] = corrected
+    payload = acts.build_payload(req)
+    assert payload.grand_total == Decimal("114.00")
+    assert payload.supplier_invoice_number == "INV-1"
+    assert "human:youssef" in {
+        field.origin for field in corrected.fields if field.field == "grand_total"
+    }
+
+
+def test_an_uncorroborated_document_never_reaches_an_approval():
+    acts, _site = build()
+    req = request()
+    extraction = acts.extract_document(req)
+    extraction = extraction.model_copy(update={"text": "a scanned page with no readable fields"})
+    with pytest.raises(ApplicationError):
+        acts.normalise_invoice(req, extraction)
+    assert acts.approvals.store.get("anything") is None

@@ -22,6 +22,7 @@ from finance_platform.domain.approvals import (
 from finance_platform.domain.canonical import ApprovalIdentity, build_snapshot, snapshot_hash
 from finance_platform.domain.evidence import EvidenceLog
 from finance_platform.domain.finance_processes.extraction import (
+    ExtractionConflict,
     ExtractionIncomplete,
     NormalizedInvoice,
     normalise_extraction,
@@ -90,6 +91,8 @@ class APInvoiceActivities:
     validation_context: Callable[[APInvoiceRequest], ValidationContext] = lambda _r: ValidationContext()
     policy: ValidationPolicy = field(default_factory=ValidationPolicy)
     _evidence: dict[str, EvidenceLog] = field(default_factory=dict)
+    #: The normalised document per process: the authoritative typed input for the payload.
+    _normalised: dict[str, NormalizedInvoice] = field(default_factory=dict)
 
     # -- helpers ---------------------------------------------------------
     def _evidence_log(self, request: APInvoiceRequest) -> EvidenceLog:
@@ -169,8 +172,10 @@ class APInvoiceActivities:
             "grand_total": format(request.grand_total, "f"),
         }
         try:
-            normalised = normalise_extraction(extraction, declared=declared)
-        except ExtractionIncomplete as exc:
+            normalised = normalise_extraction(
+                extraction, declared=declared, expected_sha256=request.document.sha256
+            )
+        except (ExtractionIncomplete, ExtractionConflict) as exc:
             self._evidence_log(request).append(
                 "extraction_incomplete",
                 source_system=extraction.engine,
@@ -179,8 +184,9 @@ class APInvoiceActivities:
                 detail={"detail": str(exc)},
             )
             raise ApplicationError(
-                str(exc), type="ExtractionIncomplete", non_retryable=True
+                str(exc), type=type(exc).__name__, non_retryable=True
             ) from exc
+        self._normalised[request.process_id] = normalised
         self._evidence_log(request).append(
             "extraction_normalised",
             source_system=extraction.engine,
@@ -264,19 +270,37 @@ class APInvoiceActivities:
     def build_payload(self, request: APInvoiceRequest) -> SupplierInvoicePayload:
         binding = self._binding(request)
         entity = resolve_site(self.registry, request.customer_id, request.legal_entity)[1]
+        # The normalised document is the authoritative typed input where it exists: the payload is
+        # built from what the document states, never from a claim the document contradicted.
+        normalised = self._normalised.get(request.process_id)
+        supplier_ref = normalised.supplier_ref if normalised else request.supplier_ref
+        invoice_number = (
+            normalised.supplier_invoice_number
+            if normalised
+            else request.supplier_invoice_number
+        )
+        invoice_date = request.invoice_date
+        if normalised and normalised.invoice_date:
+            from datetime import date as _date
+
+            invoice_date = _date.fromisoformat(normalised.invoice_date)
+        currency = normalised.currency if normalised else request.currency
+        net_total = normalised.net_total if normalised else request.net_total
+        tax_total = normalised.tax_total if normalised else request.tax_total
+        grand_total = normalised.grand_total if normalised else request.grand_total
         return SupplierInvoicePayload(
             customer_id=request.customer_id,
             legal_entity=request.legal_entity,
             company=binding.company,
             site=binding.site,
-            supplier_ref=request.supplier_ref,
-            supplier_invoice_number=request.supplier_invoice_number,
-            invoice_date=request.invoice_date,
-            currency=request.currency,
+            supplier_ref=supplier_ref,
+            supplier_invoice_number=invoice_number,
+            invoice_date=invoice_date,
+            currency=currency,
             lines=request.lines,
-            net_total=request.net_total,
-            tax_total=request.tax_total,
-            grand_total=request.grand_total,
+            net_total=net_total,
+            tax_total=tax_total,
+            grand_total=grand_total,
             purchase_order_ref=request.purchase_order_ref,
             document_sha256=request.document.sha256,
             payable_account=entity.payable_account or None,

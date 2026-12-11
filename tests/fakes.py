@@ -22,7 +22,7 @@ from finance_platform.integrations.euron.client import AgentRun
 
 
 class FakeExtractor:
-    def __init__(self, text: str = "Invoice INV-1 total 120.00 USD") -> None:
+    def __init__(self, text: str = "Invoice INV-1 total 114.00 USD") -> None:
         self.text = text
         self.calls: list[str] = []
 
