@@ -23,7 +23,7 @@ from finance_platform.domain.integration_mappings import (
     InMemoryClientRegistry,
     LegalEntity,
 )
-from finance_platform.integrations.erpnext.client import ErpNextClient
+from finance_platform.integrations.erpnext.client import ErpNextClient, ErpNextCompanyBinding
 from finance_platform.domain.idempotency import InMemoryIdempotencyStore
 from finance_platform.storage import InMemoryObjectStore
 from finance_platform.temporal.activities.ap_invoice import APInvoiceActivities
@@ -97,6 +97,7 @@ def build(site: FakeErpNextSite | None = None):
             "https://erp.example.test",
             api_key="key",
             api_secret="secret",
+            company_binding=ErpNextCompanyBinding.from_site_binding(binding),
             client=site.client(),
             sleep=lambda _s: None,
             idempotency=InMemoryIdempotencyStore(),
