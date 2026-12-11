@@ -20,6 +20,7 @@ from finance_platform.domain.gl import (
 from finance_platform.domain.precision import CurrencyPrecision
 from finance_platform.integrations.base import VerificationError
 from finance_platform.integrations.erpnext.client import (
+    GLResponseMalformed,
     GLResultIncomplete,
     PostingUnverifiable,
     ErpNextClient,
@@ -591,3 +592,98 @@ def test_an_unusable_precision_answer_fails_closed(site_kwargs):
     verification = acts.verify_posting(req, payload, draft.document_name, info.approval_id)
     assert verification.verified is False
     assert "precision could not be resolved" in verification.detail
+
+
+# -- strict list and probe response validation ----------------------------------------------------
+def probe_matcher(request_: httpx.Request) -> bool:
+    return is_rows(request_) and request_.url.params.get("limit_page_length") == "1"
+
+
+@pytest.mark.parametrize(
+    "payload,expected",
+    [
+        ({"data": []}, None),
+        ({"data": [{"name": "GLE-EXTRA-001"}]}, GLResultIncomplete),
+        ({"data": None}, GLResponseMalformed),
+        ({}, GLResponseMalformed),
+        ({"data": {}}, GLResponseMalformed),
+        ({"data": "[]"}, GLResponseMalformed),
+        ({"data": 0}, GLResponseMalformed),
+        ({"data": [None]}, GLResponseMalformed),
+        ({"data": [{}]}, GLResponseMalformed),
+        ({"data": [{"name": ""}]}, GLResponseMalformed),
+        ({"data": [{"name": "GLE-1"}, {"name": "GLE-2"}]}, GLResponseMalformed),
+    ],
+)
+def test_the_additional_row_probe_response_is_validated_strictly(payload, expected):
+    acts, site = build()
+    _req, _payload, _info, draft = submitted(acts, site)
+    patch(site, probe_matcher, lambda _r: httpx.Response(200, json=payload))
+
+    if expected is None:
+        entries = client(site).gl_entries(
+            draft.document_name, company=COMPANY, voucher_type=VOUCHER_TYPE
+        )
+        assert len(entries) == 3
+        return
+
+    with pytest.raises(GLResultIncomplete) as exc:
+        client(site).gl_entries(
+            draft.document_name, company=COMPANY, voucher_type=VOUCHER_TYPE
+        )
+    # The two refusals are not interchangeable: an unreadable answer is not an incomplete set.
+    assert type(exc.value) is expected, str(exc.value)
+
+
+def test_a_null_page_response_is_malformed_not_an_empty_page():
+    acts, site = build()
+    _req, _payload, _info, draft = submitted(acts, site)
+    patch(site, is_rows, lambda _r: httpx.Response(200, json={"data": None}))
+
+    with pytest.raises(GLResponseMalformed) as exc:
+        client(site).gl_entries(
+            draft.document_name, company=COMPANY, voucher_type=VOUCHER_TYPE
+        )
+    assert "list" in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [{"data": None}, {}, {"data": {}}, {"data": "[]"}, {"data": [None]}, {"data": [3]}],
+)
+def test_a_malformed_list_response_never_becomes_an_empty_result(payload):
+    site = FakeErpNextSite()
+    patch(site, is_rows, lambda _r: httpx.Response(200, json=payload))
+    with pytest.raises(GLResponseMalformed):
+        client(site).find_documents("GL Entry", expected_filters("PI-1"))
+
+
+def test_an_under_reported_count_with_a_null_probe_never_verifies():
+    """A short count plus a probe that cannot be read must never pass as complete."""
+    acts, site = build()
+    req, payload, info, draft = submitted(acts, site)
+    rows = site.gl_entries[draft.document_name]
+    extra = dict(rows[0])
+    extra.update({"name": "gle-hidden", "account": "Suspense - ATL", "debit": 1.0, "credit": 0.0})
+    rows.append(extra)
+    site.gl_count_override = 3
+    site.gl_page_cap = 3
+    patch(site, probe_matcher, lambda _r: httpx.Response(200, json={"data": None}))
+
+    verification = acts.verify_posting(req, payload, draft.document_name, info.approval_id)
+
+    assert verification.verified is False
+    assert "malformed" in verification.detail
+    assert "GLResultIncomplete" not in verification.detail
+
+
+def test_an_under_reported_count_with_a_valid_empty_probe_still_verifies():
+    acts, site = build()
+    req, payload, info, draft = submitted(acts, site)
+    site.gl_count_override = 3
+    patch(site, probe_matcher, lambda _r: httpx.Response(200, json={"data": []}))
+
+    verification = acts.verify_posting(req, payload, draft.document_name, info.approval_id)
+
+    assert verification.verified is True, verification.detail
+

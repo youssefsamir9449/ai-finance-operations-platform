@@ -68,6 +68,51 @@ class VerificationError(RuntimeError):
     """A write succeeded by response but the read-back does not confirm the effect."""
 
 
+class MalformedResponse(PermanentError):
+    """A response arrived but does not have the shape the contract requires.
+
+    Distinct from an empty result on purpose: an empty list is a fact, a null, a missing key or a
+    string where a list belongs is a broken answer, and treating the second as the first is how an
+    incomplete read becomes a successful one.
+    """
+
+    def __init__(self, service: str, operation: str, message: str, **kw: Any) -> None:
+        super().__init__(service, operation, message, **kw)
+
+
+def document_list(
+    body: Any, *, service: str, operation: str, where: str = "data"
+) -> list[Mapping[str, Any]]:
+    """Validate a Frappe resource-list envelope and return its rows.
+
+    The only valid empty result is an actual empty list. A missing property, null, a dictionary, a
+    string, a number or a row that is not an object is refused rather than read as "no rows".
+    """
+    if not isinstance(body, Mapping):
+        raise MalformedResponse(
+            service, operation, f"the response was {type(body).__name__}, not an object"
+        )
+    if where not in body:
+        raise MalformedResponse(
+            service, operation, f"the response has no {where!r} property"
+        )
+    rows = body[where]
+    if not isinstance(rows, list):
+        raise MalformedResponse(
+            service,
+            operation,
+            f"{where!r} was {type(rows).__name__}, not a list",
+        )
+    for index, row in enumerate(rows):
+        if not isinstance(row, Mapping):
+            raise MalformedResponse(
+                service,
+                operation,
+                f"{where}[{index}] was {type(row).__name__}, not an object",
+            )
+    return rows
+
+
 @dataclass(frozen=True)
 class RetryPolicy:
     max_attempts: int = 3

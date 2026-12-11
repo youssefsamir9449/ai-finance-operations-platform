@@ -35,7 +35,9 @@ from finance_platform.domain.precision import (
 )
 from finance_platform.integrations.base import (
     HttpAdapter,
+    MalformedResponse,
     VerificationError,
+    document_list,
     json_body,
 )
 from finance_platform.logging import get_logger
@@ -52,6 +54,14 @@ GL_MAX_ENTRIES = 2000
 
 class GLResultIncomplete(VerificationError):
     """The GL set for a voucher could not be established completely."""
+
+
+class GLResponseMalformed(GLResultIncomplete):
+    """A GL response arrived but does not have the shape the contract requires.
+
+    A subclass of the incompleteness error so every caller that already refuses an incomplete set
+    refuses this too, while the message still says which of the two happened.
+    """
 
 
 class PostingUnverifiable(VerificationError):
@@ -126,7 +136,15 @@ class ErpNextClient(HttpAdapter):
         response = self.request(
             "GET", path, params=params, idempotent=True, operation=f"list {doctype}"
         )
-        return json_body(response, service=self.service, operation="find_documents")["data"]
+        body = json_body(response, service=self.service, operation=f"list {doctype}")
+        try:
+            return document_list(
+                body, service=self.service, operation=f"list {doctype}"
+            )
+        except MalformedResponse as exc:
+            raise GLResponseMalformed(
+                f"the {doctype} list response was malformed: {exc.message}"
+            ) from exc
 
     # -- writes ----------------------------------------------------------
     def create_document(self, doctype: str, document: Mapping[str, Any]) -> dict[str, Any]:
@@ -288,6 +306,26 @@ class ErpNextClient(HttpAdapter):
 
         # A count that is too low would stop the walk early, so look for one more row past the
         # counted range before trusting the set.
+        self._probe_beyond_count(filters, initial, voucher_no)
+        final = self.count_documents("GL Entry", filters)
+        if final != initial:
+            raise GLResultIncomplete(
+                f"the GL row count for {voucher_no} changed from {initial} to {final} while it was "
+                "being read; the set is not stable"
+            )
+        return collected
+
+    def _probe_beyond_count(
+        self, filters: Sequence[Sequence[Any]], initial: int, voucher_no: str
+    ) -> None:
+        """Look for one row past the counted range, and insist on a well-formed answer.
+
+        The probe is the only check that catches an under-reported count, so its response is read
+        strictly: an empty list means the count was complete, one named row means it was not, and
+        anything else - null, a missing property, a non-list, an unnamed row, or more rows than the
+        one that was asked for - is a malformed answer and refuses the set. A malformed answer is
+        never read as "no extra row".
+        """
         beyond = self.find_documents(
             "GL Entry",
             filters,
@@ -296,18 +334,24 @@ class ErpNextClient(HttpAdapter):
             limit_start=initial,
             order_by="name asc",
         )
-        if beyond:
-            raise GLResultIncomplete(
-                f"the Site reported {initial} GL entries for {voucher_no} but a further row exists "
-                f"beyond that range ({beyond[0].get('name')}); the count cannot be trusted"
+        if not beyond:
+            return
+        if len(beyond) > 1:
+            raise GLResponseMalformed(
+                f"the one-row probe for {voucher_no} returned {len(beyond)} rows, so the Site does "
+                "not honour the requested limit and completeness cannot be established"
             )
-        final = self.count_documents("GL Entry", filters)
-        if final != initial:
-            raise GLResultIncomplete(
-                f"the GL row count for {voucher_no} changed from {initial} to {final} while it was "
-                "being read; the set is not stable"
+        name = beyond[0].get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise GLResponseMalformed(
+                f"the probe for {voucher_no} returned a row without a usable name, so the answer "
+                "cannot be interpreted"
             )
-        return collected
+        raise GLResultIncomplete(
+            f"the Site reported {initial} GL entries for {voucher_no} but a further row exists "
+            f"beyond that range ({name}); the count cannot be trusted"
+        )
+
 
     def currency_precision(self, *, company: str, currency: str) -> CurrencyPrecision:
         """The Company's monetary precision, from the Site's restricted precision method.

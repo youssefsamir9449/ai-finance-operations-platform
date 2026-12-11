@@ -192,12 +192,17 @@ A count alone cannot prove a set is complete in either direction, so the adapter
 1. reads the count and refuses anything above `GL_MAX_ENTRIES` (2000);
 2. walks `/api/resource/GL Entry` with `order_by=name asc` and `limit_start` until the counted rows
    have arrived, refusing an empty page, a duplicate entry name or a row without a requested field;
-3. probes **one row past** the counted range with the same filters, and refuses if one exists (an
-   under-reported count would otherwise stop the walk early);
+3. probes **one row past** the counted range with the same filters, and reads that answer strictly:
+   an empty list means the count was complete, one named row means it was not, and anything else
+   (a null, a missing key, a non-list, a row without a usable name, or more rows than the one that
+   was asked for) is refused as malformed rather than read as "no extra row";
 4. re-reads the count and requires it to equal the first one.
 
-A refused read is a failed verification with the reason, never an empty or partial success, and the
-2,000-row ceiling is never raised to make a set fit.
+A malformed response is never converted into an empty one. Every list read must be an object body
+with a `data` list of object rows, so `{"data": null}`, a bare `{}`, `{"data": {}}` or a list of
+non-objects fails closed instead of looking like a voucher with no entries. A refused read is a
+failed verification with the reason, never an empty or partial success, and the 2,000-row ceiling is
+never raised to make a set fit.
 
 ### Monetary precision
 
