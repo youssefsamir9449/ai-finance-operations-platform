@@ -36,6 +36,7 @@ jobs:
             tests/security/test_customer_request_boundary.py \
             tests/security/test_customer_company_boundary.py \
             tests/contracts/test_erpnext_adapter.py \
+            tests/contracts/test_ap_vertical_slice.py \
             tests/contracts/test_gl_adapter.py \
             tests/security/test_posting_authorization.py \
             tests/security/test_operation_policy.py \
