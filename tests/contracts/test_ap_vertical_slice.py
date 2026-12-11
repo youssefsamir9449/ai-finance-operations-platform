@@ -1,27 +1,31 @@
 """Contract-level proof of the WF-02 vertical slice, with mocks.
 
 This is a mock. Every external call is served by an in-memory fake or a mocked transport; no
-ERPNext Site, Euron project or Docling service exists. What it does prove is that the platform's
-own sequence holds its invariants: no write before validation, no submit without a matching
-approval, and no "posted" claim without a read-back.
+ERPNext Site, Euron project, Docling service or identity provider exists. What it does prove is that
+the platform's own sequence holds its invariants: no write before validation, no submit without an
+approval that is valid at the moment of submission, and no "posted" claim without a read-back.
 """
 
+import hashlib
 from datetime import date
 from decimal import Decimal
 
 import pytest
+from temporalio.exceptions import ApplicationError
 
-from finance_platform.domain.approvals import ApprovalGate, ApprovalRequired, PayloadChanged
+from finance_platform.domain.approvals import (
+    ApprovalDecision,
+    ApprovalStatus,
+    PayloadChanged,
+)
 from finance_platform.domain.finance_processes.ap_invoice import (
     APInvoiceRequest,
-    ApprovalSignal,
     Decision,
+    DecisionReference,
     DocumentReceipt,
     InvoiceLine,
-    ProcessState,
     SupplierInvoicePayload,
 )
-from finance_platform.domain.ids import payload_hash
 from finance_platform.domain.integration_mappings import (
     CustomerRecord,
     ErpNextSiteBinding,
@@ -34,9 +38,11 @@ from finance_platform.integrations.erpnext.client import ErpNextClient
 from finance_platform.storage import InMemoryObjectStore
 from finance_platform.temporal.activities.ap_invoice import APInvoiceActivities
 from tests.fakes import FakeErpNextSite, FakeEuron, FakeExtractor
+from tests.harness import claims, decide, posting_gateway, service
 
 DOCUMENT = b"%PDF-1.4 fake supplier invoice INV-1"
 CORRELATION = "fin-slice-001"
+WORKFLOW = "wf-proc-1"
 
 
 def line() -> InvoiceLine:
@@ -48,6 +54,7 @@ def line() -> InvoiceLine:
         tax_rate=Decimal("14"),
         tax_amount=Decimal("14.00"),
         expense_account="Expenses - ATL",
+        cost_center="Main - ATL",
     )
 
 
@@ -74,8 +81,10 @@ def build(site: FakeErpNextSite | None = None, **overrides):
     site = site or FakeErpNextSite()
     store = InMemoryObjectStore()
     store.put("customers/cust-a/documents/x/inv.pdf", DOCUMENT, content_type="application/pdf")
+    reg = registry()
+    gateway, actor = posting_gateway(reg)
     acts = APInvoiceActivities(
-        registry=registry(),
+        registry=reg,
         extractor=FakeExtractor(),
         euron_factory=lambda customer_id: (FakeEuron(), "client-finance-agent"),
         erpnext_factory=lambda binding: ErpNextClient(
@@ -85,8 +94,10 @@ def build(site: FakeErpNextSite | None = None, **overrides):
             client=site.client(),
             sleep=lambda _s: None,
         ),
-        approvals=ApprovalGate(),
+        approvals=service(),
         store=store,
+        gateway=gateway,
+        service_account=actor,
     )
     return acts, site
 
@@ -101,7 +112,7 @@ def request(**overrides) -> APInvoiceRequest:
             customer_id="cust-a",
             process_id="proc-1",
             object_key="customers/cust-a/documents/x/inv.pdf",
-            sha256=__import__("hashlib").sha256(DOCUMENT).hexdigest(),
+            sha256=hashlib.sha256(DOCUMENT).hexdigest(),
             filename="inv.pdf",
             mime_type="application/pdf",
             received_at="2026-12-11T09:00:00+00:00",
@@ -120,19 +131,33 @@ def request(**overrides) -> APInvoiceRequest:
     return APInvoiceRequest(**values)
 
 
-def approve(acts, payload: SupplierInvoicePayload, *, hash_override: str | None = None):
-    info = acts.request_approval(request(), payload)
-    signal = ApprovalSignal(
+def approve(acts, info, *, decision=ApprovalDecision.APPROVED, **overrides):
+    state = acts.approvals.get(info.approval_id)
+    assert state is not None
+    return decide(acts.approvals, state, decision=decision, **overrides)
+
+
+def reference(acts, info) -> DecisionReference:
+    state = acts.approvals.get(info.approval_id)
+    assert state is not None and state.record is not None
+    return DecisionReference(
         approval_id=info.approval_id,
-        approver_id="youssef",
-        payload_hash=hash_override or info.payload_hash,
-        decision=Decision.APPROVED,
+        decision=Decision(state.record.decision.value),
+        decision_ref=state.record.decision_ref,
     )
-    return info, acts.confirm_approval(request(), payload, signal)
 
 
+def ready(acts, req: APInvoiceRequest):
+    """Everything up to and including an authenticated approval."""
+    payload = acts.build_payload(req)
+    info = acts.request_approval(req, payload, WORKFLOW)
+    approve(acts, info)
+    return payload, info
+
+
+# -- the slice ----------------------------------------------------------------------------------
 def test_full_slice_reaches_a_verified_posting():
-    acts, site = build()
+    acts, _site = build()
     req = request()
 
     binding = acts.resolve_binding(req)
@@ -148,27 +173,21 @@ def test_full_slice_reaches_a_verified_posting():
     assert validation.passed, validation.failed_rules()
 
     payload = acts.build_payload(req)
-    info = acts.request_approval(req, payload)
+    info = acts.request_approval(req, payload, WORKFLOW)
     assert info.status == "pending"
 
-    assert acts.confirm_approval(
-        req,
-        payload,
-        ApprovalSignal(
-            approval_id=info.approval_id,
-            approver_id="youssef",
-            payload_hash=info.payload_hash,
-            decision=Decision.APPROVED,
-        ),
-    )
+    approve(acts, info)
+    check = acts.load_approval(req, reference(acts, info), WORKFLOW)
+    assert check.approved is True
 
     draft = acts.create_draft(req, payload)
     assert draft.created is True
-    assert acts.verify_draft_matches_approval(req, payload, draft.document_name) == "matches"
+    assert acts.verify_draft_matches_approval(req, info.approval_id, draft.document_name, WORKFLOW) == "matches"
 
-    submitted = acts.submit_document(req, payload, draft.document_name)
+    submitted = acts.submit_document(req, info.approval_id, draft.document_name, WORKFLOW)
     assert submitted.docstatus == 1
     assert submitted.status == "submitted"
+    assert acts.approvals.get(info.approval_id).status is ApprovalStatus.POSTED
 
     verification = acts.verify_posting(req, payload, draft.document_name)
     assert verification.verified is True
@@ -178,7 +197,7 @@ def test_full_slice_reaches_a_verified_posting():
     assert acts._evidence_log(req).verify() is True
     kinds = [record.kind for record in acts._evidence_log(req).records]
     assert kinds[0] == "binding_resolved"
-    assert "approval_recorded" in kinds
+    assert "approval_requested" in kinds
     assert kinds[-1] == "process_completed"
     assert {record.correlation_id for record in acts._evidence_log(req).records} == {CORRELATION}
 
@@ -190,89 +209,148 @@ def test_failed_validation_writes_nothing_to_erpnext():
     assert site.requests == []
 
 
-def test_no_submit_without_a_matching_approval():
+# -- the submission boundary --------------------------------------------------------------------
+def test_submitting_without_an_approval_record_is_refused():
     acts, site = build()
     req = request()
     payload = acts.build_payload(req)
     draft = acts.create_draft(req, payload)
 
-    with pytest.raises(PayloadChanged):
-        approve(acts, payload, hash_override="0" * 64)
-
     with pytest.raises(VerificationError):
-        acts.confirm_approval(
-            req,
-            payload,
-            ApprovalSignal(
-                approval_id="apr-does-not-exist",
-                approver_id="youssef",
-                payload_hash="x",
-                decision=Decision.APPROVED,
-            ),
-        )
-    submits = [r for r in site.requests if "frappe.client.submit" in r[1]]
-    assert submits == []
+        acts.submit_document(req, "apr-does-not-exist", draft.document_name, WORKFLOW)
+    assert site.submit_calls == 0
     assert site.documents[draft.document_name]["docstatus"] == 0
 
 
-def test_changing_the_payload_after_approval_blocks_submission():
+def test_a_decision_on_another_payload_cannot_be_recorded():
     acts, _site = build()
     req = request()
     payload = acts.build_payload(req)
-    info, confirmed = approve(acts, payload)
-    assert confirmed is True
-
-    changed = payload.model_copy(update={"supplier_invoice_number": "INV-2"})
+    info = acts.request_approval(req, payload, WORKFLOW)
+    state = acts.approvals.get(info.approval_id)
     with pytest.raises(PayloadChanged):
-        acts.confirm_approval(
-            req,
-            changed,
-            ApprovalSignal(
-                approval_id=info.approval_id,
-                approver_id="youssef",
-                payload_hash=payload_hash(changed.to_erpnext_document()),
-                decision=Decision.APPROVED,
-            ),
-        )
+        decide(acts.approvals, state, payload_hash_seen="0" * 64)
 
 
-def test_draft_that_differs_from_the_approved_payload_is_caught():
+def test_changing_the_payload_after_approval_blocks_submission():
+    acts, site = build()
+    req = request()
+    payload, info = ready(acts, req)
+    draft = acts.create_draft(req, payload)
+
+    # A different supplier invoice number is a different business document.
+    changed = acts.build_payload(request(supplier_invoice_number="INV-2"))
+    draft2 = acts.create_draft(request(supplier_invoice_number="INV-2"), changed)
+    with pytest.raises(ApplicationError) as exc:
+        acts.submit_document(request(supplier_invoice_number="INV-2"), info.approval_id, draft2.document_name, WORKFLOW)
+    assert exc.value.type in ("ApprovalOwnershipMismatch", "PayloadChanged")
+    assert site.submit_calls == 0
+    assert draft.document_name != draft2.document_name
+
+
+def test_an_approval_from_another_workflow_cannot_submit_this_one():
     acts, site = build()
     req = request()
     payload = acts.build_payload(req)
-    info = acts.request_approval(req, payload)
-    acts.confirm_approval(
-        req,
-        payload,
-        ApprovalSignal(
-            approval_id=info.approval_id,
-            approver_id="youssef",
-            payload_hash=info.payload_hash,
-            decision=Decision.APPROVED,
-        ),
-    )
+    info = acts.request_approval(req, payload, WORKFLOW)
+    approve(acts, info)
     draft = acts.create_draft(req, payload)
-    site.documents[draft.document_name]["items"][0]["amount"] = "999.00"
-    assert acts.verify_draft_matches_approval(req, payload, draft.document_name) != "matches"
+
+    with pytest.raises(ApplicationError) as exc:
+        acts.submit_document(req, info.approval_id, draft.document_name, "wf-somewhere-else")
+    assert exc.value.type == "ApprovalOwnershipMismatch"
+    assert site.submit_calls == 0
 
 
-def test_submitted_without_gl_entries_is_a_failed_verification():
-    acts, site = build(FakeErpNextSite(skip_gl_entries=True))
+def test_a_draft_that_differs_from_the_approved_payload_is_caught():
+    acts, site = build()
+    req = request()
+    payload, info = ready(acts, req)
+    draft = acts.create_draft(req, payload)
+    site.documents[draft.document_name]["items"][0]["cost_center"] = "Other - ATL"
+    assert acts.verify_draft_matches_approval(req, info.approval_id, draft.document_name, WORKFLOW) != "matches"
+    with pytest.raises(ApplicationError) as exc:
+        acts.submit_document(req, info.approval_id, draft.document_name, WORKFLOW)
+    assert exc.value.type == "PayloadChanged"
+    assert site.submit_calls == 0
+
+
+def test_a_draft_with_an_unmodelled_accounting_setting_is_refused():
+    acts, site = build()
+    req = request()
+    payload, info = ready(acts, req)
+    draft = acts.create_draft(req, payload)
+    site.documents[draft.document_name]["is_return"] = 1
+    with pytest.raises(ApplicationError) as exc:
+        acts.submit_document(req, info.approval_id, draft.document_name, WORKFLOW)
+    assert exc.value.type == "UnrepresentableDocument"
+    assert site.submit_calls == 0
+
+
+def test_submitting_after_the_approval_expired_is_refused():
+    acts, site = build()
+    req = request()
+    payload, info = ready(acts, req)
+    draft = acts.create_draft(req, payload)
+    acts.approvals.mark_expired(info.approval_id)
+    with pytest.raises(ApplicationError) as exc:
+        acts.submit_document(req, info.approval_id, draft.document_name, WORKFLOW)
+    assert exc.value.type == "ApprovalExpired"
+    assert site.submit_calls == 0
+
+
+def test_a_rejected_approval_cannot_submit():
+    acts, site = build()
     req = request()
     payload = acts.build_payload(req)
-    info = acts.request_approval(req, payload)
-    acts.confirm_approval(
-        req,
-        payload,
-        ApprovalSignal(
-            approval_id=info.approval_id,
-            approver_id="youssef",
-            payload_hash=info.payload_hash,
-            decision=Decision.APPROVED,
-        ),
-    )
+    info = acts.request_approval(req, payload, WORKFLOW)
+    approve(acts, info, decision=ApprovalDecision.REJECTED)
     draft = acts.create_draft(req, payload)
-    acts.submit_document(req, payload, draft.document_name)
+    with pytest.raises(ApplicationError) as exc:
+        acts.submit_document(req, info.approval_id, draft.document_name, WORKFLOW)
+    assert exc.value.type == "ApprovalRejected"
+    assert site.submit_calls == 0
+
+
+def test_a_second_document_cannot_consume_the_same_approval():
+    acts, site = build()
+    req = request()
+    payload, info = ready(acts, req)
+    draft = acts.create_draft(req, payload)
+    acts.submit_document(req, info.approval_id, draft.document_name, WORKFLOW)
+    assert acts.approvals.get(info.approval_id).status is ApprovalStatus.POSTED
+
+    # A second posting attempt with the same approval is refused before any ERPNext call.
+    before = site.submit_calls
+    with pytest.raises(ApplicationError) as exc:
+        acts.submit_document(req, info.approval_id, draft.document_name, WORKFLOW)
+    assert exc.value.type in ("ApprovalRequired", "ApprovalAlreadyConsumed")
+    assert site.submit_calls == before
+
+
+def test_the_service_account_must_hold_the_posting_scope():
+    acts, site = build()
+    req = request()
+    payload, info = ready(acts, req)
+    draft = acts.create_draft(req, payload)
+    acts.gateway.revoke_scope(
+        __import__("finance_platform.domain.ids", fromlist=["idempotency_key"]).idempotency_key(
+            "posting-scope", "cust-a", "proc-1"
+        )
+    )
+    with pytest.raises(ApplicationError) as exc:
+        acts.submit_document(req, info.approval_id, draft.document_name, WORKFLOW)
+    assert exc.value.type == "ScopeViolation"
+    assert site.submit_calls == 0
+
+
+# -- recovery -----------------------------------------------------------------------------------
+def test_submitted_without_gl_entries_is_a_failed_verification():
+    acts, _site = build(FakeErpNextSite(skip_gl_entries=True))
+    req = request()
+    payload, info = ready(acts, req)
+    draft = acts.create_draft(req, payload)
+    acts.submit_document(req, info.approval_id, draft.document_name, WORKFLOW)
     verification = acts.verify_posting(req, payload, draft.document_name)
     assert verification.verified is False
     assert "no GL entries" in verification.detail
@@ -283,29 +361,22 @@ def test_submit_transport_failure_reads_back_and_reports_a_draft():
     site = FakeErpNextSite(submit_fails=True)
     acts, _ = build(site)
     req = request()
-    payload = acts.build_payload(req)
-    info = acts.request_approval(req, payload)
-    acts.confirm_approval(
-        req,
-        payload,
-        ApprovalSignal(
-            approval_id=info.approval_id,
-            approver_id="youssef",
-            payload_hash=info.payload_hash,
-            decision=Decision.APPROVED,
-        ),
-    )
+    payload, info = ready(acts, req)
     draft = acts.create_draft(req, payload)
 
-    outcome = acts.submit_document(req, payload, draft.document_name)
+    outcome = acts.submit_document(req, info.approval_id, draft.document_name, WORKFLOW)
     assert outcome.status == "still_draft"
     assert outcome.docstatus == 0
     assert site.documents[draft.document_name]["docstatus"] == 0
+    # The claim stays with this operation, so the retry is the same business attempt.
+    assert acts.approvals.get(info.approval_id).status is ApprovalStatus.POSTING_CLAIMED
 
     site.submit_fails = False
-    retried = acts.submit_document(req, payload, draft.document_name)
+    retried = acts.submit_document(req, info.approval_id, draft.document_name, WORKFLOW)
     assert retried.status == "submitted"
     assert retried.docstatus == 1
+    assert site.submit_calls == 2
+    assert acts.approvals.get(info.approval_id).status is ApprovalStatus.POSTED
     assert acts.verify_posting(req, payload, draft.document_name).verified is True
 
 
@@ -314,24 +385,14 @@ def test_submit_that_succeeded_but_lost_its_response_is_not_resubmitted():
     site = FakeErpNextSite(lose_response_after_submit=True)
     acts, _ = build(site)
     req = request()
-    payload = acts.build_payload(req)
-    info = acts.request_approval(req, payload)
-    acts.confirm_approval(
-        req,
-        payload,
-        ApprovalSignal(
-            approval_id=info.approval_id,
-            approver_id="youssef",
-            payload_hash=info.payload_hash,
-            decision=Decision.APPROVED,
-        ),
-    )
+    payload, info = ready(acts, req)
     draft = acts.create_draft(req, payload)
 
-    outcome = acts.submit_document(req, payload, draft.document_name)
+    outcome = acts.submit_document(req, info.approval_id, draft.document_name, WORKFLOW)
     assert outcome.status == "already_submitted"
     assert outcome.docstatus == 1
     assert site.submit_calls == 1, "the document must not be submitted twice"
+    assert acts.approvals.get(info.approval_id).status is ApprovalStatus.POSTED
     assert acts.verify_posting(req, payload, draft.document_name).verified is True
 
 
@@ -339,62 +400,55 @@ def test_read_back_failure_after_submit_is_ambiguous_not_success():
     site = FakeErpNextSite(submit_fails=True, read_fails=True)
     acts, _ = build(site)
     req = request()
-    payload = acts.build_payload(req)
-    info = acts.request_approval(req, payload)
-    acts.confirm_approval(
-        req,
-        payload,
-        ApprovalSignal(
-            approval_id=info.approval_id,
-            approver_id="youssef",
-            payload_hash=info.payload_hash,
-            decision=Decision.APPROVED,
-        ),
-    )
+    payload, info = ready(acts, req)
     draft = acts.create_draft(req, payload)
-    outcome = acts.submit_document(req, payload, draft.document_name)
+    with pytest.raises(Exception):
+        # The pre-submit read of the draft fails before any authorization is claimed.
+        acts.submit_document(req, info.approval_id, draft.document_name, WORKFLOW)
+    assert acts.approvals.get(info.approval_id).status is ApprovalStatus.APPROVED
+
+
+def test_a_read_back_failure_after_a_submit_attempt_leaves_the_outcome_unknown():
+    site = FakeErpNextSite()
+    acts, _ = build(site)
+    req = request()
+    payload, info = ready(acts, req)
+    draft = acts.create_draft(req, payload)
+    original = site.handle
+
+    def handle(request_):  # fail reads only after the submit has been attempted
+        if site.submit_calls and request_.method == "GET":
+            return __import__("httpx").Response(503, text="unavailable")
+        return original(request_)
+
+    site.handle = handle  # type: ignore[assignment]
+    outcome = acts.submit_document(req, info.approval_id, draft.document_name, WORKFLOW)
     assert outcome.status == "ambiguous"
     assert outcome.docstatus == -1
+    assert acts.approvals.get(info.approval_id).status is ApprovalStatus.OUTCOME_UNKNOWN
 
 
 def test_cancelled_document_is_reported_as_a_discrepancy():
     site = FakeErpNextSite()
     acts, _ = build(site)
     req = request()
-    payload = acts.build_payload(req)
-    info = acts.request_approval(req, payload)
-    acts.confirm_approval(
-        req,
-        payload,
-        ApprovalSignal(
-            approval_id=info.approval_id,
-            approver_id="youssef",
-            payload_hash=info.payload_hash,
-            decision=Decision.APPROVED,
-        ),
-    )
+    payload, info = ready(acts, req)
     draft = acts.create_draft(req, payload)
     site.documents[draft.document_name]["docstatus"] = 2
-    outcome = acts.submit_document(req, payload, draft.document_name)
+    outcome = acts.submit_document(req, info.approval_id, draft.document_name, WORKFLOW)
     assert outcome.status == "cancelled"
+    assert acts.approvals.get(info.approval_id).status is ApprovalStatus.FAILED
 
 
+# -- decisions ----------------------------------------------------------------------------------
 def test_a_rejection_never_creates_a_draft():
     acts, site = build()
     req = request()
     payload = acts.build_payload(req)
-    info = acts.request_approval(req, payload)
-    confirmed = acts.confirm_approval(
-        req,
-        payload,
-        ApprovalSignal(
-            approval_id=info.approval_id,
-            approver_id="youssef",
-            payload_hash=info.payload_hash,
-            decision=Decision.REJECTED,
-        ),
-    )
-    assert confirmed is False
+    info = acts.request_approval(req, payload, WORKFLOW)
+    approve(acts, info, decision=ApprovalDecision.REJECTED)
+    check = acts.load_approval(req, reference(acts, info), WORKFLOW)
+    assert check.rejected is True
     assert site.requests == [], "a rejection must not touch ERPNext"
     assert acts._evidence_log(req).records[-1].detail["decision"] == "rejected"
 
@@ -403,28 +457,32 @@ def test_a_conflicting_second_decision_cannot_rewrite_the_record():
     acts, _site = build()
     req = request()
     payload = acts.build_payload(req)
-    info = acts.request_approval(req, payload)
-    acts.confirm_approval(
-        req,
-        payload,
-        ApprovalSignal(
-            approval_id=info.approval_id,
-            approver_id="youssef",
-            payload_hash=info.payload_hash,
-            decision=Decision.REJECTED,
-        ),
-    )
+    info = acts.request_approval(req, payload, WORKFLOW)
+    approve(acts, info, decision=ApprovalDecision.REJECTED)
     with pytest.raises(Exception):
-        acts.confirm_approval(
-            req,
-            payload,
-            ApprovalSignal(
-                approval_id=info.approval_id,
-                approver_id="someone-else",
-                payload_hash=info.payload_hash,
-                decision=Decision.APPROVED,
-            ),
-        )
+        approve(acts, info)
+
+
+def test_a_signal_that_does_not_match_the_record_is_invalid():
+    acts, _site = build()
+    req = request()
+    payload = acts.build_payload(req)
+    info = acts.request_approval(req, payload, WORKFLOW)
+    approve(acts, info)
+    forged = DecisionReference(
+        approval_id=info.approval_id, decision=Decision.APPROVED, decision_ref="0" * 64
+    )
+    assert acts.load_approval(req, forged, WORKFLOW).status == "invalid"
+
+
+def test_an_approval_from_another_customer_is_not_this_workflows():
+    acts, _site = build()
+    req = request()
+    payload = acts.build_payload(req)
+    info = acts.request_approval(req, payload, WORKFLOW)
+    approve(acts, info)
+    other = acts.load_approval(req, reference(acts, info), "wf-other")
+    assert other.status == "invalid"
 
 
 def test_a_second_run_reuses_the_draft_instead_of_duplicating():

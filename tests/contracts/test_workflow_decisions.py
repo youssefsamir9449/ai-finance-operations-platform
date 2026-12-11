@@ -7,15 +7,18 @@ decisions, which is where the approve/reject defect lived.
 import pytest
 
 from finance_platform.domain.finance_processes.ap_invoice import (
-    ApprovalSignal,
     Decision,
+    DecisionReference,
 )
 from finance_platform.temporal.workflows.ap_invoice import SupplierInvoiceWorkflow
 
 
-def signal(decision: Decision, approver: str = "youssef", hash_: str = "a" * 64) -> ApprovalSignal:
-    return ApprovalSignal(
-        approval_id="apr-1", approver_id=approver, payload_hash=hash_, decision=decision
+def signal(
+    decision: Decision, approval_id: str = "apr-1", decision_ref: str = "ref-1"
+) -> DecisionReference:
+    """A signal carries a pointer to a recorded decision, and no identity."""
+    return DecisionReference(
+        approval_id=approval_id, decision=decision, decision_ref=decision_ref
     )
 
 
@@ -45,8 +48,8 @@ def test_an_approval_sent_to_the_reject_signal_is_refused():
 
 def test_the_first_decision_wins_and_a_conflict_is_flagged():
     wf = SupplierInvoiceWorkflow()
-    wf.reject(signal(Decision.REJECTED, approver="first"))
-    wf.approve(signal(Decision.APPROVED, approver="second"))
+    wf.reject(signal(Decision.REJECTED))
+    wf.approve(signal(Decision.APPROVED, decision_ref="ref-2"))
     assert wf.decision() == "rejected"
     assert wf._conflicting_decisions is True
 
@@ -57,3 +60,10 @@ def test_a_duplicate_identical_decision_is_harmless():
     wf.approve(signal(Decision.APPROVED))
     assert wf.decision() == "approved"
     assert wf._conflicting_decisions is False
+
+
+def test_a_signal_for_another_approval_is_only_a_pointer():
+    wf = SupplierInvoiceWorkflow()
+    wf.approve(signal(Decision.APPROVED, approval_id="apr-other"))
+    assert wf._reference is not None
+    assert wf._reference.approval_id == "apr-other"

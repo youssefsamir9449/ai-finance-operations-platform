@@ -1,12 +1,9 @@
-"""Workflow definition checks, plus an optional real run against Temporal's test server.
+"""Workflow definition checks.
 
-The definition checks always run. The execution test needs the Temporal test server binary and is
-skipped unless FINPLAT_TEMPORAL_TEST_SERVER=1.
+These assert the surface the workflow exposes: its registered name, its signals and queries, and that
+every activity it calls is a decorated activity. Executing it needs a Temporal server, which is a
+phase-1 item rather than a test that skips everywhere.
 """
-
-import os
-
-import pytest
 
 from finance_platform.temporal.activities.ap_invoice import APInvoiceActivities
 from finance_platform.temporal.workflows.ap_invoice import SupplierInvoiceWorkflow
@@ -34,9 +31,8 @@ def test_every_activity_the_workflow_calls_is_decorated():
         "validate_rules",
         "build_payload",
         "request_approval",
-        "confirm_approval",
+        "load_approval",
         "create_draft",
-        "draft_payload_hash",
         "verify_draft_matches_approval",
         "submit_document",
         "verify_posting",
@@ -48,10 +44,13 @@ def test_every_activity_the_workflow_calls_is_decorated():
         assert hasattr(method, "__temporal_activity_definition"), name
 
 
-@pytest.mark.temporal
-@pytest.mark.skipif(
-    os.environ.get("FINPLAT_TEMPORAL_TEST_SERVER") != "1",
-    reason="set FINPLAT_TEMPORAL_TEST_SERVER=1 to run against Temporal's test server",
-)
-def test_workflow_runs_against_the_test_server():
-    pytest.skip("wired in phase 1 of docs/roadmap.md")
+def test_the_workflow_declares_the_signal_and_query_surface_it_uses():
+    definition = SupplierInvoiceWorkflow.__temporal_workflow_definition
+    assert set(definition.signals) == {"approve", "reject"}
+    assert {"state", "approval_id", "decision"} <= set(definition.queries)
+
+
+# Executing the workflow needs Temporal's test server binary, which is not installed here and is not
+# in CI. Rather than keep a test that is skipped in every environment, the gap is stated where it
+# belongs: phase 1 of docs/roadmap.md, and the "not executed against a Temporal server" row in
+# docs/vertical-slice-ap-invoice.md. The definition checks above run everywhere.
