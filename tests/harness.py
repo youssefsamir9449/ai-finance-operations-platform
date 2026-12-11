@@ -24,6 +24,7 @@ from finance_platform.security.identity import PrincipalClaims, TestIdentityVeri
 from finance_platform.domain.ids import idempotency_key
 
 NOW = datetime(2026, 12, 11, 9, 0, tzinfo=timezone.utc)
+_UNSET = object()
 ASSERTION = "test-assertion:youssef"
 
 SUBMIT_OPERATION = "erpnext.submit_document"
@@ -39,10 +40,13 @@ def claims(
     legal_entities: tuple[str, ...] = ("ATL",),
     roles: tuple[str, ...] = ("finance-approver",),
     approvable_doctypes: tuple[str, ...] = ("Purchase Invoice",),
-    max_amount: Decimal | None = None,
-    authenticated_at: datetime | None = None,
-    expires_at: datetime | None = None,
+    max_amount: Decimal | None = Decimal("1000000.00"),
+    authenticated_at: object = _UNSET,
+    expires_at: object = _UNSET,
     method: str = "test-identity",
+    amount_unlimited: bool = False,
+    doctypes_unlimited: bool = False,
+    session_unlimited: bool = False,
 ) -> PrincipalClaims:
     return PrincipalClaims(
         principal_id=principal_id,
@@ -56,10 +60,15 @@ def claims(
         approvable_doctypes=frozenset(approvable_doctypes),
         max_amount=max_amount,
         payload_hash_reviewed=payload_hash_reviewed,
-        authenticated_at=authenticated_at or NOW,
-        expires_at=expires_at,
+        authenticated_at=NOW if authenticated_at is _UNSET else authenticated_at,  # type: ignore[arg-type]
+        expires_at=(
+            NOW + timedelta(hours=1) if expires_at is _UNSET else expires_at  # type: ignore[arg-type]
+        ),
         method=method,
         session_ref="session-1",
+        amount_unlimited=amount_unlimited,
+        doctypes_unlimited=doctypes_unlimited,
+        session_unlimited=session_unlimited,
     )
 
 

@@ -504,11 +504,23 @@ class ApprovalService:
                 f"{claims.principal_id} is not authorized for legal entity "
                 f"{request.legal_entity}"
             )
-        if claims.approvable_doctypes and request.identity.doctype not in claims.approvable_doctypes:
+        # An absent value never means unlimited: each of these must be stated, and unlimited must be
+        # declared explicitly so it is visible in the record.
+        if not claims.approvable_doctypes:
+            if not claims.doctypes_unlimited:
+                raise NotAuthorizedToApprove(
+                    f"{claims.principal_id} has no approvable doctype set"
+                )
+        elif request.identity.doctype not in claims.approvable_doctypes:
             raise NotAuthorizedToApprove(
                 f"{claims.principal_id} may not approve {request.identity.doctype}"
             )
-        if claims.max_amount is not None and _decimal(request.amount) > claims.max_amount:
+        if claims.max_amount is None:
+            if not claims.amount_unlimited:
+                raise NotAuthorizedToApprove(
+                    f"{claims.principal_id} has no approval amount limit configured"
+                )
+        elif _decimal(request.amount) > claims.max_amount:
             raise NotAuthorizedToApprove(
                 f"{claims.principal_id} may approve up to {claims.max_amount}, "
                 f"not {request.amount}"
@@ -523,9 +535,17 @@ class ApprovalService:
                 "the preparer cannot approve their own payload (separation of duties)"
             )
         now = self.clock()
+        if claims.authenticated_at is None:
+            raise AuthenticationUnavailable(
+                "the principal carries no authentication time, so the session cannot be assessed"
+            )
+        if claims.expires_at is None and not claims.session_unlimited:
+            raise AuthenticationUnavailable(
+                "the principal's session has no expiry; unlimited sessions must be declared"
+            )
         if claims.expires_at is not None and now >= claims.expires_at:
             raise AuthenticationUnavailable("the approver's session has expired")
-        if claims.authenticated_at is not None and now - claims.authenticated_at > self.max_session_age:
+        if now - claims.authenticated_at > self.max_session_age:
             raise AuthenticationUnavailable(
                 "the approver's authentication is too old to authorize a decision"
             )

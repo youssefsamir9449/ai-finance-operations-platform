@@ -289,7 +289,9 @@ def test_an_expired_request_cannot_be_decided():
             svc,
             state,
             claims_=claims(
-                payload_hash_reviewed=state.request.payload_hash, authenticated_at=clock[0]
+                payload_hash_reviewed=state.request.payload_hash,
+                authenticated_at=clock[0],
+                expires_at=clock[0] + timedelta(hours=1),
             ),
         )
     assert svc.get(state.approval_id).status is ApprovalStatus.EXPIRED
@@ -481,3 +483,72 @@ def test_a_stale_version_cannot_write():
 def test_the_in_memory_store_is_not_durable():
     assert InMemoryApprovalStore.durable is False
     assert isinstance(service().store, InMemoryApprovalStore)
+
+
+# -- incomplete claims are not unlimited authority ------------------------------------------------
+def test_claims_without_an_authentication_time_are_refused():
+    svc, state = requested()
+    incomplete = claims(payload_hash_reviewed=state.request.payload_hash, authenticated_at=None)
+    with pytest.raises(AuthenticationUnavailable):
+        decide(svc, state, claims_=incomplete)
+
+
+def test_claims_without_a_session_expiry_are_refused_unless_declared_unlimited():
+    svc, state = requested()
+    no_expiry = claims(payload_hash_reviewed=state.request.payload_hash, expires_at=None)
+    with pytest.raises(AuthenticationUnavailable):
+        decide(svc, state, claims_=no_expiry)
+
+    unlimited = claims(
+        payload_hash_reviewed=state.request.payload_hash,
+        expires_at=None,
+        session_unlimited=True,
+    )
+    decided = decide(svc, state, claims_=unlimited)
+    assert decided.record.authorization["session_limit"] == "unlimited"
+
+
+def test_an_empty_approvable_doctype_set_is_not_any_doctype():
+    svc, state = requested()
+    empty = claims(payload_hash_reviewed=state.request.payload_hash, approvable_doctypes=())
+    with pytest.raises(NotAuthorizedToApprove):
+        decide(svc, state, claims_=empty)
+
+
+def test_an_unlimited_doctype_set_must_be_declared_and_is_recorded():
+    svc, state = requested()
+    unlimited = claims(
+        payload_hash_reviewed=state.request.payload_hash,
+        approvable_doctypes=(),
+        doctypes_unlimited=True,
+    )
+    decided = decide(svc, state, claims_=unlimited)
+    assert decided.record.authorization["doctypes"] == "unlimited"
+
+
+def test_a_missing_amount_limit_is_not_an_unlimited_amount():
+    svc, state = requested()
+    no_limit = claims(payload_hash_reviewed=state.request.payload_hash, max_amount=None)
+    with pytest.raises(NotAuthorizedToApprove):
+        decide(svc, state, claims_=no_limit)
+
+
+def test_an_unlimited_amount_must_be_declared_and_is_recorded():
+    svc, state = requested()
+    unlimited = claims(
+        payload_hash_reviewed=state.request.payload_hash,
+        max_amount=None,
+        amount_unlimited=True,
+    )
+    decided = decide(svc, state, claims_=unlimited)
+    assert decided.record.authorization["amount_limit"] == "unlimited"
+
+
+def test_a_configured_limit_is_recorded_in_the_decision():
+    svc, state = requested()
+    decided = decide(
+        svc,
+        state,
+        claims_=claims(payload_hash_reviewed=state.request.payload_hash, max_amount=Decimal("500.00")),
+    )
+    assert decided.record.authorization["amount_limit"] == "500.00"

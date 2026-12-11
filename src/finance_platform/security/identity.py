@@ -55,6 +55,11 @@ class PrincipalClaims:
     expires_at: datetime | None = None
     method: str = ""
     session_ref: str = ""
+    #: Unlimited authority is never implied by an absent value. Each of these has to be set
+    #: deliberately, and each is recorded in the approval's authorization metadata.
+    amount_unlimited: bool = False
+    doctypes_unlimited: bool = False
+    session_unlimited: bool = False
 
     def authorization_metadata(self) -> dict[str, str]:
         """The non-secret facts about how this principal was authenticated, for the record."""
@@ -64,6 +69,21 @@ class PrincipalClaims:
             "session_ref": self.session_ref,
             "authenticated_at": (
                 self.authenticated_at.isoformat() if self.authenticated_at else ""
+            ),
+            "amount_limit": (
+                str(self.max_amount)
+                if self.max_amount is not None
+                else ("unlimited" if self.amount_unlimited else "none")
+            ),
+            "doctypes": (
+                ",".join(sorted(self.approvable_doctypes))
+                if self.approvable_doctypes
+                else ("unlimited" if self.doctypes_unlimited else "none")
+            ),
+            "session_limit": (
+                self.expires_at.isoformat()
+                if self.expires_at is not None
+                else ("unlimited" if self.session_unlimited else "none")
             ),
         }
 
