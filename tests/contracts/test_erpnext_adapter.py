@@ -15,6 +15,8 @@ from finance_platform.integrations.base import (
     VerificationError,
 )
 from finance_platform.integrations.erpnext.client import ErpNextClient
+from finance_platform.domain.idempotency import InMemoryIdempotencyStore
+from tests.harness import PermissiveAuthorizer
 from tests.fakes import FakeErpNextSite
 
 
@@ -66,6 +68,8 @@ def client(site: FakeErpNextSite, *, timeout: float = 5.0) -> ErpNextClient:
         "https://erp.example.test",
         api_key="key",
         api_secret="secret",
+        authorizer=PermissiveAuthorizer(),
+        idempotency=InMemoryIdempotencyStore(),
         timeout=timeout,
         client=site.client(),
         sleep=lambda _s: None,
@@ -84,6 +88,8 @@ def test_auth_header_is_a_frappe_token():
         "https://erp.example.test",
         api_key="key",
         api_secret="secret",
+        authorizer=PermissiveAuthorizer(),
+        idempotency=InMemoryIdempotencyStore(),
         client=httpx.Client(
             base_url="https://erp.example.test", transport=httpx.MockTransport(handler)
         ),
@@ -117,7 +123,8 @@ def test_submit_then_verify_posting():
     site = FakeErpNextSite()
     erp = client(site)
     draft = erp.ensure_draft(
-        "Purchase Invoice", payload().to_erpnext_document(), match_filters=[]
+        "Purchase Invoice", payload().to_erpnext_document(), match_filters=[],
+        idempotency_key="test-draft-1",
     )
     erp.submit_document("Purchase Invoice", draft.document["name"])
     verification = verify(erp, draft.document["name"])
@@ -130,7 +137,8 @@ def test_submitted_document_without_gl_entries_is_not_posted():
     site = FakeErpNextSite(skip_gl_entries=True)
     erp = client(site)
     draft = erp.ensure_draft(
-        "Purchase Invoice", payload().to_erpnext_document(), match_filters=[]
+        "Purchase Invoice", payload().to_erpnext_document(), match_filters=[],
+        idempotency_key="test-draft-1",
     )
     erp.submit_document("Purchase Invoice", draft.document["name"])
     verification = verify(erp, draft.document["name"])
@@ -144,7 +152,8 @@ def test_amount_mismatch_after_submit_is_not_verified():
     site = FakeErpNextSite()
     erp = client(site)
     draft = erp.ensure_draft(
-        "Purchase Invoice", payload().to_erpnext_document(), match_filters=[]
+        "Purchase Invoice", payload().to_erpnext_document(), match_filters=[],
+        idempotency_key="test-draft-1",
     )
     erp.submit_document("Purchase Invoice", draft.document["name"])
     site.documents[draft.document["name"]]["grand_total"] = 999.0
@@ -157,7 +166,8 @@ def test_submit_is_not_retried_on_server_error():
     site = FakeErpNextSite(submit_fails=True)
     erp = client(site)
     draft = erp.ensure_draft(
-        "Purchase Invoice", payload().to_erpnext_document(), match_filters=[]
+        "Purchase Invoice", payload().to_erpnext_document(), match_filters=[],
+        idempotency_key="test-draft-1",
     )
     with pytest.raises(TransientError):
         erp.submit_document("Purchase Invoice", draft.document["name"])
@@ -176,6 +186,8 @@ def test_auth_failure_is_not_retried():
         "https://erp.example.test",
         api_key="key",
         api_secret="secret",
+        authorizer=PermissiveAuthorizer(),
+        idempotency=InMemoryIdempotencyStore(),
         client=httpx.Client(
             base_url="https://erp.example.test", transport=httpx.MockTransport(handler)
         ),
@@ -199,6 +211,8 @@ def test_transient_read_is_retried():
         "https://erp.example.test",
         api_key="key",
         api_secret="secret",
+        authorizer=PermissiveAuthorizer(),
+        idempotency=InMemoryIdempotencyStore(),
         client=httpx.Client(
             base_url="https://erp.example.test", transport=httpx.MockTransport(handler)
         ),
@@ -216,6 +230,8 @@ def test_timeout_is_reported_as_transient():
         "https://erp.example.test",
         api_key="key",
         api_secret="secret",
+        authorizer=PermissiveAuthorizer(),
+        idempotency=InMemoryIdempotencyStore(),
         client=httpx.Client(
             base_url="https://erp.example.test", transport=httpx.MockTransport(handler)
         ),
@@ -232,7 +248,8 @@ def test_default_submit_uses_the_v2_document_method():
     site = FakeErpNextSite()
     erp = client(site)
     draft = erp.ensure_draft(
-        "Purchase Invoice", payload().to_erpnext_document(), match_filters=[]
+        "Purchase Invoice", payload().to_erpnext_document(), match_filters=[],
+        idempotency_key="test-draft-1",
     )
     erp.submit_document("Purchase Invoice", draft.document["name"])
     submits = [path for method, path in site.requests if path.endswith("/method/submit")]
@@ -248,12 +265,15 @@ def test_v1_sites_still_submit_through_frappe_client_submit():
         "https://erp.example.test",
         api_key="key",
         api_secret="secret",
+        authorizer=PermissiveAuthorizer(),
+        idempotency=InMemoryIdempotencyStore(),
         api_version="v1",
         client=site.client(),
         sleep=lambda _s: None,
     )
     draft = erp.ensure_draft(
-        "Purchase Invoice", payload().to_erpnext_document(), match_filters=[]
+        "Purchase Invoice", payload().to_erpnext_document(), match_filters=[],
+        idempotency_key="test-draft-1",
     )
     erp.submit_document("Purchase Invoice", draft.document["name"])
     assert ("POST", "/api/method/frappe.client.submit") in site.requests
@@ -285,6 +305,8 @@ def test_frappe_server_messages_are_surfaced_in_the_error():
         "https://erp.example.test",
         api_key="key",
         api_secret="secret",
+        authorizer=PermissiveAuthorizer(),
+        idempotency=InMemoryIdempotencyStore(),
         client=httpx.Client(
             base_url="https://erp.example.test", transport=httpx.MockTransport(handler)
         ),

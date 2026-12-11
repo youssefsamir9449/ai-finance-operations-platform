@@ -2,13 +2,24 @@
 
 CRM is an app on the agency's own Frappe Site, not on a customer Site, so every operation here is an
 agency-internal one: it never carries a customer scope, and holding it grants nothing on any
-customer's ERPNext.
+customer's ERPNext. The boundary is enforced, not assumed: every method authorizes `crm.read_record`
+or `crm.write_record` against the agency authorizer before it builds a request, and the client has no
+submit path at all.
 
 The operations are typed and purpose-specific on purpose. There is no generic "write any DocType"
 call: a caller can create or update a lead, ensure an organization, and read a deal, and nothing
 else. Field names and their required-ness are taken from the pinned DocTypes (see
 docs/integrations/frappe-crm.md), and a status is never invented: the caller supplies one, because
 `status` is a Link to a table the Site defines.
+
+**Deal identity.** An organization plus a status is not an identity: one customer can have two
+opportunities at the same stage. A Deal is identified by the platform's own opportunity identifier,
+which is stored on the Deal in a custom field the deployment must add
+(`platform_opportunity_id`, see docs/integrations/frappe-crm.md). The client checks that the Site can
+carry it (`deal_identity_supported`) and refuses to create a Deal it could not find again, rather than
+falling back to "the newest deal for this organization with this status". The legacy
+organization-and-status lookup survives only as a diagnostic read, paginated, and is never used to
+decide identity.
 """
 
 from __future__ import annotations
@@ -16,8 +27,20 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
+from finance_platform.domain.idempotency import (
+    IdempotencyStore,
+    IdempotencyStoreUnavailable,
+    IdempotentWriter,
+)
 from finance_platform.integrations.base import PermanentError
 from finance_platform.integrations.frappe.client import FrappeClient
+from finance_platform.security.authorization import (
+    AgencyAuthorizer,
+    AgencyContext,
+    DenyAllAuthorizer,
+    OperationAuthorizer,
+)
+from finance_platform.security.context import ActorContext
 
 #: The DocTypes this adapter needs. A Site missing one is not ready for CRM operations.
 CRM_LEAD = "CRM Lead"
@@ -35,6 +58,21 @@ CRM_REQUIRED_DOCTYPES: tuple[str, ...] = (
     CRM_LEAD_STATUS,
     CRM_DEAL_STATUS,
 )
+
+#: The custom field that carries the platform's opportunity identifier. Not part of stock Frappe
+#: CRM: the deployment adds it, and this client refuses a Deal create when the Site does not have it.
+DEAL_IDENTITY_FIELD = "platform_opportunity_id"
+
+#: The custom field that makes an uncertain create reconcilable on the remote side.
+CRM_OPERATION_KEY_FIELD = "platform_operation_key"
+
+CRM_READ_OPERATION = "crm.read_record"
+CRM_WRITE_OPERATION = "crm.write_record"
+
+#: How many pages the diagnostic lookup will walk before it stops. It is a diagnostic, not an
+#: identity path, so a bound is the honest thing to publish.
+DIAGNOSTIC_PAGE_SIZE = 100
+DIAGNOSTIC_MAX_PAGES = 20
 
 #: The only lead fields this adapter will write. Anything else is refused, so a caller cannot rewrite
 #: `converted` or any other field the CRM owns.
@@ -77,6 +115,7 @@ DEAL_FIELDS: tuple[str, ...] = (
     "expected_deal_value",
     "expected_closure_date",
     "currency",
+    DEAL_IDENTITY_FIELD,
 )
 
 
@@ -85,6 +124,10 @@ class CrmRequestRefused(PermanentError):
 
     def __init__(self, operation: str, message: str) -> None:
         super().__init__("frappe_crm", operation, message)
+
+
+class CrmCapabilityUnavailable(CrmRequestRefused):
+    """The Site cannot carry the identity the operation needs, so the operation is refused."""
 
 
 @dataclass(frozen=True)
@@ -110,6 +153,7 @@ class CrmDeal:
     status: str
     deal_value: str
     expected_closure_date: str
+    opportunity_id: str = ""
 
 
 def _text(value: object, label: str, operation: str) -> str:
@@ -121,19 +165,103 @@ def _text(value: object, label: str, operation: str) -> str:
 class FrappeCrmClient(FrappeClient):
     service = "frappe_crm"
 
+    #: CRM reads and writes are agency-internal operations, and a CRM client has no submit path.
+    READ_OPERATION = CRM_READ_OPERATION
+    WRITE_OPERATION = CRM_WRITE_OPERATION
+    GL_READ_OPERATION = CRM_READ_OPERATION
+    SUBMIT_OPERATION = None
+
+    def __init__(
+        self,
+        base_url: str,
+        *,
+        api_key: Any,
+        api_secret: Any,
+        site: str = "",
+        company: str = "",
+        actor: ActorContext | None = None,
+        authorizer: OperationAuthorizer | None = None,
+        idempotency: IdempotencyStore | None = None,
+        **kw: Any,
+    ) -> None:
+        if authorizer is not None:
+            if not isinstance(authorizer, AgencyAuthorizer):
+                raise CrmRequestRefused(
+                    "__init__", "a CRM client requires an agency authorization boundary"
+                )
+            resolved: OperationAuthorizer = authorizer
+        elif actor is not None and site and company:
+            resolved = AgencyAuthorizer(
+                AgencyContext(actor=actor, site=site, company=company)
+            )
+        else:
+            resolved = DenyAllAuthorizer(
+                "the CRM client was constructed without an agency authorization boundary"
+            )
+        super().__init__(
+            base_url,
+            api_key=api_key,
+            api_secret=api_secret,
+            authorizer=resolved,
+            **kw,
+        )
+        self._idempotency = idempotency
+        self._writer = IdempotentWriter(store=idempotency) if idempotency is not None else None
+
+    # -- helpers ---------------------------------------------------------
+    def _writer_or_refuse(self, operation: str) -> IdempotentWriter:
+        if self._writer is None:
+            raise IdempotencyStoreUnavailable(
+                f"{operation} requires a durable idempotency store; none was configured, so the "
+                "write is refused rather than performed without a record"
+            )
+        return self._writer
+
+    def _create_once(
+        self,
+        *,
+        operation: str,
+        key: str,
+        doctype: str,
+        payload: Mapping[str, Any],
+        find_existing,
+        reconcile,
+        identity_keyed: bool = False,
+    ):
+        writer = self._writer_or_refuse(operation)
+        document = dict(payload)
+        if self.supports_field(doctype, CRM_OPERATION_KEY_FIELD):
+            document[CRM_OPERATION_KEY_FIELD] = key
+        return writer.write(
+            key=key,
+            operation=f"frappe_crm.{operation}",
+            payload=dict(payload),
+            fingerprint_payload={"identity": key} if identity_keyed else None,
+            create=lambda: str(self.create_document(doctype, document).get("name") or ""),
+            find_existing=find_existing,
+            reconcile=reconcile,
+        )
+
     # -- organizations ---------------------------------------------------
     def ensure_organization(self, organization_name: str) -> CrmOrganization:
         """Return the organization, creating it once. `CRM Organization` is autonamed by its name."""
         name = _text(organization_name, "organization_name", "ensure_organization")
-        existing = self.find_documents(
-            CRM_ORGANIZATION, [["organization_name", "=", name]], fields=["name"], limit=1
+        result = self._create_once(
+            operation="ensure_organization",
+            key=f"crm:organization:{name}",
+            identity_keyed=True,
+            doctype=CRM_ORGANIZATION,
+            payload={"organization_name": name},
+            find_existing=lambda: self._first_name(
+                CRM_ORGANIZATION, [["organization_name", "=", name]]
+            ),
+            reconcile=lambda: self._find_by_operation_key(CRM_ORGANIZATION, f"crm:organization:{name}"),
         )
-        if existing:
-            return CrmOrganization(name=str(existing[0]["name"]), created=False)
-        document = self.create_document(
-            CRM_ORGANIZATION, {"organization_name": name}
-        )
-        return CrmOrganization(name=str(document["name"]), created=True)
+        if not result.remote_ref:
+            raise CrmRequestRefused(
+                "ensure_organization", "the Site did not return a name for the organization"
+            )
+        return CrmOrganization(name=result.remote_ref, created=result.created)
 
     # -- leads -----------------------------------------------------------
     def get_lead(self, name: str) -> CrmLead:
@@ -163,10 +291,9 @@ class FrappeCrmClient(FrappeClient):
     ) -> CrmLead:
         """Create the lead for this email address once; a replay returns the existing lead.
 
-        The email address is the platform's identity for a lead, so the pre-read is what makes the
-        call idempotent. The CRM does not enforce uniqueness on `email`, so a concurrent create can
-        still produce a second lead; that is documented in the integration contract rather than
-        papered over with a retry that would hide it.
+        The email address is the platform's identity for a lead. The pre-read adopts a lead that is
+        already there, and the durable record makes the create safe to retry: the CRM does not
+        enforce uniqueness on `email`, so a concurrent create would otherwise produce a second lead.
         """
         address = _text(email, "email", "ensure_lead")
         if "@" not in address:
@@ -174,33 +301,31 @@ class FrappeCrmClient(FrappeClient):
         first = _text(first_name, "first_name", "ensure_lead")
         state = _text(status, "status", "ensure_lead")
 
-        existing = self.find_lead_by_email(address)
-        if existing is not None:
-            return CrmLead(
-                name=existing.name,
-                email=existing.email,
-                status=existing.status,
-                organization=existing.organization,
-                converted=existing.converted,
-                created=False,
-            )
-
-        document = self.create_document(
-            CRM_LEAD,
-            {
-                "email": address,
-                "first_name": first,
-                "last_name": last_name,
-                "status": state,
-                "organization": organization,
-                "source": source,
-                "job_title": job_title,
-                "mobile_no": mobile_no,
-                "website": website,
-                "lead_owner": lead_owner,
-            },
+        payload = {
+            "email": address,
+            "first_name": first,
+            "last_name": last_name,
+            "status": state,
+            "organization": organization,
+            "source": source,
+            "job_title": job_title,
+            "mobile_no": mobile_no,
+            "website": website,
+            "lead_owner": lead_owner,
+        }
+        result = self._create_once(
+            operation="ensure_lead",
+            key=f"crm:lead:{address.lower()}",
+            identity_keyed=True,
+            doctype=CRM_LEAD,
+            payload=payload,
+            find_existing=lambda: self._first_name(CRM_LEAD, [["email", "=", address]]),
+            reconcile=lambda: self._find_by_operation_key(CRM_LEAD, f"crm:lead:{address.lower()}"),
         )
-        return _lead(document, created=True)
+        if not result.remote_ref:
+            raise CrmRequestRefused("ensure_lead", "the Site did not return a name for the lead")
+        document = self.get_document(CRM_LEAD, result.remote_ref)
+        return _lead(document, created=result.created)
 
     def update_lead(self, name: str, changes: Mapping[str, Any]) -> CrmLead:
         """Update only the fields the platform may write, and only the ones it was given."""
@@ -221,20 +346,62 @@ class FrappeCrmClient(FrappeClient):
         document = self.get_document(CRM_DEAL, _text(name, "deal name", "get_deal"))
         return _deal(document)
 
-    def find_deals_for_organization(self, organization: str) -> list[CrmDeal]:
-        name = _text(organization, "organization", "find_deals_for_organization")
+    def deal_identity_supported(self) -> bool:
+        """Whether this Site can store and query the platform's opportunity identifier."""
+        return bool(self.supports_field(CRM_DEAL, DEAL_IDENTITY_FIELD))
+
+    def find_deal_by_opportunity(self, opportunity_id: str) -> CrmDeal | None:
+        """The one Deal that carries this opportunity identifier, or None."""
+        identity = _text(opportunity_id, "external_opportunity_id", "find_deal_by_opportunity")
+        if not self.deal_identity_supported():
+            raise CrmCapabilityUnavailable(
+                "find_deal_by_opportunity",
+                f"this Site has no {DEAL_IDENTITY_FIELD} field on {CRM_DEAL}, so a Deal cannot be "
+                "identified; see docs/integrations/frappe-crm.md for the required custom field",
+            )
         rows = self.find_documents(
             CRM_DEAL,
-            [["organization", "=", name]],
+            [[DEAL_IDENTITY_FIELD, "=", identity]],
             fields=list(DEAL_FIELDS),
-            limit=50,
-            order_by="modified desc",
+            limit=2,
         )
-        return [_deal(row) for row in rows]
+        if len(rows) > 1:
+            raise CrmRequestRefused(
+                "find_deal_by_opportunity",
+                f"{len(rows)} deals carry opportunity {identity!r}; identity is not unique on this "
+                "Site and cannot be resolved",
+            )
+        return _deal(rows[0]) if rows else None
+
+    def find_deals_for_organization(
+        self, organization: str, *, max_pages: int = DIAGNOSTIC_MAX_PAGES
+    ) -> list[CrmDeal]:
+        """Every Deal for the organization, paged. Diagnostic only: never an identity path.
+
+        The earlier version read the latest 50 and called that the organization's deals. A
+        diagnostic read is allowed to be slow and complete; it is not allowed to be presented as
+        identity, so `ensure_deal` does not use it.
+        """
+        name = _text(organization, "organization", "find_deals_for_organization")
+        deals: list[CrmDeal] = []
+        for page in range(max_pages):
+            rows = self.find_documents(
+                CRM_DEAL,
+                [["organization", "=", name]],
+                fields=list(DEAL_FIELDS),
+                limit=DIAGNOSTIC_PAGE_SIZE,
+                limit_start=page * DIAGNOSTIC_PAGE_SIZE,
+                order_by="modified desc",
+            )
+            deals.extend(_deal(row) for row in rows)
+            if len(rows) < DIAGNOSTIC_PAGE_SIZE:
+                break
+        return deals
 
     def ensure_deal(
         self,
         *,
+        external_opportunity_id: str,
         organization: str,
         status: str,
         lead: str = "",
@@ -243,25 +410,47 @@ class FrappeCrmClient(FrappeClient):
         expected_closure_date: str = "",
         currency: str = "",
     ) -> CrmDeal:
-        """Create one open deal for the organization, or return the one that already exists."""
+        """Create one Deal for this opportunity, or return the one that already carries it.
+
+        The opportunity identifier is required and is the only identity used. Two opportunities for
+        the same organization at the same status are two Deals, because they have two identifiers;
+        the same identifier always resolves to the same Deal, however old it is.
+        """
+        identity = _text(
+            external_opportunity_id, "external_opportunity_id", "ensure_deal"
+        )
         org = _text(organization, "organization", "ensure_deal")
         state = _text(status, "status", "ensure_deal")
-        for existing in self.find_deals_for_organization(org):
-            if existing.status == state:
-                return existing
-        document = self.create_document(
-            CRM_DEAL,
-            {
-                "organization": org,
-                "status": state,
-                "lead": lead,
-                "deal_owner": deal_owner,
-                "expected_deal_value": expected_deal_value,
-                "expected_closure_date": expected_closure_date,
-                "currency": currency,
-            },
+        if not self.deal_identity_supported():
+            raise CrmCapabilityUnavailable(
+                "ensure_deal",
+                f"this Site has no {DEAL_IDENTITY_FIELD} field on {CRM_DEAL}, so a created Deal "
+                "could not be found again; the create is refused rather than made unidentifiable",
+            )
+        payload = {
+            "organization": org,
+            "status": state,
+            "lead": lead,
+            "deal_owner": deal_owner,
+            "expected_deal_value": expected_deal_value,
+            "expected_closure_date": expected_closure_date,
+            "currency": currency,
+            DEAL_IDENTITY_FIELD: identity,
+        }
+        result = self._create_once(
+            operation="ensure_deal",
+            key=f"crm:deal:{identity}",
+            identity_keyed=True,
+            doctype=CRM_DEAL,
+            payload=payload,
+            find_existing=lambda: (
+                existing.name if (existing := self.find_deal_by_opportunity(identity)) else None
+            ),
+            reconcile=lambda: self._find_by_operation_key(CRM_DEAL, f"crm:deal:{identity}"),
         )
-        return _deal(document)
+        if not result.remote_ref:
+            raise CrmRequestRefused("ensure_deal", "the Site did not return a name for the deal")
+        return self.get_deal(result.remote_ref)
 
     # -- readiness -------------------------------------------------------
     def missing_doctypes(self) -> tuple[str, ...]:
@@ -271,6 +460,25 @@ class FrappeCrmClient(FrappeClient):
             for doctype in CRM_REQUIRED_DOCTYPES
             if not self.doctype_available(doctype)
         )
+
+    # -- internals -------------------------------------------------------
+    def _first_name(self, doctype: str, filters: Sequence[Sequence[Any]]) -> str | None:
+        rows = self.find_documents(doctype, filters, fields=["name"], limit=1)
+        if not rows:
+            return None
+        name = rows[0].get("name")
+        return str(name) if name else None
+
+    def _find_by_operation_key(self, doctype: str, key: str) -> str | None:
+        if not self.supports_field(doctype, CRM_OPERATION_KEY_FIELD):
+            return None
+        rows = self.find_documents(
+            doctype, [[CRM_OPERATION_KEY_FIELD, "=", key]], fields=["name"], limit=1
+        )
+        if not rows:
+            return None
+        name = rows[0].get("name")
+        return str(name) if name else None
 
 
 def _lead(document: Mapping[str, Any], *, created: bool) -> CrmLead:
@@ -291,6 +499,7 @@ def _deal(document: Mapping[str, Any]) -> CrmDeal:
         status=str(document.get("status") or ""),
         deal_value=str(document.get("expected_deal_value") or ""),
         expected_closure_date=str(document.get("expected_closure_date") or ""),
+        opportunity_id=str(document.get(DEAL_IDENTITY_FIELD) or ""),
     )
 
 
@@ -299,12 +508,17 @@ __all__ = [
     "CRM_DEAL_STATUS",
     "CRM_LEAD",
     "CRM_LEAD_STATUS",
+    "CRM_OPERATION_KEY_FIELD",
     "CRM_ORGANIZATION",
+    "CRM_READ_OPERATION",
     "CRM_REQUIRED_DOCTYPES",
+    "CRM_WRITE_OPERATION",
+    "CrmCapabilityUnavailable",
     "CrmDeal",
     "CrmLead",
     "CrmOrganization",
     "CrmRequestRefused",
+    "DEAL_IDENTITY_FIELD",
     "FrappeCrmClient",
     "LEAD_WRITABLE_FIELDS",
 ]

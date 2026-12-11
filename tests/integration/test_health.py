@@ -17,8 +17,10 @@ def test_readyz_reports_unconfigured_integrations_locally():
     body = response.json()
     assert response.status_code == 200
     assert body["status"] == "ready"
-    assert body["integrations"]["erpnext"] == "unconfigured"
+    assert body["integrations"]["agency_frappe"] == "unconfigured"
     assert body["integrations"]["openbao"] == "unconfigured"
+    # Customer ERPNext has no global configuration to report: it is resolved per customer.
+    assert "erpnext" not in body["integrations"]
 
 
 def test_readyz_is_503_when_a_required_dependency_is_missing():
@@ -27,7 +29,7 @@ def test_readyz_is_503_when_a_required_dependency_is_missing():
     body = response.json()
     assert response.status_code == 503
     assert body["status"] == "degraded"
-    assert "erpnext" in body["required_missing"]
+    assert "agency_frappe" in body["required_missing"]
 
 
 def test_correlation_id_is_echoed_and_generated():

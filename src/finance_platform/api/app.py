@@ -14,7 +14,12 @@ from fastapi.responses import JSONResponse
 
 from finance_platform import __version__
 from finance_platform.config import Settings, load_settings
-from finance_platform.integrations.readiness import CapabilityReport, deployment_readiness
+from finance_platform.integrations.readiness import (
+    CapabilityReport,
+    TemporalProbe,
+    deployment_capabilities,
+    deployment_readiness,
+)
 from finance_platform.logging import (
     bind_correlation_id,
     configure_logging,
@@ -30,16 +35,24 @@ def create_app(
     settings: Settings | None = None,
     *,
     capabilities: Callable[[], CapabilityReport] | None = None,
+    temporal_probe: TemporalProbe | None = None,
 ) -> FastAPI:
     """Build the application.
 
-    `capabilities` is the deployment's probe of the Sites it talks to. When it is supplied, `/readyz`
-    reports a deployment as degraded if a required app or DocType is not readable, instead of only
-    checking that credentials exist. When it is not supplied, readiness covers configuration only and
-    says so by reporting no capabilities at all.
+    The default `capabilities` provider is the real one: it probes the agency Site's DocTypes and
+    Temporal connectivity from this deployment's own settings, at the moment readiness is evaluated.
+    Nothing is probed at import, and nothing is probed for an integration the deployment has not
+    configured, so importing the module cannot turn into a network call.
+
+    `capabilities` and `temporal_probe` exist so a test can supply a deterministic provider instead of
+    a live Site. Supplying neither is not a way to skip the checks: the default provider is what a
+    deployed process uses, and a required integration it cannot probe is reported as not ready.
     """
     settings = settings or load_settings()
     configure_logging(settings.service_name, settings.log_level)
+    probe: Callable[[], CapabilityReport] = capabilities or (
+        lambda: deployment_capabilities(settings, temporal_probe=temporal_probe)
+    )
 
     app = FastAPI(
         title="AI Finance Operations Platform",
@@ -70,14 +83,13 @@ def create_app(
 
     @app.get("/readyz", tags=["ops"])
     def readyz() -> JSONResponse:
-        """Readiness: is every dependency this deployment needs configured?
+        """Readiness: configuration, the capabilities the deployment depends on, and Temporal.
 
-        In the bootstrap nothing is configured, so this reports `degraded` and names what is
-        missing instead of pretending to be ready.
+        A deployment with credentials but a Site missing an app is degraded, an unreachable Temporal
+        is degraded, and a probe that could not be taken is reported as `not_probed` rather than as a
+        pass. `unverified` names what this endpoint cannot prove.
         """
-        report = deployment_readiness(
-            settings, capabilities() if capabilities is not None else None
-        )
+        report = deployment_readiness(settings, probe())
         return JSONResponse(
             status_code=200 if report.ready else 503,
             content=report.as_dict(),

@@ -117,7 +117,8 @@ class FakeFrappeSite:
                 else:  # pragma: no cover - the adapters only use = and like
                     raise AssertionError(f"the fake does not implement {operator}")
         limit = int(params.get("limit_page_length", 20) or 20)
-        return rows[:limit]
+        start = int(params.get("limit_start", 0) or 0)
+        return rows[start : start + limit]
 
     def _create(self, doctype: str, payload: dict[str, Any]) -> httpx.Response:
         if self.create_status is not None:

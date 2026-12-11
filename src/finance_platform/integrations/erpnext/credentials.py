@@ -1,0 +1,160 @@
+"""Per-customer ERPNext credentials, resolved from that customer's own OpenBao reference.
+
+There is no global customer ERPNext credential. A customer's Site binding names the secret path that
+holds that customer's API key/secret, and this module is the one place that turns the binding into a
+usable credential. It refuses, rather than falling back:
+
+* no binding for the customer;
+* a binding without a secret path;
+* a secret path that does not hold both fields;
+* a credential that is empty, malformed or the agency's own.
+
+Every refusal names the customer and the path and never the value, and the resolved object keeps the
+secrets in `SecretStr` so a repr, a log line or an evidence record cannot leak them.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Protocol
+from urllib.parse import urlparse
+
+from pydantic import SecretStr
+
+from finance_platform.config import ConfigurationError
+from finance_platform.domain.integration_mappings import (
+    ClientRegistry,
+    CustomerRecord,
+    MappingError,
+)
+from finance_platform.integrations.base import ExternalServiceError
+from finance_platform.integrations.openbao.client import OpenBaoClient, SecretRecord
+
+CREDENTIAL_FIELDS = ("api_key", "api_secret")
+
+
+class CustomerCredentialError(ConfigurationError):
+    """The customer's Site or credential cannot be used, so no call may be made with it."""
+
+
+@dataclass(frozen=True)
+class CustomerCredentials:
+    """One customer's Site and credential, ready for a client to use."""
+
+    customer_id: str
+    site_name: str
+    base_url: str
+    secret_path: str
+    api_key: SecretStr
+    api_secret: SecretStr
+    secret_version: int | None = None
+
+    def __repr__(self) -> str:  # never print a credential
+        return (
+            f"CustomerCredentials(customer_id={self.customer_id!r}, site={self.site_name!r}, "
+            f"secret_path={self.secret_path!r}, secret_version={self.secret_version!r})"
+        )
+
+
+class SecretReader(Protocol):
+    def read_kv(self, path: str) -> SecretRecord: ...
+
+
+def resolve_customer_credentials(
+    registry: ClientRegistry,
+    reader: SecretReader | OpenBaoClient,
+    customer_id: str,
+    *,
+    require_https: bool = True,
+) -> CustomerCredentials:
+    """Resolve this customer's own Site credential, or refuse."""
+    if not customer_id or not customer_id.strip():
+        raise CustomerCredentialError("a customer id is required to resolve a Site credential")
+    try:
+        record: CustomerRecord = registry.get(customer_id)
+    except MappingError as exc:
+        raise CustomerCredentialError(
+            f"customer {customer_id} has no ERPNext Site binding, so there is no Site or credential "
+            "to use"
+        ) from exc
+
+    binding = record.site
+    if not binding.site_name.strip():
+        raise CustomerCredentialError(f"customer {customer_id} has a binding with no Site name")
+    if not binding.secret_path.strip():
+        raise CustomerCredentialError(
+            f"customer {customer_id} has no OpenBao secret reference for {binding.site_name}; the "
+            "platform does not fall back to a shared or agency credential"
+        )
+    if not binding.base_url.strip():
+        raise CustomerCredentialError(f"customer {customer_id} has a binding with no Site URL")
+    scheme = urlparse(binding.base_url).scheme
+    if require_https and scheme != "https":
+        raise CustomerCredentialError(
+            f"the Site for customer {customer_id} must be https, not {scheme or 'no scheme'}"
+        )
+
+    try:
+        secret = reader.read_kv(binding.secret_path)
+    except ExternalServiceError as exc:
+        raise CustomerCredentialError(
+            f"the credential for customer {customer_id} could not be read from "
+            f"{binding.secret_path}: {exc.message}"
+        ) from exc
+
+    values: dict[str, SecretStr] = {}
+    for field in CREDENTIAL_FIELDS:
+        try:
+            value = secret.get(field)
+        except Exception as exc:  # noqa: BLE001 - a missing field is a refusal, not a default
+            raise CustomerCredentialError(
+                f"{binding.secret_path} does not hold {field} for customer {customer_id}"
+            ) from exc
+        if not value.get_secret_value().strip():
+            raise CustomerCredentialError(
+                f"{binding.secret_path} holds an empty {field} for customer {customer_id}"
+            )
+        values[field] = SecretStr(value.get_secret_value().strip())
+
+    return CustomerCredentials(
+        customer_id=customer_id,
+        site_name=binding.site_name,
+        base_url=binding.base_url,
+        secret_path=binding.secret_path,
+        api_key=values["api_key"],
+        api_secret=values["api_secret"],
+        secret_version=secret.version,
+    )
+
+
+def assert_not_the_agency_credential(
+    credentials: CustomerCredentials, *, agency_api_key: SecretStr | str | None
+) -> None:
+    """Refuse a customer whose secret is the agency's own key.
+
+    One credential in two places is how an agency action becomes a customer action. If the values are
+    the same, the customer's Site is being driven by the agency's identity, and the operation is
+    refused.
+    """
+    if agency_api_key is None:
+        return
+    agency = (
+        agency_api_key.get_secret_value()
+        if isinstance(agency_api_key, SecretStr)
+        else agency_api_key
+    )
+    if agency and credentials.api_key.get_secret_value() == agency:
+        raise CustomerCredentialError(
+            f"customer {credentials.customer_id} is configured with the agency's own credential; "
+            "customer and agency credentials must stay separate"
+        )
+
+
+__all__ = [
+    "CREDENTIAL_FIELDS",
+    "CustomerCredentialError",
+    "CustomerCredentials",
+    "SecretReader",
+    "assert_not_the_agency_credential",
+    "resolve_customer_credentials",
+]

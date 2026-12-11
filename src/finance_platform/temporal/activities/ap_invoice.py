@@ -67,14 +67,28 @@ from finance_platform.integrations.erpnext.client import (
 )
 from finance_platform.integrations.euron.client import AgentRun, EuronClient
 from finance_platform.logging import get_logger
-from finance_platform.security.context import ActorContext, AuthorizationError
+from finance_platform.security.authorization import CustomerAuthorizer, CustomerContext
+from finance_platform.security.context import (
+    ROLE_PERMISSIONS,
+    ActorContext,
+    AuthorizationError,
+    build_tool_scope,
+)
 from finance_platform.security.gateway import GatewayRequest, IntegrationGateway
+from finance_platform.security.identity import IdentityError
+from finance_platform.security.policy import authorize_operation
 from finance_platform.storage import ObjectStore
 
 log = get_logger("finance_platform.activities.ap_invoice")
 
 PURCHASE_INVOICE = "Purchase Invoice"
 SUBMIT_OPERATION = "erpnext.submit_document"
+READ_OPERATION = "erpnext.read_document"
+DRAFT_OPERATION = "erpnext.create_draft"
+GL_READ_OPERATION = "erpnext.read_gl"
+EVIDENCE_READ_OPERATION = "evidence.read_document"
+APPROVAL_REQUEST_OPERATION = "approval.request"
+AGENT_RUN_OPERATION = "euron.start_agent_run"
 
 
 class Extractor(Protocol):
@@ -122,8 +136,126 @@ class APInvoiceActivities:
             company_currency=entity.currency,
         )
 
-    def _erpnext(self, request: APInvoiceRequest) -> ErpNextClient:
-        return self.erpnext_factory(self._binding(request))
+    def _erpnext(
+        self, request: APInvoiceRequest, authorizer: CustomerAuthorizer | None = None
+    ) -> ErpNextClient:
+        """A client for this customer's Site, bound to the authority of this call.
+
+        The factory only knows the binding; the authority comes from the authenticated principal the
+        activity resolved, so a client that is reused between calls cannot carry a previous call's
+        scope with it.
+        """
+        client = self.erpnext_factory(self._binding(request))
+        if authorizer is not None:
+            client.bind_authorizer(authorizer)
+        return client
+
+    # -- authorization ---------------------------------------------------
+    def _principal(
+        self, assertion: str | None, *, operation: str, request: APInvoiceRequest
+    ) -> ActorContext:
+        """Resolve the authenticated principal behind an assertion, and authorize one operation.
+
+        A name in the request ("client-finance-agent") is a label, not an identity: it is caller
+        authored and any caller can write it. The assertion is verified by the trusted verifier the
+        approval service holds, and only its claims may authorize anything. No verifier, no
+        assertion, or a refused assertion denies the operation before any external call.
+        """
+        verifier = getattr(self.approvals, "identity", None)
+        if verifier is None:
+            raise ApplicationError(
+                "no identity verifier is configured, so no principal can be authenticated and the "
+                "operation is refused",
+                type="IdentityUnavailable",
+                non_retryable=True,
+            )
+        if not assertion:
+            raise ApplicationError(
+                f"{operation} requires an authenticated principal; the request carries no "
+                "authentication assertion",
+                type="IdentityUnavailable",
+                non_retryable=True,
+            )
+        try:
+            claims = verifier.verify(assertion)
+        except IdentityError as exc:
+            raise ApplicationError(
+                f"the principal behind this request could not be authenticated: {exc}",
+                type=type(exc).__name__,
+                non_retryable=True,
+            ) from exc
+        granted = frozenset(claims.permissions) - ROLE_PERMISSIONS[claims.kind]
+        try:
+            actor = ActorContext(
+                actor_id=claims.principal_id,
+                kind=claims.kind,
+                customer_ids=frozenset(claims.customer_ids),
+                legal_entities=frozenset(claims.legal_entities),
+                granted=granted,
+            )
+            authorize_operation(
+                actor,
+                operation,
+                customer_id=request.customer_id,
+                legal_entity=request.legal_entity,
+            )
+        except AuthorizationError as exc:
+            raise ApplicationError(
+                f"the authenticated principal may not {operation} for customer "
+                f"{request.customer_id}: {exc}",
+                type=type(exc).__name__,
+                non_retryable=True,
+            ) from exc
+        return actor
+
+    def _customer_authorizer(
+        self, request: APInvoiceRequest, actor: ActorContext, operations: tuple[str, ...]
+    ) -> CustomerAuthorizer:
+        """Mint this process's scope for that principal and hand back the authorizing boundary.
+
+        The scope narrows the principal's authority to one customer, one Site and one process; the
+        gateway then re-checks the actor, the customer, the Site, the legal entity, the operation and
+        the credential reference on every call.
+        """
+        if self.gateway is None:
+            raise ApplicationError(
+                "no integration gateway is configured, so no customer Site operation is authorized",
+                type="ScopeViolation",
+                non_retryable=True,
+            )
+        binding = self._binding(request)
+        run_id = self._process_run_id(request, actor)
+        try:
+            scope = build_tool_scope(
+                actor,
+                run_id=run_id,
+                customer_id=request.customer_id,
+                site=binding.site,
+                operations=operations,
+            )
+        except AuthorizationError as exc:
+            raise ApplicationError(
+                f"no scope can be minted for this principal: {exc}",
+                type=type(exc).__name__,
+                non_retryable=True,
+            ) from exc
+        self.gateway.register_scope(scope)
+        return CustomerAuthorizer(
+            CustomerContext(
+                gateway=self.gateway,
+                actor=actor,
+                customer_id=request.customer_id,
+                site=binding.site,
+                legal_entity=request.legal_entity,
+                credential_ref=binding.secret_path,
+                run_id=run_id,
+            )
+        )
+
+    def _process_run_id(self, request: APInvoiceRequest, actor: ActorContext) -> str:
+        return idempotency_key(
+            "process-scope", request.customer_id, request.process_id, actor.actor_id
+        )
 
     def _euron(self, request: APInvoiceRequest) -> tuple[EuronClient, str]:
         """Resolve this customer's own Euron project client and agent, never a shared default."""
@@ -149,6 +281,11 @@ class APInvoiceActivities:
 
     @activity.defn
     def extract_document(self, request: APInvoiceRequest) -> ExtractedDocument:
+        self._principal(
+            request.prepared_by_assertion,
+            operation=EVIDENCE_READ_OPERATION,
+            request=request,
+        )
         data = self.store.get(request.document.object_key)
         extraction = self.extractor.convert(data, filename=request.document.filename)
         self._evidence_log(request).append(
@@ -221,6 +358,12 @@ class APInvoiceActivities:
     @activity.defn
     def analyse_with_agent(self, request: APInvoiceRequest) -> AgentAnalysis:
         """One bounded run. The agent reads; it never decides and never computes money."""
+        actor = self._principal(
+            request.prepared_by_assertion, operation=AGENT_RUN_OPERATION, request=request
+        )
+        self._customer_authorizer(
+            request, actor, (READ_OPERATION, AGENT_RUN_OPERATION)
+        ).authorize(AGENT_RUN_OPERATION)
         client, agent_id = self._euron(request)
         key = idempotency_key("euron", request.customer_id, request.process_id, agent_id)
         task = (
@@ -485,11 +628,21 @@ class APInvoiceActivities:
     def request_approval(
         self, request: APInvoiceRequest, payload: SupplierInvoicePayload, workflow_id: str
     ) -> ApprovalInfo:
-        """Create the authorization envelope: one workflow, one process, one immutable payload."""
+        """Create the authorization envelope: one workflow, one process, one immutable payload.
+
+        The preparer is the authenticated principal behind the request's assertion, not the label the
+        request carries. The label is recorded in evidence so a human can see who the workflow says
+        prepared the work, but it grants nothing.
+        """
+        actor = self._principal(
+            request.prepared_by_assertion,
+            operation=APPROVAL_REQUEST_OPERATION,
+            request=request,
+        )
         state = self.approvals.request(
             identity=self._identity(request, workflow_id=workflow_id),
             financial=payload.financial_projection(),
-            requested_by=request.prepared_by,
+            requested_by=actor.actor_id,
             amount=payload.grand_total,
             required_role=request.required_approver_role,
         )
@@ -502,6 +655,8 @@ class APInvoiceActivities:
                 "workflow_id": workflow_id,
                 "expires_at": state.request.expires_at.isoformat(),
                 "canonical_version": state.request.canonical_version,
+                "prepared_by_principal": actor.actor_id,
+                "prepared_by_label": request.prepared_by,
             },
         )
         return ApprovalInfo(
@@ -585,7 +740,13 @@ class APInvoiceActivities:
     def create_draft(
         self, request: APInvoiceRequest, payload: SupplierInvoicePayload
     ) -> DraftInfo:
-        client = self._erpnext(request)
+        actor = self._principal(
+            request.prepared_by_assertion, operation=DRAFT_OPERATION, request=request
+        )
+        client = self._erpnext(
+            request,
+            self._customer_authorizer(request, actor, (READ_OPERATION, DRAFT_OPERATION)),
+        )
         document = payload.to_erpnext_document()
         result = client.ensure_draft(
             PURCHASE_INVOICE,
@@ -624,7 +785,13 @@ class APInvoiceActivities:
         )
         if mismatched:
             return "the approval belongs to a different " + ", ".join(mismatched)
-        document = self._erpnext(request).get_document(PURCHASE_INVOICE, document_name)
+        actor = self._principal(
+            request.prepared_by_assertion, operation=READ_OPERATION, request=request
+        )
+        client = self._erpnext(
+            request, self._customer_authorizer(request, actor, (READ_OPERATION,))
+        )
+        document = client.get_document(PURCHASE_INVOICE, document_name)
         unsupported = unsupported_material_settings(document)
         if unsupported:
             return (
@@ -668,8 +835,8 @@ class APInvoiceActivities:
             document_name,
             state.request.payload_hash,
         )
-        self._authorize_posting(request)
-        client = self._erpnext(request)
+        authorizer = self._authorize_posting(request)
+        client = self._erpnext(request, authorizer)
         document = client.get_document(PURCHASE_INVOICE, document_name)
 
         unsupported = unsupported_material_settings(document)
@@ -800,8 +967,12 @@ class APInvoiceActivities:
         )
         return outcome
 
-    def _authorize_posting(self, request: APInvoiceRequest) -> None:
-        """The executing service account must hold the submit operation for this exact Site."""
+    def _authorize_posting(self, request: APInvoiceRequest) -> CustomerAuthorizer:
+        """The executing service account must hold the submit operation for this exact Site.
+
+        The scope is minted by the worker's composition, not by this activity: an activity that
+        could mint its own posting authority would make the check a formality.
+        """
         if self.gateway is None or self.service_account is None:
             raise ApplicationError(
                 "no integration gateway is configured; posting is refused",
@@ -827,6 +998,17 @@ class APInvoiceActivities:
                 type="ScopeViolation",
                 non_retryable=True,
             ) from exc
+        return CustomerAuthorizer(
+            CustomerContext(
+                gateway=self.gateway,
+                actor=self.service_account,
+                customer_id=request.customer_id,
+                site=binding.site,
+                legal_entity=request.legal_entity,
+                credential_ref=binding.secret_path,
+                run_id=self._posting_run_id(request),
+            )
+        )
 
     def _posting_run_id(self, request: APInvoiceRequest) -> str:
         return idempotency_key("posting-scope", request.customer_id, request.process_id)
@@ -913,7 +1095,15 @@ class APInvoiceActivities:
         from finance_platform.domain.precision import PrecisionUnavailable
         from finance_platform.integrations.base import ExternalServiceError
 
-        client = self._erpnext(request)
+        reviewer = self._principal(
+            request.reviewed_by_assertion, operation=GL_READ_OPERATION, request=request
+        )
+        client = self._erpnext(
+            request,
+            self._customer_authorizer(
+                request, reviewer, (READ_OPERATION, GL_READ_OPERATION)
+            ),
+        )
         document = client.get_document(PURCHASE_INVOICE, document_name)
         docstatus = int(document.get("docstatus", 0))
         if docstatus != 1:

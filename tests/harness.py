@@ -18,6 +18,7 @@ from finance_platform.domain.approvals import (
     ApprovalState,
     InMemoryApprovalStore,
 )
+from finance_platform.security.authorization import AuthorizationBoundary
 from finance_platform.security.context import ActorKind, Permission
 from finance_platform.security.gateway import IntegrationGateway, mint_scope_for_customer
 from finance_platform.security.identity import PrincipalClaims, TestIdentityVerifier
@@ -26,8 +27,91 @@ from finance_platform.domain.ids import idempotency_key
 NOW = datetime(2026, 12, 11, 9, 0, tzinfo=timezone.utc)
 _UNSET = object()
 ASSERTION = "test-assertion:youssef"
+#: The principal that prepares work. A label in the request is not an identity, so the workflow
+#: carries this assertion and the verifier is the only thing that turns it into an actor.
+PREPARER_ASSERTION = "test-assertion:client-finance-agent"
+#: The principal that reviews postings and reads GL entries. Reviewing is a different permission.
+REVIEWER_ASSERTION = "test-assertion:risk-quality-agent"
 
 SUBMIT_OPERATION = "erpnext.submit_document"
+READ_OPERATION = "erpnext.read_document"
+GL_READ_OPERATION = "erpnext.read_gl"
+
+
+class PermissiveAuthorizer:
+    """Test double: authorizes every operation it is asked about.
+
+    It exists so a contract test can exercise an adapter's HTTP behaviour without composing the whole
+    authorization stack. It is named for what it is, it is never composed into a deployment, and the
+    enforcement itself is tested against the real authorizers in tests/security.
+    """
+
+    def __init__(self, boundary: AuthorizationBoundary = AuthorizationBoundary.CUSTOMER) -> None:
+        self.boundary = boundary
+
+    def authorize(self, operation: str) -> None:
+        return None
+
+
+def agency_actor() -> "ActorContext":
+    """The agency's own internal actor: internal operations, and no customer binding."""
+    from finance_platform.security.context import ActorContext
+
+    return ActorContext(
+        actor_id="agency-operations-agent",
+        kind=ActorKind.COMPANY_AGENT,
+        granted=frozenset({Permission.INTERNAL_OPERATIONS}),
+    )
+
+
+def preparer_claims(
+    *, customer_ids: tuple[str, ...] = ("cust-a",), legal_entities: tuple[str, ...] = ("ATL",)
+) -> PrincipalClaims:
+    """The client finance agent: it prepares, and it can never approve or submit."""
+    return PrincipalClaims(
+        principal_id="client-finance-agent",
+        kind=ActorKind.CLIENT_FINANCE_AGENT,
+        permissions=frozenset(
+            {Permission.READ_CUSTOMER_DOCUMENTS, Permission.PREPARE_TRANSACTION}
+        ),
+        customer_ids=frozenset(customer_ids),
+        legal_entities=frozenset(legal_entities),
+        roles=frozenset({"finance-agent"}),
+        authenticated_at=NOW,
+        expires_at=NOW + timedelta(hours=1),
+        method="test-identity",
+        session_ref="session-agent",
+    )
+
+
+def reviewer_claims(
+    *, customer_ids: tuple[str, ...] = ("cust-a",), legal_entities: tuple[str, ...] = ("ATL",)
+) -> PrincipalClaims:
+    """The risk & quality agent: it reviews evidence and GL, and never prepares or approves."""
+    return PrincipalClaims(
+        principal_id="risk-quality-agent",
+        kind=ActorKind.RISK_QUALITY_AGENT,
+        permissions=frozenset(
+            {Permission.READ_CUSTOMER_DOCUMENTS, Permission.REVIEW_EVIDENCE}
+        ),
+        customer_ids=frozenset(customer_ids),
+        legal_entities=frozenset(legal_entities),
+        roles=frozenset({"risk-reviewer"}),
+        authenticated_at=NOW,
+        expires_at=NOW + timedelta(hours=1),
+        method="test-identity",
+        session_ref="session-reviewer",
+    )
+
+
+def verifier(extra: dict[str, PrincipalClaims] | None = None) -> TestIdentityVerifier:
+    """A verifier that knows the three test principals the workflow carries assertions for."""
+    claims_by_assertion = {
+        PREPARER_ASSERTION: preparer_claims(),
+        REVIEWER_ASSERTION: reviewer_claims(),
+    }
+    claims_by_assertion.update(extra or {})
+    return TestIdentityVerifier(claims_by_assertion)
 
 
 def claims(
@@ -80,7 +164,7 @@ def service(
 ) -> ApprovalService:
     return ApprovalService(
         store=store or InMemoryApprovalStore(),
-        identity=TestIdentityVerifier({}),
+        identity=verifier(),
         clock=clock or (lambda: NOW),
         default_ttl=ttl or timedelta(hours=72),
     )
@@ -99,7 +183,7 @@ def decide(
 ) -> ApprovalState:
     """Record a decision as the named principal. The verifier is installed for this call only."""
     resolved = claims_ or claims(payload_hash_reviewed=state.request.payload_hash)
-    approval_service.identity = TestIdentityVerifier({assertion: resolved})
+    approval_service.identity = verifier({assertion: resolved})
     return approval_service.decide(
         assertion=assertion,
         approval_id=state.approval_id,
@@ -119,7 +203,7 @@ def posting_gateway(
     site: str = "acme.frappe.test",
     legal_entity: str = "ATL",
     process_id: str = "proc-1",
-    operations: tuple[str, ...] = (SUBMIT_OPERATION,),
+    operations: tuple[str, ...] = (READ_OPERATION, SUBMIT_OPERATION),
     service_account_id: str = "finance-platform-service-account",
 ) -> tuple[IntegrationGateway, Any]:
     """A gateway with a live posting scope, and the service account that holds it."""

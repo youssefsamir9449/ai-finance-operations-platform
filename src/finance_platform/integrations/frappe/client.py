@@ -9,12 +9,19 @@ Authentication is a Frappe API key/secret pair belonging to a dedicated integrat
 (`Authorization: token <api_key>:<api_secret>`). There is no session, no cookie and no browser
 login: a machine credential is what the framework provides for this, and it is scoped by the roles
 that user holds on that Site.
+
+Authorization is a separate question from authentication, and this class enforces it: every method
+that reads or writes a document authorizes the platform operation it performs against the
+`OperationAuthorizer` it was composed with, before it builds a request. The default authorizer denies
+everything, so a client that was constructed without an authorization dependency cannot read or write
+anything. A subclass narrows the mapping (`READ_OPERATION`, `WRITE_OPERATION`, ...) to its own
+boundary, and a subclass that sets `SUBMIT_OPERATION = None` has no submit path at all.
 """
 
 from __future__ import annotations
 
 import json
-from typing import Any, Mapping, Sequence
+from typing import Any, ClassVar, Mapping, Sequence
 from urllib.parse import quote
 
 from pydantic import SecretStr
@@ -24,12 +31,26 @@ from finance_platform.integrations.base import (
     HttpAdapter,
     MalformedResponse,
     NotFoundError,
+    PermanentError,
     document_list,
     json_body,
 )
+from finance_platform.security.authorization import (
+    AuthorizationBoundary,
+    DenyAllAuthorizer,
+    OperationAuthorizer,
+)
+from finance_platform.security.context import AuthorizationError
 
 #: The only API versions the framework exposes. v2 is the current surface.
 API_VERSIONS = ("v1", "v2")
+
+
+class UnsupportedOperation(PermanentError):
+    """This client has no such operation at all, by construction."""
+
+    def __init__(self, service: str, operation: str, message: str) -> None:
+        super().__init__(service, operation, message)
 
 
 def _secret(value: SecretStr | str) -> str:
@@ -50,6 +71,14 @@ class FrappeClient(HttpAdapter):
 
     service = "frappe"
 
+    #: The platform operation each generic call requires. Subclasses override these to move the
+    #: client onto another boundary (agency CRM, agency ERPNext, a customer's ERPNext).
+    READ_OPERATION: ClassVar[str] = "erpnext.read_document"
+    WRITE_OPERATION: ClassVar[str] = "erpnext.create_draft"
+    GL_READ_OPERATION: ClassVar[str] = "erpnext.read_gl"
+    #: `None` means this client exposes no submit path, which is how a draft-only adapter is built.
+    SUBMIT_OPERATION: ClassVar[str | None] = "erpnext.submit_document"
+
     def __init__(
         self,
         base_url: str,
@@ -58,6 +87,7 @@ class FrappeClient(HttpAdapter):
         api_secret: SecretStr | str,
         timeout: float = 20.0,
         api_version: str = "v2",
+        authorizer: OperationAuthorizer | None = None,
         **kw: Any,
     ) -> None:
         super().__init__(base_url, timeout=timeout, **kw)
@@ -66,6 +96,9 @@ class FrappeClient(HttpAdapter):
         if api_version not in API_VERSIONS:
             raise ValueError("api_version must be 'v1' or 'v2'")
         self._api_version = api_version
+        self._authorizer: OperationAuthorizer = authorizer or DenyAllAuthorizer(
+            "this Frappe client was constructed without an authorization dependency"
+        )
 
     def _default_headers(self) -> dict[str, str]:
         return {
@@ -74,8 +107,44 @@ class FrappeClient(HttpAdapter):
             "Authorization": f"token {self._api_key}:{self._api_secret}",
         }
 
+    # -- authorization ---------------------------------------------------
+    @property
+    def authorizer(self) -> OperationAuthorizer:
+        """The boundary this client acts on. Read-only: it is not a way to change authority."""
+        return self._authorizer
+
+    @property
+    def boundary(self) -> AuthorizationBoundary:
+        return self._authorizer.boundary
+
+    def bind_authorizer(self, authorizer: OperationAuthorizer) -> None:
+        """Attach the boundary this client acts on, once.
+
+        Composition happens after construction for the adapters that wrap a transport (the agency
+        ERPNext adapter binds its own boundary onto the client it was given). Rebinding is only
+        allowed onto the same customer and Site, so a second scope for the same customer can be
+        bound for a new run while a different customer's authority cannot be installed.
+        """
+        current = self._authorizer
+        if not isinstance(current, DenyAllAuthorizer):
+            same_site = getattr(current, "site", None) == getattr(authorizer, "site", None)
+            same_customer = getattr(current, "customer_id", None) == getattr(
+                authorizer, "customer_id", None
+            )
+            if not (same_site and same_customer):
+                raise AuthorizationError(
+                    "this client is already bound to another authorization boundary"
+                )
+        self._authorizer = authorizer
+
+    def _authorize(self, operation: str | None) -> None:
+        if operation is None:
+            return
+        self._authorizer.authorize(operation)
+
     # -- reads -----------------------------------------------------------
     def get_document(self, doctype: str, name: str) -> dict[str, Any]:
+        self._authorize(self.READ_OPERATION)
         path = f"/api/resource/{quote(doctype)}/{quote(name, safe='')}"
         response = self.request("GET", path, idempotent=True, operation=f"get {doctype}")
         body = json_body(response, service=self.service, operation="get_document")
@@ -98,6 +167,7 @@ class FrappeClient(HttpAdapter):
         order_by: str | None = None,
     ) -> list[Mapping[str, Any]]:
         """Read rows matching the filters, with the list envelope validated strictly."""
+        self._authorize(self.READ_OPERATION)
         params: dict[str, Any] = {"filters": _json(filters), "limit_page_length": limit}
         if fields:
             params["fields"] = _json(list(fields))
@@ -118,6 +188,7 @@ class FrappeClient(HttpAdapter):
         The v1 `frappe.client.get_count` RPC is deprecated upstream and is not used, not even as a
         fallback. The v2 handler wraps its return value as `{"data": <count>}`.
         """
+        self._authorize(self.GL_READ_OPERATION)
         path = f"/api/v2/doctype/{quote(doctype)}/count"
         response = self.request(
             "GET",
@@ -146,6 +217,7 @@ class FrappeClient(HttpAdapter):
 
     # -- writes ----------------------------------------------------------
     def create_document(self, doctype: str, document: Mapping[str, Any]) -> dict[str, Any]:
+        self._authorize(self.WRITE_OPERATION)
         path = f"/api/resource/{quote(doctype)}"
         response = self.request(
             "POST", path, json=dict(document), operation=f"create {doctype}"
@@ -162,6 +234,7 @@ class FrappeClient(HttpAdapter):
     def update_document(
         self, doctype: str, name: str, document: Mapping[str, Any]
     ) -> dict[str, Any]:
+        self._authorize(self.WRITE_OPERATION)
         path = f"/api/resource/{quote(doctype)}/{quote(name, safe='')}"
         response = self.request(
             "PUT", path, json=dict(document), operation=f"update {doctype}"
@@ -187,7 +260,17 @@ class FrappeClient(HttpAdapter):
           compatibility path for Sites that do not expose v2, not the default.
 
         Neither path is trusted for a posting claim: the caller verifies by read-back.
+
+        A client whose `SUBMIT_OPERATION` is `None` has no submit path: the agency's draft-only
+        adapter is built that way, so submission is absent rather than merely unauthorised.
         """
+        if self.SUBMIT_OPERATION is None:
+            raise UnsupportedOperation(
+                self.service,
+                f"submit {doctype}",
+                "this client exposes no submit operation; it creates drafts only",
+            )
+        self._authorize(self.SUBMIT_OPERATION)
         if self._api_version == "v2":
             path = f"/api/v2/document/{quote(doctype)}/{quote(name, safe='')}/method/submit"
             response = self.request("POST", path, json={}, operation=f"submit {doctype}")
@@ -212,10 +295,20 @@ class FrappeClient(HttpAdapter):
         means the credential cannot read it, which is the same answer for readiness: the capability
         is not available to this integration. Everything else propagates, because a timeout or a
         rejected credential is "could not tell", and that must never read as either answer.
+
+        A 2xx is not by itself proof: the answer has to be the resource-list envelope with a `data`
+        list, and every row in it has to be an object. A gateway page, an error page served with 200,
+        or a body of the wrong shape is a malformed answer and raises, rather than being counted as
+        "the DocType exists".
+
+        This is a metadata probe, not a business read: it asks for one name column and writes
+        nothing, which is why it is the one call that does not require an operation authorization.
+        What it proves is narrow: the endpoint answered, the credential authenticated, and the
+        DocType is readable. It says nothing about write or submit permission.
         """
         path = f"/api/resource/{quote(doctype)}"
         try:
-            self.request(
+            response = self.request(
                 "GET",
                 path,
                 params={"limit_page_length": 1, "fields": '["name"]'},
@@ -224,7 +317,25 @@ class FrappeClient(HttpAdapter):
             )
         except (NotFoundError, ForbiddenError):
             return False
+        body = json_body(response, service=self.service, operation=f"probe {doctype}")
+        document_list(body, service=self.service, operation=f"probe {doctype}")
+        return True
+
+    def supports_field(self, doctype: str, fieldname: str) -> bool:
+        """Whether this Site can return and filter on `fieldname` for `doctype`.
+
+        Used for the custom fields the platform relies on for remote idempotency and opportunity
+        identity. Frappe refuses a query that names a field the DocType does not have, so an
+        explicit refusal means "not supported", and any other failure propagates: a probe that could
+        not be taken must not be read as support.
+        """
+        try:
+            self.find_documents(
+                doctype, [], fields=["name", fieldname], limit=1, order_by="modified desc"
+            )
+        except PermanentError:
+            return False
         return True
 
 
-__all__ = ["API_VERSIONS", "FrappeClient"]
+__all__ = ["API_VERSIONS", "FrappeClient", "UnsupportedOperation"]

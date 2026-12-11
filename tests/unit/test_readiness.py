@@ -10,7 +10,6 @@ import pytest
 
 from finance_platform.config import Environment, Settings
 from finance_platform.integrations.erpnext.agency import AGENCY_REQUIRED_DOCTYPES, AgencyErpNext
-from finance_platform.integrations.frappe.client import FrappeClient
 from finance_platform.integrations.frappe_crm.client import CRM_REQUIRED_DOCTYPES, FrappeCrmClient
 from finance_platform.integrations.readiness import (
     CapabilityCheck,
@@ -33,15 +32,27 @@ def site(*, missing: set[str] | None = None, forbidden: set[str] | None = None) 
 
 
 def clients(fake: FakeFrappeSite) -> tuple[FrappeCrmClient, AgencyErpNext]:
+    from finance_platform.integrations.erpnext.agency import AgencySiteTransport
+    from finance_platform.security.authorization import AgencyAuthorizer, AgencyContext
+    from tests.harness import agency_actor
+
+    authorizer = AgencyAuthorizer(
+        AgencyContext(
+            actor=agency_actor(), site="https://agency.frappe.test", company=AGENCY
+        )
+    )
     common = {
         "api_key": "integration-key",
         "api_secret": "integration-secret",
         "client": fake.client(),
         "sleep": lambda _s: None,
+        "authorizer": authorizer,
     }
     crm = FrappeCrmClient("https://agency.frappe.test", **common)  # type: ignore[arg-type]
-    base = FrappeClient("https://agency.frappe.test", **common)  # type: ignore[arg-type]
-    return crm, AgencyErpNext(base, company=AGENCY)
+    transport = AgencySiteTransport("https://agency.frappe.test", **common)  # type: ignore[arg-type]
+    return crm, AgencyErpNext(
+        transport, company=AGENCY, site="https://agency.frappe.test", authorizer=authorizer
+    )
 
 
 # -- the capability report ------------------------------------------------
@@ -90,6 +101,7 @@ def test_a_capability_failure_makes_the_deployment_not_ready_even_when_configure
             "base_url": "https://agency.frappe.test",
             "api_key": "k",
             "api_secret": "s",
+            "company": AGENCY,
         },  # type: ignore[arg-type]
     )
     assert settings.readiness().ready is True
