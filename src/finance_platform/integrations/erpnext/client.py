@@ -449,10 +449,13 @@ class ErpNextClient(FrappeClient):
     def _include_company_field(self, params: dict[str, Any], operation: str) -> None:
         raw = params.get("fields")
         if raw is None:
+            # Frappe get_list defaults to name only. Make the internal Company attribution
+            # requirement explicit rather than depending on Site-side default projections.
+            params["fields"] = json.dumps(["name", "company"])
             return
         try:
             fields = json.loads(raw) if isinstance(raw, str) else raw
-        except ValueError as exc:
+        except (TypeError, ValueError) as exc:
             raise ErpRequestRefused(operation, f"the fields parameter is not valid JSON: {exc}") from exc
         if not isinstance(fields, list) or any(not isinstance(field, str) for field in fields):
             raise ErpRequestRefused(operation, "Company-scoped fields must be a JSON list of names")
@@ -563,25 +566,26 @@ class ErpNextClient(FrappeClient):
 
 
     def _check_company_list(self, response: Any, *, doctype: str, operation: str) -> None:
-        """Reject readable foreign rows, but leave malformed envelopes to the response contract.
-
-        The generic document-list parser and GL adapter own malformed-response classification.
-        This boundary owns the separate isolation decision: a well-formed row must identify the
-        immutable Company before any typed caller can consume it.
-        """
+        """Require a well-formed list whose every row proves the immutable Company."""
         try:
             body = response.json()
-        except (ValueError, AttributeError):
-            return
+        except (ValueError, AttributeError) as exc:
+            raise ErpRequestRefused(
+                operation, "the Site returned a non-JSON Company-scoped list response"
+            ) from exc
         if not isinstance(body, Mapping) or not isinstance(body.get("data"), list):
-            return
+            raise ErpRequestRefused(
+                operation, "the Site returned a malformed Company-scoped list envelope"
+            )
         policy = CUSTOMER_DOCTYPE_POLICY.get(doctype)
         if policy is None or not policy.company_scoped:
             raise ErpRequestRefused(operation, f"{doctype} has no approved Company-row response policy")
         company = self._require_company(doctype, operation)
         for index, row in enumerate(body["data"]):
             if not isinstance(row, Mapping):
-                return
+                raise ErpRequestRefused(
+                    operation, f"row {index} is not an object with Company attribution"
+                )
             if row.get("company") != company:
                 raise ErpRequestRefused(
                     operation,
@@ -755,7 +759,10 @@ class ErpNextClient(FrappeClient):
                 order_by=order_by,
             )
             policy = CUSTOMER_DOCTYPE_POLICY.get(doctype)
-            if policy is not None and policy.company_scoped and fields is not None and "company" not in fields:
+            if policy is not None and policy.company_scoped and (
+                fields is None or "company" not in fields
+            ):
+                # The boundary's Company column is internal unless the typed caller asked for it.
                 rows = [{key: value for key, value in row.items() if key != "company"} for row in rows]
             return rows
         except ErpRequestRefused as exc:
@@ -982,12 +989,53 @@ class ErpNextClient(FrappeClient):
                 "key; without one there is no logical write to be idempotent about"
             )
 
+        adopted_documents: dict[str, Mapping[str, Any]] = {}
+
         def find_existing() -> str | None:
-            existing = self.find_documents(doctype, match_filters, limit=5)
-            drafts = [row for row in existing if int(row.get("docstatus", 0)) == 0]
-            if not drafts:
+            # Frappe's list default is name only. Request lifecycle fields explicitly; the
+            # request boundary adds Company for isolation and validates it before typed rows return.
+            existing = self.find_documents(
+                doctype, match_filters, fields=["name", "docstatus"], limit=5
+            )
+            if not existing:
                 return None
-            name = str(drafts[0]["name"])
+            if len(existing) != 1:
+                raise ErpRequestRefused(
+                    f"adopt existing {doctype}",
+                    f"{len(existing)} matching {doctype} documents were found; refusing ambiguous adoption",
+                )
+
+            row = existing[0]
+            name = row.get("name")
+            if not isinstance(name, str) or not name.strip():
+                raise ErpRequestRefused(
+                    f"adopt existing {doctype}",
+                    f"the matching {doctype} list row has no valid document identity",
+                )
+            try:
+                self._check_draft_docstatus(row, f"adopt existing {doctype}")
+            except ErpRequestRefused as exc:
+                raise ErpRequestRefused(
+                    f"adopt existing {doctype}",
+                    f"matching {doctype} {name!r} exists but is not explicitly Draft; "
+                    "refusing adoption and duplicate creation",
+                ) from exc
+
+            # A list row is only a candidate. Re-read the exact document through the same
+            # authorized Company-scoped client before allowing the idempotency writer to adopt it.
+            current = self.get_document(doctype, name)
+            self._check_document_identity(
+                current, doctype=doctype, name=name, operation=f"adopt existing {doctype}"
+            )
+            try:
+                self._check_draft_docstatus(current, f"adopt existing {doctype}")
+            except ErpRequestRefused as exc:
+                raise ErpRequestRefused(
+                    f"adopt existing {doctype}",
+                    f"matching {doctype} {name!r} changed or is not explicitly Draft on read-back; "
+                    "refusing adoption and duplicate creation",
+                ) from exc
+            adopted_documents[name] = dict(current)
             log.info("reusing existing draft", extra={"doctype": doctype, "document": name})
             return name
 
@@ -998,21 +1046,41 @@ class ErpNextClient(FrappeClient):
             created.update(created_document)
             return str(created_document["name"])
 
-        result = self._writer.write(
-            key=key,
-            operation=f"erpnext.ensure_draft.{doctype}",
-            payload=dict(document),
-            create=create,
-            find_existing=find_existing,
-            reconcile=lambda: find_existing(),
-        )
+        try:
+            result = self._writer.write(
+                key=key,
+                operation=f"erpnext.ensure_draft.{doctype}",
+                payload=dict(document),
+                create=create,
+                find_existing=find_existing,
+                reconcile=lambda: find_existing(),
+            )
+        except ErpRequestRefused as exc:
+            # A rejected adoption must not leave this newly claimed key looking in-progress.
+            # Existing/uncertain records are untouched because fail() only transitions PENDING.
+            try:
+                self._writer.store.fail(key, detail=str(exc))
+            except Exception:
+                log.exception("could not settle a refused ERPNext draft adoption")
+            raise
+
         if result.created and created:
-            # The create response is the document this call wrote; a read-back is only needed when
-            # the document was already there.
+            # The create response is the document this call wrote; it already passed the boundary's
+            # Company and strict Draft response validation.
             return DraftResult(document=created, created=True)
-        return DraftResult(
-            document=self.get_document(doctype, result.remote_ref), created=False
-        )
+
+        adopted = adopted_documents.get(result.remote_ref)
+        if adopted is None:
+            # A previously completed idempotency record still needs a fresh lifecycle check.
+            adopted = self.get_document(doctype, result.remote_ref)
+            self._check_document_identity(
+                adopted,
+                doctype=doctype,
+                name=result.remote_ref,
+                operation=f"reuse recorded {doctype} draft",
+            )
+            self._check_draft_docstatus(adopted, f"reuse recorded {doctype} draft")
+        return DraftResult(document=dict(adopted), created=False)
 
     # -- verification ----------------------------------------------------
     def verify_posted(
