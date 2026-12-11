@@ -15,6 +15,7 @@ import httpx
 import pytest
 
 from finance_platform.integrations.erpnext.client import (
+    CUSTOMER_DOCTYPE_POLICY,
     ERP_ROUTE_PARAMS,
     ErpNextClient,
     ErpNextCompanyBinding,
@@ -110,6 +111,204 @@ ROUTES: tuple[tuple[str, str, Any], ...] = (
         None,
     ),
 )
+
+
+# -- customer DocType policy: missing entries and operations are denied -----
+def test_the_customer_accounting_doctype_policy_is_explicit_and_gl_is_read_only():
+    assert set(CUSTOMER_DOCTYPE_POLICY) == {"Purchase Invoice", "GL Entry"}
+    purchase_invoice = CUSTOMER_DOCTYPE_POLICY["Purchase Invoice"]
+    gl_entry = CUSTOMER_DOCTYPE_POLICY["GL Entry"]
+    assert purchase_invoice.supports_submission is True
+    assert purchase_invoice.read_only is False
+    assert gl_entry.supports_submission is False
+    assert gl_entry.read_only is True
+    assert gl_entry.operation_authorities == {
+        "list": "gl_read", "get": "gl_read", "count": "gl_read",
+        "probe": "gl_read", "precision": "gl_read",
+    }
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "body", "params", "api_version"),
+    [
+        ("GET", "/api/resource/Journal Entry/JE-1", None, None, "v2"),
+        ("GET", "/api/resource/Journal Entry", None, None, "v2"),
+        ("POST", "/api/resource/Journal Entry", {"company": "Acme Trading LLC"}, None, "v2"),
+        ("PUT", "/api/resource/Journal Entry/JE-1", {"remarks": "x"}, None, "v2"),
+        ("GET", "/api/v2/doctype/Journal Entry/count", None, {"filters": "[]"}, "v2"),
+        ("POST", "/api/v2/document/Journal Entry/JE-1/method/submit", {}, None, "v2"),
+        ("POST", "/api/method/frappe.client.submit",
+         {"doc": {"doctype": "Journal Entry", "name": "JE-1"}}, None, "v1"),
+    ],
+)
+def test_unknown_customer_doctype_is_denied_for_every_direct_operation(method, path, body, params, api_version):
+    fake = site()
+    bound = client(fake, ScopedAuthorizer((READ, WRITE, GL, SUBMIT)), api_version=api_version)
+    with pytest.raises(ErpRequestRefused):
+        bound.request(method, path, json=body, params=params)
+    assert fake.requests == []
+
+
+def test_unknown_customer_doctype_is_denied_for_typed_helpers_before_transport():
+    fake = site()
+    bound = client(fake, ScopedAuthorizer((READ, WRITE, GL, SUBMIT)))
+    actions = (
+        lambda: bound.get_document("Journal Entry", "JE-1"),
+        lambda: bound.find_documents("Journal Entry", []),
+        lambda: bound.create_document("Journal Entry", {"company": "Acme Trading LLC"}),
+        lambda: bound.update_document("Journal Entry", "JE-1", {"remarks": "x"}),
+        lambda: bound.count_documents("Journal Entry", []),
+        lambda: bound.submit_document("Journal Entry", "JE-1"),
+    )
+    for action in actions:
+        with pytest.raises(ErpRequestRefused):
+            action()
+    assert fake.requests == []
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "body", "api_version"),
+    [
+        ("POST", "/api/resource/GL Entry", {"company": "Acme Trading LLC"}, "v2"),
+        ("PUT", "/api/resource/GL Entry/GLE-1", {"debit": "1000.00"}, "v2"),
+        ("POST", "/api/v2/document/GL Entry/GLE-1/method/submit", {}, "v2"),
+        ("POST", "/api/method/frappe.client.submit",
+         {"doc": {"doctype": "GL Entry", "name": "GLE-1"}}, "v1"),
+    ],
+)
+def test_gl_entry_write_and_submit_routes_are_denied_even_with_all_grants(method, path, body, api_version):
+    fake = site()
+    bound = client(fake, ScopedAuthorizer((READ, WRITE, GL, SUBMIT)), api_version=api_version)
+    with pytest.raises(ErpRequestRefused):
+        bound.request(method, path, json=body)
+    assert fake.requests == []
+
+
+def test_gl_entry_typed_writes_and_submit_are_denied_even_with_all_grants():
+    fake = site()
+    bound = client(fake, ScopedAuthorizer((READ, WRITE, GL, SUBMIT)))
+    actions = (
+        lambda: bound.create_document("GL Entry", {"company": "Acme Trading LLC"}),
+        lambda: bound.update_document("GL Entry", "GLE-1", {"debit": "1000.00"}),
+        lambda: bound.submit_document("GL Entry", "GLE-1"),
+    )
+    for action in actions:
+        with pytest.raises(ErpRequestRefused):
+            action()
+    assert fake.requests == []
+
+
+def test_gl_typed_get_list_and_count_use_gl_read_without_document_read():
+    fake = site()
+    original = fake.handle
+
+    def handle(request_: httpx.Request) -> httpx.Response:
+        path = request_.url.path.replace("%20", " ")
+        if request_.method == "GET" and path == "/api/resource/GL Entry/GLE-1":
+            fake.requests.append(("GET", path))
+            fake.query_requests.append(dict(request_.url.params))
+            return httpx.Response(200, json={"data": {
+                "name": "GLE-1", "doctype": "GL Entry", "company": "Acme Trading LLC",
+            }})
+        return original(request_)
+
+    fake.handle = handle
+    authority = ScopedAuthorizer((GL,))
+    bound = client(fake, authority)
+    assert bound.get_document("GL Entry", "GLE-1")["name"] == "GLE-1"
+    assert bound.find_documents("GL Entry", [], fields=["name"]) == []
+    assert bound.count_documents("GL Entry", []) == 0
+    assert authority.calls and set(authority.calls) == {GL}
+    assert READ not in authority.calls
+
+
+def test_read_alone_does_not_authorize_typed_gl_reads():
+    fake = site()
+    bound = client(fake, ScopedAuthorizer((READ, WRITE, SUBMIT)))
+    with pytest.raises(OperationNotPermitted):
+        bound.get_document("GL Entry", "GLE-1")
+    with pytest.raises(OperationNotPermitted):
+        bound.find_documents("GL Entry", [])
+    with pytest.raises(OperationNotPermitted):
+        bound.count_documents("GL Entry", [])
+    assert fake.requests == []
+
+
+def test_write_alone_does_not_authorize_purchase_invoice_typed_reads_or_update():
+    fake = site()
+    bound = client(fake, ScopedAuthorizer((WRITE,)))
+    with pytest.raises(OperationNotPermitted):
+        bound.find_documents("Purchase Invoice", [])
+    with pytest.raises(OperationNotPermitted):
+        bound.update_document("Purchase Invoice", "PI-1", {"remarks": "x"})
+    assert fake.requests == []
+
+
+def test_purchase_invoice_create_remains_write_authorized_and_company_bound():
+    fake = site()
+    bound = client(fake, ScopedAuthorizer((WRITE,)))
+    created = bound.create_document(
+        "Purchase Invoice", {"company": "Acme Trading LLC", "supplier": "SUP-1"}
+    )
+    assert created["company"] == "Acme Trading LLC"
+
+
+def test_purchase_invoice_submit_requires_read_and_submit_for_typed_and_direct_paths():
+    for typed in (True, False):
+        fake = site()
+        fake.documents["PI-1"] = {
+            "name": "PI-1", "doctype": "Purchase Invoice", "company": "Acme Trading LLC",
+        }
+        with pytest.raises(OperationNotPermitted):
+            if typed:
+                client(fake, ScopedAuthorizer((SUBMIT,))).submit_document("Purchase Invoice", "PI-1")
+            else:
+                client(fake, ScopedAuthorizer((SUBMIT,))).request(
+                    "POST", "/api/v2/document/Purchase Invoice/PI-1/method/submit", json={}
+                )
+        assert fake.requests == []
+
+
+def test_submit_operation_none_disables_typed_and_direct_submission():
+    class DraftOnlyClient(ErpNextClient):
+        SUBMIT_OPERATION = None
+
+    fake = site()
+    draft_only = DraftOnlyClient(
+        SITE, api_key="key", api_secret="secret",
+        company_binding=ErpNextCompanyBinding(
+            customer_id="cust-a", site="acme.frappe.test", site_base_url=SITE,
+            secret_path="customers/cust-a/erpnext", legal_entity="ATL",
+            company="Acme Trading LLC", currency="USD",
+        ),
+        authorizer=ScopedAuthorizer((READ, SUBMIT)),
+        client=fake.client(),
+        sleep=lambda _s: None,
+    )
+    from finance_platform.integrations.frappe.client import UnsupportedOperation
+    with pytest.raises(UnsupportedOperation):
+        draft_only.submit_document("Purchase Invoice", "PI-1")
+    with pytest.raises(ErpRequestRefused):
+        draft_only.request(
+            "POST", "/api/v2/document/Purchase Invoice/PI-1/method/submit", json={}
+        )
+    assert fake.requests == []
+
+
+def test_purchase_invoice_payload_cannot_override_the_route_doctype():
+    fake = site()
+    bound = client(fake, ScopedAuthorizer((WRITE,)))
+    with pytest.raises(ErpRequestRefused):
+        bound.request(
+            "POST", "/api/resource/Purchase Invoice",
+            json={"doctype": "Journal Entry", "company": "Acme Trading LLC"},
+        )
+    with pytest.raises(ErpRequestRefused):
+        bound.request(
+            "PUT", "/api/resource/Purchase Invoice/PI-1",
+            json={"doctype": "Journal Entry"},
+        )
+    assert fake.requests == []
 
 
 # -- a boundary that grants nothing sends nothing ------------------------

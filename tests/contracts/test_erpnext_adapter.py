@@ -81,7 +81,7 @@ def client(site: FakeErpNextSite, *, timeout: float = 5.0) -> ErpNextClient:
     )
 
 
-def test_company_binding() -> ErpNextCompanyBinding:
+def company_binding() -> ErpNextCompanyBinding:
     """A complete registry-shaped binding for isolated adapter transport tests."""
     return ErpNextCompanyBinding(
         customer_id="cust-a", site="acme.frappe.test",
@@ -102,7 +102,7 @@ def test_auth_header_is_a_frappe_token():
         api_key="key",
         api_secret="secret",
         authorizer=PermissiveAuthorizer(),
-        company_binding=test_company_binding(),
+        company_binding=company_binding(),
         idempotency=InMemoryIdempotencyStore(),
         client=httpx.Client(
             base_url="https://erp.example.test", transport=httpx.MockTransport(handler)
@@ -201,7 +201,7 @@ def test_auth_failure_is_not_retried():
         api_key="key",
         api_secret="secret",
         authorizer=PermissiveAuthorizer(),
-        company_binding=test_company_binding(),
+        company_binding=company_binding(),
         idempotency=InMemoryIdempotencyStore(),
         client=httpx.Client(
             base_url="https://erp.example.test", transport=httpx.MockTransport(handler)
@@ -227,7 +227,7 @@ def test_transient_read_is_retried():
         api_key="key",
         api_secret="secret",
         authorizer=PermissiveAuthorizer(),
-        company_binding=test_company_binding(),
+        company_binding=company_binding(),
         idempotency=InMemoryIdempotencyStore(),
         client=httpx.Client(
             base_url="https://erp.example.test", transport=httpx.MockTransport(handler)
@@ -247,7 +247,7 @@ def test_timeout_is_reported_as_transient():
         api_key="key",
         api_secret="secret",
         authorizer=PermissiveAuthorizer(),
-        company_binding=test_company_binding(),
+        company_binding=company_binding(),
         idempotency=InMemoryIdempotencyStore(),
         client=httpx.Client(
             base_url="https://erp.example.test", transport=httpx.MockTransport(handler)
@@ -328,7 +328,7 @@ def test_frappe_server_messages_are_surfaced_in_the_error():
         api_key="key",
         api_secret="secret",
         authorizer=PermissiveAuthorizer(),
-        company_binding=test_company_binding(),
+        company_binding=company_binding(),
         idempotency=InMemoryIdempotencyStore(),
         client=httpx.Client(
             base_url="https://erp.example.test", transport=httpx.MockTransport(handler)

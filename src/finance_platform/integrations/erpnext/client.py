@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any, Mapping, Sequence
 from urllib.parse import quote, unquote
 
@@ -60,9 +61,58 @@ GL_MAX_ENTRIES = 2000
 #: The query parameters each customer-Site route may carry. It is this client's own policy: a
 #: parameter added for the agency or CRM boundary must never widen what a customer Site will accept,
 #: and a new route needs its parameters declared here deliberately.
-#: Company-bearing DocTypes used by the customer accounting workflow. New types require explicit assessment.
-COMPANY_SCOPED_DOCTYPES: frozenset[str] = frozenset({"Purchase Invoice", "GL Entry"})
-SUBMITTABLE_DOCTYPES: frozenset[str] = frozenset({"Purchase Invoice"})
+@dataclass(frozen=True)
+class CustomerDocTypePolicy:
+    """One reviewed customer DocType policy, applied by typed calls and the HTTP boundary."""
+
+    operation_authorities: Mapping[str, str]
+    response_checks: Mapping[str, str]
+    company_scoped: bool
+
+    @property
+    def supports_submission(self) -> bool:
+        return "submit" in self.operation_authorities
+
+    @property
+    def read_only(self) -> bool:
+        return not bool({"create", "update", "submit"} & self.operation_authorities.keys())
+
+
+#: Complete customer accounting allowlist. A missing DocType or operation is denied by default.
+CUSTOMER_DOCTYPE_POLICY: Mapping[str, CustomerDocTypePolicy] = MappingProxyType({
+    "Purchase Invoice": CustomerDocTypePolicy(
+        operation_authorities=MappingProxyType({
+            "list": "read", "get": "read", "probe": "read",
+            "create": "write", "update": "write", "submit": "submit",
+        }),
+        response_checks=MappingProxyType({
+            "list": "company_rows", "probe": "metadata_name_only",
+            "get": "document_identity_company", "create": "document_company",
+            "update": "owned_update", "submit": "owned_submit",
+        }),
+        company_scoped=True,
+    ),
+    "GL Entry": CustomerDocTypePolicy(
+        operation_authorities=MappingProxyType({
+            "list": "gl_read", "get": "gl_read", "count": "gl_read",
+            "probe": "gl_read", "precision": "gl_read",
+        }),
+        response_checks=MappingProxyType({
+            "list": "company_rows", "get": "document_identity_company",
+            "count": "count_envelope", "probe": "name_only_metadata_or_completeness",
+            "precision": "company_currency_precision",
+        }),
+        company_scoped=True,
+    ),
+})
+
+# Compatibility views only. Enforcement reads CUSTOMER_DOCTYPE_POLICY directly.
+COMPANY_SCOPED_DOCTYPES: frozenset[str] = frozenset(
+    name for name, policy in CUSTOMER_DOCTYPE_POLICY.items() if policy.company_scoped
+)
+SUBMITTABLE_DOCTYPES: frozenset[str] = frozenset(
+    name for name, policy in CUSTOMER_DOCTYPE_POLICY.items() if policy.supports_submission
+)
 
 
 @dataclass(frozen=True)
@@ -325,14 +375,35 @@ class ErpNextClient(FrappeClient):
     #: The query parameters each route may carry, declared in this module and nowhere else.
     ROUTE_PARAMS = ERP_ROUTE_PARAMS
 
+    def _policy_for(self, doctype: str, operation: str) -> tuple[CustomerDocTypePolicy, str]:
+        policy = CUSTOMER_DOCTYPE_POLICY.get(doctype)
+        if policy is None:
+            raise ErpRequestRefused(
+                operation, f"customer ERPNext access is not enabled for DocType {doctype!r}"
+            )
+        authority = policy.operation_authorities.get(operation)
+        if authority is None:
+            raise ErpRequestRefused(
+                operation, f"customer ERPNext {operation} is not enabled for DocType {doctype!r}"
+            )
+        return policy, authority
+
     def _operation_for(self, route: ErpRoute) -> str | None:
-        return {
-            "list": self.GL_READ_OPERATION if route.doctype == "GL Entry" else self.READ_OPERATION,
-            "get": self.GL_READ_OPERATION if route.doctype == "GL Entry" else self.READ_OPERATION, "create": self.WRITE_OPERATION,
-            "update": self.WRITE_OPERATION, "count": self.GL_READ_OPERATION,
-            "submit": self.SUBMIT_OPERATION, "precision": self.GL_READ_OPERATION,
-            "probe": self.GL_READ_OPERATION if route.doctype == "GL Entry" else self.READ_OPERATION,
-        }[route.operation]
+        doctype = "GL Entry" if route.operation == "precision" else route.doctype
+        _policy, authority = self._policy_for(doctype, route.operation)
+        if authority == "submit" and self.SUBMIT_OPERATION is None:
+            return None
+        attribute = {
+            "read": "READ_OPERATION",
+            "gl_read": "GL_READ_OPERATION",
+            "write": "WRITE_OPERATION",
+            "submit": "SUBMIT_OPERATION",
+        }[authority]
+        return getattr(self, attribute)
+
+    def _authorize_typed_operation(self, doctype: str, operation: str) -> None:
+        """Typed helpers use the same customer DocType policy as request()."""
+        self._authorize(self._operation_for(ErpRoute(operation, doctype)))
 
     def _require_company(self, doctype: str, operation: str) -> str:
         if self._company_binding is None:
@@ -403,11 +474,17 @@ class ErpNextClient(FrappeClient):
             raise ErpRequestRefused(operation, f"the Site returned a different {doctype} identity")
         if document.get("doctype") not in (None, doctype):
             raise ErpRequestRefused(operation, f"the Site returned the wrong DocType for {name!r}")
-        if doctype in COMPANY_SCOPED_DOCTYPES and document.get("company") != self._require_company(doctype, operation):
+        policy = CUSTOMER_DOCTYPE_POLICY.get(doctype)
+        if policy is None:
+            raise ErpRequestRefused(operation, f"customer ERPNext access is not enabled for DocType {doctype!r}")
+        if policy.company_scoped and document.get("company") != self._require_company(doctype, operation):
             raise ErpRequestRefused(operation, f"{doctype} is missing Company attribution or belongs to another Company")
 
     def _check_document_company(self, document: Mapping[str, Any], *, doctype: str, operation: str) -> None:
-        if doctype in COMPANY_SCOPED_DOCTYPES and document.get("company") != self._require_company(doctype, operation):
+        policy = CUSTOMER_DOCTYPE_POLICY.get(doctype)
+        if policy is None:
+            raise ErpRequestRefused(operation, f"customer ERPNext access is not enabled for DocType {doctype!r}")
+        if policy.company_scoped and document.get("company") != self._require_company(doctype, operation):
             raise ErpRequestRefused(operation, "the response Company does not match the immutable binding")
 
     def _check_probe_shape(self, params: dict[str, Any], operation: str) -> None:
@@ -462,6 +539,9 @@ class ErpNextClient(FrappeClient):
             return
         if not isinstance(body, Mapping) or not isinstance(body.get("data"), list):
             return
+        policy = CUSTOMER_DOCTYPE_POLICY.get(doctype)
+        if policy is None or not policy.company_scoped:
+            raise ErpRequestRefused(operation, f"{doctype} has no approved Company-row response policy")
         company = self._require_company(doctype, operation)
         for index, row in enumerate(body["data"]):
             if not isinstance(row, Mapping):
@@ -549,8 +629,7 @@ class ErpNextClient(FrappeClient):
             doctype, name = reference.get("doctype"), reference.get("name")
             if not isinstance(doctype, str) or not doctype.strip() or not isinstance(name, str) or not name.strip():
                 raise ErpRequestRefused(label, "v1 submit needs explicit doctype and name")
-            if doctype not in SUBMITTABLE_DOCTYPES:
-                raise ErpRequestRefused(label, f"v1 submit does not support DocType {doctype!r}")
+            self._policy_for(doctype, "submit")
             if "company" in reference and reference["company"] != self.company:
                 raise ErpRequestRefused(label, "v1 submit Company conflicts with the immutable binding")
             route = ErpRoute("submit", doctype, name)
@@ -558,9 +637,10 @@ class ErpNextClient(FrappeClient):
         elif route.operation == "submit":
             if json not in (None, {}):
                 raise ErpRequestRefused(label, "v2 submit does not accept a caller document object")
-            if route.doctype not in SUBMITTABLE_DOCTYPES:
-                raise ErpRequestRefused(label, f"submit does not support DocType {route.doctype!r}")
+            self._policy_for(route.doctype, "submit")
 
+        policy_doctype = "GL Entry" if route.operation == "precision" else route.doctype
+        policy, _authority = self._policy_for(policy_doctype, route.operation)
         required = self._operation_for(route)
         if required is None:
             raise ErpRequestRefused(label, "this client has SUBMIT_OPERATION=None; direct submit is disabled")
@@ -568,7 +648,7 @@ class ErpNextClient(FrappeClient):
         if route.operation == "precision":
             self._check_precision_parameters(supplied, label)
 
-        scoped = route.doctype in COMPANY_SCOPED_DOCTYPES
+        scoped = policy.company_scoped
         if scoped and route.operation in {"list", "count", "probe", "get", "create", "update", "submit"}:
             self._require_company(route.doctype, label)
         if scoped and route.operation in {"list", "count", "probe"}:
@@ -577,18 +657,23 @@ class ErpNextClient(FrappeClient):
                 self._include_company_field(supplied, label)
 
         outbound_json = json
-        if route.operation == "create" and scoped:
+        response_check = policy.response_checks.get(route.operation)
+        if route.operation in {"create", "update"} and scoped:
+            if not isinstance(json, Mapping):
+                raise ErpRequestRefused(label, "Company-scoped writes require a document object")
+            if "doctype" in json and json.get("doctype") != route.doctype:
+                raise ErpRequestRefused(label, "the document body DocType cannot override the route DocType")
+        if response_check == "document_company":
             if not isinstance(json, Mapping) or json.get("company") != self.company:
                 raise ErpRequestRefused(label, "Company-scoped create requires explicit matching Company")
-        if route.operation == "update" and scoped:
+        if route.operation == "update" and scoped and "company" in json and json.get("company") != self.company:
+            raise ErpRequestRefused(label, "update cannot assign another Company")
+        if response_check == "owned_update":
             if not isinstance(json, Mapping):
                 raise ErpRequestRefused(label, "Company-scoped update requires a partial document object")
-            if "company" in json and json.get("company") != self.company:
-                raise ErpRequestRefused(label, "update cannot assign another Company")
             current = self.get_document(route.doctype, route.name)
             self._check_document_identity(current, doctype=route.doctype, name=route.name, operation=label)
-        if route.operation == "submit":
-            # Read through the same client. That enforces READ as well as SUBMIT and Company ownership.
+        if response_check == "owned_submit":
             current = self.get_document(route.doctype, route.name)
             self._check_document_identity(current, doctype=route.doctype, name=route.name, operation=label)
             outbound_json = {"doc": dict(current)} if self._api_version == "v1" else {}
@@ -598,14 +683,13 @@ class ErpNextClient(FrappeClient):
             verb, canonical_path, params=supplied or None, json=outbound_json,
             idempotent=bool(idempotent and safe_read), operation=operation, allow_reauth=allow_reauth,
         )
-        if scoped:
-            if route.operation in {"get", "create", "update"}:
-                document = self._response_document(response, label)
-                self._check_document_company(document, doctype=route.doctype, operation=label)
-                if route.operation in {"get", "update"}:
-                    self._check_document_identity(document, doctype=route.doctype, name=route.name, operation=label)
-            elif route.operation == "list":
-                self._check_company_list(response, doctype=route.doctype, operation=label)
+        if response_check in {"document_company", "document_identity_company", "owned_update"}:
+            document = self._response_document(response, label)
+            self._check_document_company(document, doctype=route.doctype, operation=label)
+            if response_check in {"document_identity_company", "owned_update"}:
+                self._check_document_identity(document, doctype=route.doctype, name=route.name, operation=label)
+        elif response_check == "company_rows":
+            self._check_company_list(response, doctype=route.doctype, operation=label)
         return response
 
     # -- the GL-specific error contract ----------------------------------
@@ -629,7 +713,8 @@ class ErpNextClient(FrappeClient):
                 limit_start=limit_start,
                 order_by=order_by,
             )
-            if doctype in COMPANY_SCOPED_DOCTYPES and fields is not None and "company" not in fields:
+            policy = CUSTOMER_DOCTYPE_POLICY.get(doctype)
+            if policy is not None and policy.company_scoped and fields is not None and "company" not in fields:
                 rows = [{key: value for key, value in row.items() if key != "company"} for row in rows]
             return rows
         except ErpRequestRefused as exc:
