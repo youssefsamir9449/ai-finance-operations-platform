@@ -982,7 +982,7 @@ def test_v1_direct_submit_foreign_company_stops_after_read_before_post():
 )
 @pytest.mark.parametrize("typed", [True, False], ids=["typed", "direct"])
 def test_company_scoped_purchase_invoice_list_projects_company_without_changing_typed_shape(
-    fields, outbound_fields, typed
+    fields, outbound_fields, typed_fields, typed
 ):
     fake = site()
     fake.documents.update({
