@@ -2,6 +2,7 @@
 
 - Status: accepted
 - Date: 2026-12-11
+- Extended by: ADR-0010 (customers use their own Site directly; the one-Site-per-customer rule is unchanged)
 
 ## Context
 

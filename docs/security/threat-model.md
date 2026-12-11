@@ -41,6 +41,14 @@ reach customer financial data and accounting systems.
 | T12 | Audit trail split across systems | Correlation id propagated to Fuorix, Temporal, Euron, ERPNext and evidence | implemented in code paths; not exercised across live systems |
 | T13 | Document parser compromise (malicious PDF) | Isolated conversion service with resource limits and timeouts | designed; service not built |
 | T14 | Operator reads customer data | Platform stores no document bytes and no balances; access to object storage is separately authorized and audited | designed |
+| T15 | Customer account compromise (credential stuffing, phishing, shared password) | Individual accounts per user, no shared logins, ERPNext password policy and session controls, disable-user flow clears sessions | designed; ERPNext mechanisms read in source, not configured or tested |
+| T16 | A customer reaches another customer's Site | One Site and database per customer, separate user stores, customer-specific URLs, no cross-Site credentials | designed |
+| T17 | A customer sees another Company inside the same Site | `User Permission` on `Company` applied to the relevant doctypes, strict mode, verified per doctype including reports, exports and search | designed; default model is opt-in per doctype |
+| T18 | Unauthorized submission through the native UI or API | Read-only customer role with no `submit`/`cancel`/`create`/`write`; ERPNext checks the ptype server-side on both paths | designed |
+| T19 | Private attachment or file exposure | Customer documents are private files; `File.check_permission("read")`; no public URLs for customer documents | designed; public files are not permission-checked |
+| T20 | Report or export leakage across Companies | Report-level role check (`Report.is_permitted`) plus doctype-level permissions; export path reviewed | designed |
+| T21 | Revoked user keeps access | Disabling the user clears sessions; any API key the user holds is rotated or removed separately | designed |
+| T22 | A customer or attacker calls the ERPNext API directly and bypasses the platform gateway | API keys resolve to a User, so role and User Permission checks apply; the gateway is not in that path, so ERPNext's permission layer is the control | designed |
 
 ## Threat-specific notes
 
@@ -59,6 +67,19 @@ reporting control, not a filter: filters fail open, review does not.
 never retries submit blindly: it reads the document back first. If `docstatus` is 1 the submit
 already happened.
 
+**T15-T22, direct customer access.** Since ADR-0010, a customer works inside their own ERPNext Site
+with their own account. Those requests never touch the platform, so none of the platform's controls
+apply to them: no gateway, no tool scope, no approval gate. The only control on that path is
+ERPNext's own permission layer, configured per Site and verified per customer before onboarding.
+That is why the initial policy is read-only and why
+`docs/security/customer-access-verification-matrix.md` marks every control design-only until it is
+executed against a real Site.
+
+**T18, the approval boundary.** A customer with native Submit permission could post outside our
+workflows. The read-only role is the prevention; reconciliation of GL entries against platform
+evidence is the detection, and it does not exist yet. Neither the platform nor this document claims
+that manual postings are currently detected or controlled.
+
 ## Residual risks accepted in the bootstrap
 
 - All external calls are mocked in tests; a real integration could behave differently from its
@@ -67,3 +88,5 @@ already happened.
 - Single shared Temporal namespace and a single object-storage bucket with prefix isolation.
 - The platform's own database schema (with RLS) is designed but not built; application-level checks
   are the only enforcement today.
+- Customer-facing ERPNext access is decided (ADR-0010) but unconfigured: no Site, no user, no
+  permission set, no executed isolation test.

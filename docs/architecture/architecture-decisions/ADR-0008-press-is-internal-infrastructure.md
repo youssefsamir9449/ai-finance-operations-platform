@@ -2,6 +2,7 @@
 
 - Status: accepted
 - Date: 2026-12-11
+- Related: ADR-0010 (customers reach their ERPNext Site directly; Press stays internal and is not reinterpreted)
 
 ## Context
 

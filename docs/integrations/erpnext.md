@@ -7,6 +7,25 @@ The HTTP API itself belongs to the **Frappe framework**, a separate project. Its
 reviewed and pinned in the next section, because the submit path this adapter uses is defined there,
 not in ERPNext.
 
+## Two access paths to the same Site
+
+ERPNext is both our system of record and the customer's accounting application (ADR-0010). Two
+distinct paths reach the same Site, and they are kept separate in identity, credentials and audit.
+
+| | Human path (customer) | Platform path |
+| --- | --- | --- |
+| Who | Customer users, and authorized agency staff with their own accounts | The platform, through one service account per customer Site |
+| Where | The Site's native web interface, at that customer's URL | The HTTP API (`/api/resource`, `/api/v2`) |
+| Authenticated by | An individual ERPNext account in that Site's user store (session login; SSO only if separately approved) | A Frappe API key/secret pair, stored in OpenBao under a customer-specific path |
+| Authorized by | ERPNext role permissions plus Company-scoped `User Permission` entries | The platform gateway first (customer → Site mapping, legal entity, operation allowlist), then the same ERPNext permission layer |
+| Credentials in OpenBao | **No.** Customer passwords are never platform secrets | Yes, per customer |
+| Initial capability | Read-only: view records, reports, statements, permitted attachments; no create, write, submit, cancel | The operations the approved workflows need: read, create draft, submit after approval, read back |
+| Audit | ERPNext's own document history and access logs | Platform evidence chain plus ERPNext document history |
+
+The platform's gateway does **not** protect the human path. A customer's browser talks to ERPNext
+directly, so ERPNext's permission layer is the only control there. The verification matrix for that
+layer is `docs/security/customer-access-verification-matrix.md`.
+
 ## Role in the platform
 
 ERPNext is the accounting system of record. One Site and one database per customer, plus one for
@@ -131,6 +150,7 @@ ERPNext has no idempotency header. The platform therefore:
 | Actual `Purchase Invoice` field acceptance (`bill_no`, `bill_date`, `credit_to`, `expense_account`, `taxes[].account_head`) | **needs a real Site** |
 | GL entry shape and the trial-balance effect | **needs a real Site** |
 | Multi-company Sites (the platform sends `company` explicitly) | **needs a real Site** |
+| Customer read-only role, Company restriction, private-file access, report scoping | **needs a real Site**; see the verification matrix |
 
 ## Gaps and unverified areas
 

@@ -15,6 +15,7 @@ states what isolation means per layer, what enforces it, and what remains unveri
 | Documents | Object keys prefixed per customer; per-customer encryption keys in OpenBao (target) | Storage contract | No. Contract only |
 | Evidence | Evidence chains partitioned by customer and process instance | `domain/evidence.py` | Yes, at unit level |
 | Backup and recovery | Per-Site backup policy in Press; per-customer restore drill | Press | No. Design only |
+| **Human access** | Customer-specific URL and Site, individual ERPNext identities, Company-level restriction, server-side permission enforcement | ERPNext's own permission layer (ADR-0010) | No. Design only; see `docs/security/customer-access-verification-matrix.md` |
 
 ## The mapping is the control
 
@@ -32,6 +33,34 @@ entity not listed in the binding is a hard failure (`UnknownLegalEntity`), even 
 contains it. This is what stops "the agent was scoped to customer A but wrote to A's second company
 that it was never authorised for".
 
+## Human access isolation
+
+Since customers log into their own Site directly (ADR-0010), isolation has a human dimension that
+does not pass through the platform at all.
+
+**Design requirements**
+
+1. **One URL per customer Site.** No shared hostname that lets a customer infer another's, no shared
+   Site, no shared database.
+2. **Individual identities.** Each customer user has their own account in their own Site's user store.
+   No shared logins, no accounts reused across customers, and no agency or agent account shared with a
+   customer.
+3. **Company restriction.** Where a Site holds several legal Companies, each user's visibility is
+   restricted with Frappe `User Permission` entries on `Company`, applied to the doctypes that matter.
+   A user must not see another Company's records, reports, attachments or search results.
+4. **Server-side enforcement.** Permissions are enforced by ERPNext on every request, including API
+   requests. Hiding navigation or buttons is not a control.
+5. **Separate credentials from the platform's.** Customer user passwords live in ERPNext's user store
+   and are never stored in OpenBao as platform integration secrets. The platform's per-customer
+   service account is a different identity with different permissions.
+6. **Files, reports and exports.** Customer documents are private files, not public URLs. Reports and
+   exports are role-scoped, and an export must not become a way to read a Company the user cannot see.
+
+**Implemented and verified today: none of the above.** No Site, no customer user, no permission set.
+The platform-side isolation controls that do exist (mapping, gateway scope checks, tool scopes) are
+unit tested but protect only the platform's own API path. **The gateway does not protect a request
+made straight through the ERPNext UI.**
+
 ## What isolation does not rely on
 
 - Euron project membership alone. The gateway re-checks the customer scope on every call, because
@@ -40,6 +69,8 @@ that it was never authorised for".
 - Network position. Two customers' services may share a cluster; the credential and the mapping do
   the work.
 - A single shared ERPNext Site with permission rules. Not accepted: one Site per customer.
+- The platform's gateway for customer-originated traffic. A customer's browser talks to ERPNext
+  directly; ERPNext's own permission layer is the only control on that path.
 
 ## Cross-customer leakage tests that must exist before any live deployment
 

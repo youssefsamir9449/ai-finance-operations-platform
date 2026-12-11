@@ -24,7 +24,9 @@ That creates three different kinds of worker, and they must not blur:
 | Human approver (the owner, or a delegated reviewer) | Platform approval interface | Platform identity, with an explicit approval permission |
 | Client Finance Agent | Platform tool gateway → Docling, ERPNext, evidence store | Euron run identity, minted per run |
 | Risk & Quality Agent | Platform evidence and review surface | Euron run identity with review-only permissions |
-| Customer contact | Fuorix client portal (documents, invoices) | Fuorix portal login |
+| Customer contact | Fuorix client portal (commercial and operational) | Fuorix portal login |
+| Customer user (accounting) | **Their own ERPNext Site, directly, in the native ERPNext interface** | An individual ERPNext account in that customer's Site only (ADR-0010) |
+| Agency staff supporting a customer | The customer's ERPNext Site, where explicitly authorized, plus the platform | Individual platform identity and an individual ERPNext account on that Site |
 | Platform operator | Infrastructure only | Infrastructure credentials, never customer data |
 
 ## External systems and their role
@@ -33,7 +35,7 @@ That creates three different kinds of worker, and they must not blur:
 | --- | --- |
 | Fuorix (`ahmadshahzadl/agency-ops`) | CRM, customers and contacts, quotations, agreements, projects and operational tasks, time tracking, client portal |
 | Euron Open AgentOS (`euron-sde-team/euron-open-agent-os`) | Agent definitions, teams, runs, tool calls, budgets, run history, agent-level approvals |
-| ERPNext (`frappe/erpnext`) | The accounting system of record. One Site per customer, plus one Site for the agency itself |
+| ERPNext (`frappe/erpnext`) | The accounting system of record **and the customer's own accounting application**: one Site per customer, plus one Site for the agency itself. Customers log into their own Site directly (ADR-0010) |
 | Frappe Press (`frappe/press`) | Site lifecycle, bench management, deployment, backups, infrastructure monitoring |
 | Temporal (`temporalio/temporal`) | Durable execution of finance process instances |
 | Docling (`docling-project/docling`) | Document parsing and layout/table extraction |
@@ -59,6 +61,24 @@ That creates three different kinds of worker, and they must not blur:
    not postings.
 5. **Reporting.** Customer-facing financial statements come from the customer's ERPNext Site. The
    platform never computes or stores an authoritative balance.
+
+## Two customer-facing surfaces
+
+A customer interacts with two different systems, for two different reasons, and they must not be
+confused:
+
+| Surface | What the customer does there | System |
+| --- | --- | --- |
+| **Accounting** | Opens their own URL, logs in with their own account, views their records, authorized reports and statements, the attachments they are entitled to, and exports or prints where permitted | **Their own ERPNext Site, directly** (ADR-0010). Read-only in the initial policy |
+| **Commercial and operational** | Projects, tasks, quotations, agreements, delivery communication, document exchange | Fuorix client portal |
+
+ERPNext is therefore not an internal-only accounting backend: it is the customer's accounting
+application as well as our system of record. Press remains internal infrastructure and is never a
+customer interface (ADR-0008).
+
+The three agent roles are unchanged: Company Agents (agency operations, no automatic access to raw
+customer financial data), Client Finance Agents (one customer, explicitly assigned legal entities),
+Risk & Quality Agents (review only, no preparation or posting).
 
 ## Trust boundaries
 

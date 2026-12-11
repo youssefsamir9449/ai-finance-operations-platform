@@ -16,7 +16,9 @@ reference preserved.
 | Finance process definitions and policies | This platform | versioned policy documents, rule configuration | Code and config in this repository |
 | Agent definitions, teams, runs, tool calls, budgets | Euron | `euron_project_id`, `euron_agent_id`, `euron_run_id` references | Run history is never mirrored |
 | ERPNext Site infrastructure state | Frappe Press | Site name, URL, plan reference, secret path | Marked derived from Press |
-| Customer accounting records (GL, invoices, payments, journals) | The customer's ERPNext Site | nothing authoritative; only `site`, `doctype`, `document_name`, `docstatus` read back at verification time | Never a balance, never a ledger copy |
+| Customer accounting records (GL, invoices, payments, journals) | The customer's ERPNext Site | nothing authoritative; only `site`, `doctype`, `document_name`, `docstatus` read back at verification time | Never a balance, never a ledger copy. Customer users read these records **directly in their own Site** (ADR-0010); the platform is not in that path and stores nothing from it |
+| Customer user accounts and their permissions | The customer's ERPNext Site | nothing | Never mirrored, never stored in OpenBao as platform secrets |
+| Customer attachments and files | The customer's ERPNext Site (files) and object storage (original documents) | object key, hash, metadata for platform-received documents | Files uploaded inside ERPNext stay in ERPNext; the platform does not copy them |
 | Agency accounting records | The agency's own ERPNext Site | same as above | The agency is a customer of its own platform |
 | Original documents | Object storage | object key, SHA-256, size, MIME type, uploader, retention class | Bytes live in object storage, metadata here |
 | Derived extraction artifacts | Object storage + Docling output | object key, SHA-256 of source, Docling version, page/table counts | Marked derived |

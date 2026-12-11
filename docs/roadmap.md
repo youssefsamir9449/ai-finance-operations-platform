@@ -26,6 +26,31 @@ Goal: prove the ERPNext path against a real Site before any agent is involved.
 Exit criteria: a real submitted Purchase Invoice with balanced GL entries, verified by read-back,
 with an evidence chain that a second person can follow end to end.
 
+## Phase 1b — Customer direct access (pre-launch requirements, not implementation)
+
+ADR-0010 makes the customer's own ERPNext Site a product surface. None of this exists yet; every
+item is a gate before a real customer is onboarded, and each is marked design-only in
+`docs/security/customer-access-verification-matrix.md`.
+
+1. A customer-specific URL per Site over HTTPS, with no shared hostname between customers.
+2. User creation and invitation through ERPNext, one individual account per person, no shared logins.
+3. An initial **read-only** role with no `create`, `write`, `submit`, `cancel`, `delete`, `amend`,
+   `import` or settings rights, verified server-side rather than by hidden buttons.
+4. Company visibility configured with `User Permission` on `Company` for every relevant doctype,
+   including the strict-mode setting, and verified for records, reports, exports and search.
+5. A customer login test on a real Site, with the session recorded as evidence.
+6. UI **and** API authorization tests: the same user attempting a submit through the interface and
+   through `/api/resource` and `/api/v2` must be refused on both.
+7. Cross-customer isolation tests: customer A attempting to reach customer B's Site and data.
+8. Attachment, report and export tests: private files only, no public URLs, no cross-Company leakage.
+9. Proof that a customer user cannot submit or post, recorded as evidence.
+10. Account revocation and offboarding: disabling a user, clearing sessions, rotating any API key that
+    user held, and recording the whole sequence.
+
+Detection of out-of-workflow postings (reconciling GL entries against platform approvals and
+evidence) is the companion gap: it is what makes manual ERPNext activity visible, and it does not
+exist yet.
+
 ## Phase 2 — Document path
 
 Goal: a real supplier invoice becomes a validated payload.
@@ -96,5 +121,8 @@ live criteria.
 | Langfuse | Useful for LLM cost and quality, not required for the audit trail |
 | Multi-entity Sites | One company per Site until a customer needs several |
 | Customer-facing Press | Decided: internal only (ADR-0008) |
+| A second ERPNext UI | Decided: the customer uses ERPNext directly (ADR-0010) |
+| Customer write access | Later, separately controlled feature; read-only is the initial policy |
+| SSO for customer users | Not now; ERPNext identity mechanisms until separately approved |
 | A control-interface UI | The platform has no UI; the API and evidence are the product for now |
 | Fuorix webhooks | Fuorix has no general outbound event stream; polling until it does |

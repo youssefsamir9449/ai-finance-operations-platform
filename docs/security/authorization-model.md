@@ -12,6 +12,7 @@ agent instructions and Euron project boundaries are defence in depth, never the 
 | `risk_quality_agent` | Independent reviewer | Review scope across customers; no preparation, no posting |
 | `company_agent` | Agency operations agent | Agency scope; no raw customer financial data by default |
 | `service_account` | Platform-to-platform calls | One system, one customer where applicable |
+| `customer_user` | A customer's own staff, working **directly in their ERPNext Site** (ADR-0010) | One Site, the Companies their User Permissions allow |
 
 ## Permissions
 
@@ -23,6 +24,12 @@ agent instructions and Euron project boundaries are defence in depth, never the 
 | `approve_transaction` | yes | **no** | **no** | no | no |
 | `review_evidence` | yes | no | yes | no | no |
 | `manage_customer_config` | yes | no | no | no | no |
+
+`customer_user` is deliberately **not** in the platform's permission table. A customer user never
+calls the platform API: they authenticate against their own ERPNext Site and are authorized there.
+Their permissions are ERPNext role permissions plus Company-scoped `User Permission` entries, and in
+the initial policy they are read-only: no `create`, `write`, `submit`, `cancel`, `delete`, `amend`,
+`import`, `export` or settings rights.
 
 Two separations are structural, not policy:
 
@@ -42,6 +49,21 @@ preparer, enforced in `domain/approvals.py` rather than only in this table.
 | Integration gateway | Customer → Site binding, legal entity, credential selection, operation allowlist for the actor kind |
 | ERPNext call | Only the per-customer credential for that Site; `company` always explicit |
 | Evidence read | Customer and process-instance scope |
+| Customer browser → ERPNext UI | **Not the platform.** ERPNext's own role permissions, `User Permission` scoping and document permission checks. This is the one path the gateway cannot see |
+
+## The boundary the platform does not own
+
+Everything above governs requests that reach the platform. A customer working inside their own
+ERPNext Site is authorized by ERPNext, not by us. Two consequences follow, and both are accepted in
+ADR-0010:
+
+1. A customer with the native Submit permission could post without a platform approval. The initial
+   read-only policy exists to prevent exactly that, and it must be verified server-side, not assumed.
+2. Manual postings made directly in a Site are outside the platform's approval record. Detecting them
+   (reconciling GL entries against platform evidence) is a known gap, listed in the roadmap.
+
+Euron tool approvals remain unrelated to both: they govern whether an agent may call a tool, never
+whether a financial transaction may be posted.
 
 ## Data model for row-level security (designed, not built)
 
