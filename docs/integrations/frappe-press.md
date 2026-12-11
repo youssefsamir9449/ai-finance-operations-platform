@@ -39,12 +39,17 @@ Press state is Press's. The platform stores `site_name`, `site_url`, `plan_refer
 `secret_path` and `press_job_id`, all marked derived, plus the customer binding. The platform does
 not store bench names, server assignments, database names or deployment state.
 
-## AGPL note
+## Role boundary and licence
 
-Press is AGPL-3.0. It is deployed unmodified as an independent service and used by the agency's own
-staff. If Press or any part of its UI is ever offered to customers as a network service, section 13
-obligations attach and must be reviewed before that happens. Recorded as an open item in
-`docs/reuse/license-register.md`.
+Press is **internal infrastructure for the platform's operations team only**. Customers see our
+portal, never Press's UI, and the platform reaches Press through its API without modifying its code
+(ADR-0008).
+
+Press is AGPL-3.0. AGPL section 13 concerns offering the Corresponding Source to users who interact
+with a **modified** version remotely over a network. Running unmodified Press as an internal service
+does not by itself create an obligation to publish its source merely because it is reachable over a
+network. That reading covers exactly this deployment shape and nothing more: modifying Press,
+distributing it, or exposing it to customers each needs separate legal review before it happens.
 
 ## Gaps and unverified areas
 
