@@ -46,6 +46,20 @@ what the platform asked for and the answer is what it got. It has no submit oper
 adapter still validates its own Company; the transport check is what makes a generic call unable to
 bypass it.
 
+**2a. Authorization is decided where the request is built.** Both agency clients authorize the platform
+operation their parsed route requires inside `request()`, not only in the typed methods above it. A
+caller who reaches the sending method directly is decided by the same authority: a boundary that grants
+nothing sends nothing, and a read grant does not authorize a write. The typed methods keep their own
+authorization as the first check; the boundary check is the same authority, never a weaker one.
+
+**2b. An update must establish ownership, and the limit of that is stated.** A Company-scoped update
+reads the target document through the authorized, Company-checked path before the `PUT` and refuses a
+document belonging to another Company, naming none, or unreadable; the response's Company is validated
+afterwards. This is a precondition, not a lock: Frappe's REST surface has no conditional update on a
+field value, so a change between the read and the write is closed only by the Site's own role
+permissions (Gate A18, never inspected) and the network policy. The platform does not claim atomicity
+it does not have, and an update needs read authority as well as write authority.
+
 **3. A document is read for one customer.** `storage.read_document` attributes the key to a customer
 and refuses anything that is not exactly the documented key shape, then verifies the bytes against the
 receipt's digest. Every store implementation goes through it. `APInvoiceRequest` refuses a receipt that

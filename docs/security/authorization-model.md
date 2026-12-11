@@ -125,6 +125,7 @@ Two boundaries exist and are separate objects, not one object with a nullable cu
 | Every Frappe client call | The platform operation the call performs, against the authorizer the client was composed with. The default authorizer is `DenyAll`, so an adapter built without an authorization dependency refuses before it builds a request | implemented, unit-tested |
 | The transport itself | An authorizer names the endpoint it is valid for (`transport_base_url`), and a client bound to it refuses to talk to any other URL. A bound client cannot be rebound to another authority, and the agency transport accepts only an agency boundary | implemented, unit-tested |
 | The agency transport's surface | A facade over one private client, with no `request`, no submit and no scope to open. The boundary is enforced inside that client's `request()` - the single point every call passes through - so reaching the client directly grants nothing: the route, the DocType, the Company filter, the parameters, the Company on a written document and the Company on every returned record are all checked there. There is no submit operation at all | implemented, unit-tested |
+| The request boundary | Both agency clients authorize the platform operation their parsed route requires inside `request()` itself, so a direct call is decided by the same authority as a typed one: a boundary that grants nothing sends nothing, a read grant does not authorize a write, and a write grant does not authorize a read | implemented, unit-tested |
 | Document reads | The object key is attributed to a customer at read time; another customer's key, a malformed key, a traversing key or bytes that do not match the receipt's digest are refused before extraction | implemented, unit-tested |
 | Workflow activity | The authenticated principal behind the request's assertion, verified by the platform's identity verifier, then that principal's scope minted for this customer, Site and process, then the specific operation | implemented, unit-tested against mocked transports |
 | Integration gateway | Customer → Site binding, legal entity, credential reference, run, operation allowlist for the actor kind, and the actor-operation policy re-checked on every call | implemented, unit-tested |
@@ -181,6 +182,21 @@ are in the transport rather than in the adapter above it:
 
 The tests are `tests/security/test_agency_company_scoped_reads.py`. They are unit tests against a fake
 Site: no real Site has been read, so nothing here establishes what a Site's own permissions do.
+
+### Updates, and the ownership they require
+
+An update payload that omits `company` says nothing about which Company the document on the Site
+belongs to: the field is simply not changed. So a Company-scoped update first establishes ownership
+through the same authorized, Company-checked read path, and refuses a document that belongs to another
+Company, names none, or cannot be read at all - all before the `PUT` is sent. The response is checked
+again, so an update whose answer names another Company, or names none, is refused rather than reported
+as a successful, verified write. An update therefore needs read authority as well as write authority.
+
+This is a precondition check, not a lock. Frappe's REST surface offers no conditional update on a field
+value, so a Company change between that read and the `PUT` is not prevented here. Closing that residual
+needs controls outside this process: the Site's own role permissions (Gate A18, never inspected on a
+real Site) and the network policy in front of it. It is stated here rather than presented as atomicity
+the platform does not have.
 
 ### Call sites reviewed, and the ones that stay outside this boundary
 

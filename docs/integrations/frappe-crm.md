@@ -11,8 +11,10 @@ status. It is not a customer system, it is not installed on customer Sites by de
 platform is not a second CRM. What the platform keeps is the mapping from its customer key to the
 CRM records, never a copy of them (ADR-0015).
 
-The client enforces its own DocType boundary where the request is sent, not only in the methods it
-defines: it inherits generic reads and writes from the Frappe client, so `request()` refuses a DocType
+The client authorizes and restricts where the request is sent, not only in the methods it defines: the
+parsed route's operation (`crm.read_record` or `crm.write_record`) is authorized there, the fields a
+write may carry are restricted to the ones the typed operations use (a lead's `converted` cannot be
+rewritten through an inherited generic write), and it inherits generic reads and writes from the Frappe client, so `request()` refuses a DocType
 outside the CRM set, an `/api/method/...` RPC, a submit route, a traversal and any query parameter it
 does not understand (`or_filters` above all). A caller holding the client cannot use an inherited
 generic call to reach another app's records on the same Site.
