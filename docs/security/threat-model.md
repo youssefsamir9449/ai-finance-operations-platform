@@ -73,9 +73,20 @@ returned and refuses any difference. An approval also expires, can be superseded
 Site, legal entity or customer boundary, and cannot be recorded by the actor who prepared the
 payload.
 
-What the snapshot does not prove is *who* approved it: the approver is an asserted actor id with no
-identity provider behind it yet. That gap is stated in `docs/security/authorization-model.md` and is
-Phase 3 item 1 in `docs/roadmap.md`.
+The snapshot is the subject, not the authority. An approval is a single-use authorization: it binds
+the workflow instance and the tenant, it is consumed by one posting operation through an atomic
+compare-and-set, and it is revalidated inside the submit activity rather than trusted from the
+workflow. A Temporal signal carries only a pointer to a recorded decision, because a signal does not
+authenticate anybody.
+
+What the record still does not prove is *who* approved it: there is no identity provider, so the
+production verifier refuses every assertion and posting is disabled until one exists. That gap is
+stated in `docs/security/authorization-model.md` and is Phase 3 item 1 in `docs/roadmap.md`.
+
+**What mocks do not establish.** The regression matrix in `tests/security/test_posting_authorization.py`
+proves the platform's own controls against a fake Site. It says nothing about how a real ERPNext
+deployment enforces roles, User Permissions or document permissions, and nothing here has ever
+submitted a document to a real Site.
 
 **T5, prompt injection.** A supplier invoice is attacker-controlled text. The agent reads it. The
 agent cannot post, cannot set amounts, and cannot change a supplier's bank details. Where a document

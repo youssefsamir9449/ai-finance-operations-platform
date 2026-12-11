@@ -118,3 +118,16 @@ for a multi-customer launch as it stands.
 
 The same three items appear in `docs/roadmap.md` as gate conditions, so they cannot be lost in a
 design note.
+
+## The approval envelope
+
+Isolation does not stop at the Site binding. An approval binds the customer, Site, legal entity,
+Company, process, workflow instance and document subject, and the submission boundary compares all of
+them again before ERPNext is called. Two customers with byte-identical invoice data therefore hold
+different authorizations, and an approval from one cannot submit in the other: the mapping, the gateway
+scope and the approval envelope each refuse it independently.
+
+The posting claim adds the last piece: an approval authorizes exactly one posting operation. A second
+attempt, a replayed signal or a concurrent worker cannot reuse it, and an idempotent retry of the same
+operation can. In-memory approval storage is test-only; production needs a durable store before posting
+is enabled at all.

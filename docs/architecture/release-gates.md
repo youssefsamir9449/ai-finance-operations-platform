@@ -24,6 +24,8 @@ against a real external system.
 | A9 | Data location documented for every in-scope system for that customer | design-only (inventory defined in ADR-0013) |
 | A10 | **Service-by-service regional availability assessment for the actual first deployment target**, completed before a provider and region are committed to and before any infrastructure commitment to a customer | design-only |
 | A11 | **Qualified legal review completed** before any customer-facing contractual commitment about residency, localisation, cross-border transfer, retention or deletion | design-only; not started |
+| A12 | **Durable approval persistence**: approvals and posting claims survive restart and coordinate across workers, with compare-and-set transitions | design-only (in-memory store only, marked non-durable) |
+| A13 | **Authenticated approver identity**: a configured identity provider resolves assertions into principal claims; the platform verifier refuses everything until then | design-only (verifier protocol exists, no provider) |
 
 ### Gate A10 — what the availability assessment must contain
 
@@ -113,6 +115,7 @@ never opens before reconciliation works**, and never merely because an ERPNext r
 | C7 | Read-back and expected-ledger-effect verification are tested end to end | design-only |
 | C8 | Security tests prove posting permission cannot bypass the authorization policy | design-only |
 | C9 | The grace-window behaviour is tested: delayed visibility is not reported as missing | design-only |
+| C10 | Approvals are single-use authorizations, revalidated at the submission boundary, with replay and concurrency protection verified against a real Site | mock-tested only |
 
 ## Gate D — Break-glass readiness
 
@@ -150,3 +153,7 @@ residency policy and legal position.
    one the platform created and a named human approved against its exact payload.
 3. **Provider selection is never a prerequisite for portability.** The abstraction comes first.
 4. **A gate that cannot be evidenced stays open** and is reported as open, not as "in progress".
+5. **Customer Posting Authority stays disabled** until reconciliation works and Gate C closes. The
+   platform's own posting path is narrower: it can only submit a document the platform created and a
+   human approved against its exact payload, and it is disabled in this repository because the durable
+   approval store (A12) and the identity provider (A13) do not exist.

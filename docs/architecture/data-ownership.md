@@ -22,7 +22,7 @@ reference preserved.
 | Agency accounting records | The agency's own ERPNext Site | same as above | The agency is a customer of its own platform |
 | Original documents | Object storage | object key, SHA-256, size, MIME type, uploader, retention class | Bytes live in object storage, metadata here |
 | Derived extraction artifacts | Object storage + Docling output | object key, SHA-256 of source, Docling version, page/table counts | Marked derived |
-| Financial approval decisions and payload snapshots | This platform | immutable snapshot, payload hash, approver, timestamp, decision | The one financial record this platform owns |
+| Financial approval decisions, payload snapshots and posting claims | This platform | immutable envelope (customer, process, workflow, Site, entity, Company, doctype, subject), canonical snapshot and version, payload hash, authenticated approver and authorization context, decision, timestamps, single-use posting claim, lifecycle state | The one financial record this platform owns |
 | Evidence and audit correlation | This platform (metadata) + ERPNext (accounting) | evidence chain records, correlation ids, read-back results | Append-only, hash-linked |
 | Expected accounting effect | This platform | a per-posting expectation derived from the approved payload, stored with the approval snapshot | An expectation, never a balance and never a ledger (ADR-0011) |
 | Reconciliation results and discrepancy records | This platform | per-posting state, comparison, observation source, resolution | Immutable; the accounting records themselves stay in ERPNext |

@@ -139,3 +139,12 @@ Before any customer can create or submit in their own Site, all of the following
 - Press stays internal, unchanged (ADR-0008). This ADR does not reinterpret it.
 - The platform's competitive value shifts slightly: it is not hiding the ERP, it is making the ERP
   safe to operate with agents in the loop.
+
+## Addendum (2026-12-11): the platform's own posting path
+
+This ADR governs what a customer may do inside their own Site. The platform's posting path is separate
+and narrower: a service account submits only a document the platform created, carrying an approval
+that names that customer, that Site, that legal entity, that Company and that exact canonical payload,
+claimed for one posting operation and revalidated at the submission boundary. That path does not grant
+a customer any ERPNext permission, and it stays disabled in this repository because durable approval
+storage and an identity provider do not exist yet.

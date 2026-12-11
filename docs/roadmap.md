@@ -65,6 +65,10 @@ Exit criteria: a real submitted Purchase Invoice with balanced GL entries, submi
 recorded approval, verified by read-back, with an evidence chain that a second person can follow end
 to end. The service account holds the only submit credential in that Site; no human does.
 
+Prerequisites for that exit, and the reason posting is disabled in this repository today: a durable
+approval store (Gate A12) and an authenticated approver identity (Gate A13). The code enforces both by
+refusing to post without them.
+
 ## Phase 1b — Customer direct access (pre-launch requirements, not implementation)
 
 ADR-0010 makes the customer's own ERPNext Site a product surface. None of this exists yet; every
@@ -106,9 +110,12 @@ failing a rule and stopping before any ERPNext write.
 
 Goal: a human approves the exact payload, and nothing else can submit.
 
-1. Platform identity for the approver (SSO or the owner's identity provider).
-2. HTTP approval surface: payload view, validation report, agent flags, explicit decision.
-3. Approval record persisted with payload hash; separation of duties enforced server-side.
+1. Platform identity for the approver (SSO or the owner's identity provider), resolved by the verifier
+   that `security/identity.py` already expects.
+2. HTTP approval surface: payload view, validation report, agent flags, explicit decision, submitted
+   through the authenticated command that records the decision.
+3. Durable approval persistence with compare-and-set transitions (Gate A12), replacing the in-memory
+   store; the single-use claim and lifecycle already exist in the domain.
 4. Invalidation on material change, with a test that changes one field after approval.
 
 Exit criteria: an approval recorded against a hash, and a submit refused when the hash changes.

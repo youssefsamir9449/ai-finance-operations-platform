@@ -25,3 +25,15 @@ satisfied by a different payload than the one the approver saw.
 - Changing any material field after approval invalidates the approval; a new approval is required.
 - Approval records are immutable and versioned by supersession.
 - Tests must assert hash stability across serialization orderings.
+
+## Addendum (2026-12-11): the snapshot is an envelope, and it is consumed once
+
+The decision above stands: the approval's subject is a canonical snapshot, not a document id. Two
+things were added to make it an authorization rather than a fingerprint.
+
+The snapshot is now a versioned envelope: tenant (customer, Site, legal entity, Company) and process
+(process, workflow instance, doctype, subject) around the financial content, so identical invoice data
+in two customers can never share an authorization. And the approval is single-use: it is claimed by one
+posting operation through a compare-and-set transition, revalidated inside the submit activity, and
+reduced to a pointer when it travels through a Temporal signal. A hash on its own is a comparison, not
+a credential.

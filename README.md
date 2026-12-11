@@ -76,12 +76,14 @@ state of every piece. Anything not listed as implemented has no runtime behaviou
 | Structured JSON logging with correlation ids and secret redaction | implemented, unit tested |
 | `/healthz`, `/readyz`, `/version` endpoints | implemented, tested |
 | Decimal money type, deterministic AP validation rules | implemented, unit tested |
-| Approval gate: explicit approve/reject, canonical payload snapshot, Site/entity binding, separation of duties | implemented, tested against mocks |
+| Approval lifecycle: single-use authorization, compare-and-set transitions, canonical tenant-bound snapshot, explicit approve/reject | implemented, tested against mocks |
+| Authenticated approver identity | verifier protocol implemented; **no identity provider, so no approval can be recorded in a deployment** |
+| Durable approval storage | **not implemented**: in-memory store only, marked non-durable, and a deployed worker refuses to post on it |
 | Actor authorization: least-privilege role baselines, grant ceiling, customer and legal-entity scope | implemented, unit tested |
 | Integration gateway: actor/customer/Site/entity/operation/credential validation before any adapter call | implemented, unit tested |
 | Adapter contracts for Fuorix, Euron, ERPNext, Frappe Press, Docling, OpenBao | implemented as typed HTTP clients, tested against mocked transports only |
 | Temporal workflow and activities for the AP invoice process | implemented, exercised against a mocked activity layer; not run against a live Temporal cluster in CI |
-| Submit recovery: read-back after every outcome, one controlled retry, ambiguous state reported as ambiguous | implemented, tested against mocks |
+| Submit boundary: gateway scope check, boundary revalidation, atomic single-use claim, then read-back after every outcome | implemented, tested against mocks |
 | Document normalisation with per-field evidence and a typed extraction boundary | implemented, unit tested; **not calibrated on a real PDF** |
 | Live connections to Fuorix, Euron, ERPNext, Press, Docling, OpenBao | **not configured, never executed** |
 | Postgres schema, row-level security, evidence persistence | designed in docs, **not implemented** |

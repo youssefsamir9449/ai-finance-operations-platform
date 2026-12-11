@@ -27,8 +27,10 @@ read; it does not mean it was exercised.
    tell them apart. The platform's approval authority is only authoritative for transactions that go
    through the platform; anything a human posts directly is outside it until reconciliation exists.
    The platform's own service account is the only submit credential the platform controls, and it
-   submits only documents the platform created and a human approved (Phase 1). A human holding submit
-   rights is the case this row is about, and that is what Gate C withholds.
+   submits only documents the platform created and a human approved against an exact canonical payload,
+   claimed for one posting operation and revalidated at the submission boundary (Phase 1). A human
+   holding submit rights is the case this row is about, and that is what Gate C withholds. None of this
+   is verified against a real Site: it is mock-level evidence about platform controls.
 2. **Company restriction is opt-in per doctype.** `User Permission` with `apply_to_all_doctypes` and
    strict mode must be configured deliberately; a new DocType added later can widen visibility
    silently.

@@ -53,12 +53,41 @@ Two separations are structural, not policy:
 Approval additionally requires `ActorKind.HUMAN` and requires the approver to differ from the
 preparer, enforced in `domain/approvals.py` rather than only in this table.
 
-**What is not built yet.** The approver is recorded as an actor identifier and a name. There is no
-platform identity provider behind it, no signed approval, no second factor and no session binding, so
-the approver field is *asserted* by whatever calls the approval API, not authenticated. Anyone who can
-reach the approval endpoint could record an approval as any actor id. This is a real gap, not a
-formality: it is Phase 3 item 1 in `docs/roadmap.md`, and until it closes the approval record proves
-*that a decision was recorded against a payload*, not *who recorded it*.
+## An approval is a single-use authorization, not a credential
+
+`domain/approvals.py` implements the whole lifecycle, and the rules below are enforced there rather
+than in prose:
+
+- **One approval, one transaction.** The envelope binds customer, process, workflow instance, Site,
+  legal entity, Company, doctype, subject, canonical payload hash and canonical version, the preparer
+  and the timestamps. It is immutable after creation. A matching hash alone authorizes nothing: the
+  hash is compared inside a record that also has to belong to this exact submission.
+- **Identity comes from a verifier, never from a signal.** `security/identity.py` turns an
+  authentication assertion into principal claims. The service checks the actor kind, the approval
+  permission, customer and legal-entity scope, the approvable doctype, an amount ceiling, any required
+  role, separation of duties, session freshness and the payload the approver actually reviewed.
+- **A signal is a pointer.** The Temporal signal carries an approval id, a decision and a reference to
+  the recorded decision. The workflow loads the authoritative record and verifies it belongs to that
+  workflow; it never treats the signal as evidence of who decided anything.
+- **The submission boundary revalidates everything.** The submit activity re-reads the document,
+  recomputes the canonical snapshot, re-checks ownership, lifecycle, expiry, the authenticated human
+  decision and the service account's gateway scope, then claims the approval for one posting operation
+  before calling ERPNext. A correct workflow order is not a control if the activity can be reached
+  another way.
+- **Consumption is atomic and replay-safe.** Every transition is a compare-and-set on a versioned
+  record, so two activities cannot consume one approval for different operations. The same operation
+  may reclaim its own claim after an ambiguous result; a different operation or a different document
+  cannot.
+- **Failures are states, not guesses.** Posting outcomes are `posted`, `outcome_unknown` or `failed`.
+  An unreadable read-back is `outcome_unknown`, never success and never failure.
+
+**What is not built yet.** There is no identity provider, so `UnavailableIdentityVerifier` refuses
+every assertion and no approval can be recorded in a deployment. There is no durable approval store:
+`InMemoryApprovalStore` is process-local, loses everything on restart and coordinates nothing across
+processes, and it is marked `durable = False`. The worker composes both, which means a deployed worker
+cannot record an approval and cannot authorize a posting. That is the intended fail-closed state until
+Phase 3 of `docs/roadmap.md` delivers the authenticated approval surface and a Postgres store with
+row-level security.
 
 ## Enforcement points
 
@@ -66,7 +95,9 @@ formality: it is Phase 3 item 1 in `docs/roadmap.md`, and until it closes the ap
 | --- | --- |
 | API entry | Actor identity, permission for the operation, customer binding |
 | Workflow activity | The activity re-derives the `ActorContext` from the instance's stored scope; it does not trust a value passed in the payload |
-| Integration gateway | Customer → Site binding, legal entity, credential selection, operation allowlist for the actor kind |
+| Integration gateway | Customer → Site binding, legal entity, credential selection, operation allowlist for the actor kind; the service account must hold the submit operation for that Site |
+| Approval store | Ownership, lifecycle, expiry, authenticated decision, single-use claim, compare-and-set on every transition |
+| Submit activity | Recomputes the canonical snapshot from the document ERPNext stored and refuses on any difference, before claiming the approval |
 | ERPNext call | Only the per-customer credential for that Site; `company` always explicit |
 | Evidence read | Customer and process-instance scope |
 | Customer browser → ERPNext UI | **Not the platform.** ERPNext's own role permissions, `User Permission` scoping and document permission checks. This is the one path the gateway cannot see |

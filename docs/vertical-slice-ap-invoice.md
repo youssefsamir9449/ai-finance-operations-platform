@@ -18,9 +18,10 @@ of it exists today.
 | Normalisation | `domain/finance_processes/extraction.py`: typed fields with per-field evidence; an uncorroborated required field raises `ExtractionIncomplete` | unit tests |
 | Field mapping and validation | `domain/policies.py` (pure, deterministic) | unit tests, real `Decimal` arithmetic |
 | Bounded agent analysis | `EuronClient.start_agent_run` + schema validation of the result | mocked HTTP transport |
-| Approval | `domain/approvals.py`: explicit approve/reject, bound to a canonical snapshot and to the process, customer, Site and legal entity | unit + contract tests |
+| Approval | `domain/approvals.py`: single-use authorization with a compare-and-set lifecycle, bound to customer, process, workflow instance, Site, legal entity, Company and a canonical snapshot | unit + contract + security tests |
+| Approver identity | `security/identity.py`: verifier protocol, refusing production verifier, explicit test verifier | unit + security tests; **no provider exists** |
 | Draft creation | `ErpNextClient.create_draft` | mocked HTTP transport |
-| Submit after approval | `ErpNextClient.submit` with a pre-submit snapshot recheck and a read-back after every outcome | mocked HTTP transport |
+| Submit after approval | `submit_document`: gateway scope check, boundary revalidation, atomic claim, `ErpNextClient.submit`, read-back after every outcome | mocked HTTP transport |
 | Read-back verification | `ErpNextClient.verify_posted` (docstatus + GL entries) | mocked HTTP transport |
 | Evidence | `domain/evidence.py` hash-linked chain | unit + contract tests |
 | Orchestration | `temporal/workflows/ap_invoice.py` | not executed against a Temporal server |
@@ -95,8 +96,13 @@ receive_document ──▶ extract_document ──▶ normalise_invoice ──�
   boundary: extraction returns text and structure, normalisation corroborates declared fields against
   that text, and nothing has been calibrated on a real PDF.
 - That the workflow runs. It has never been scheduled.
-- That the approver is authenticated. The approval records an actor id that the caller asserts; there
-  is no identity provider behind it yet (see `docs/security/authorization-model.md`).
+- That the approver is authenticated in production. The mechanism exists and is enforced, but there is
+  no identity provider: the production verifier refuses every assertion, so no approval can be recorded
+  in a deployment (see `docs/security/authorization-model.md`).
+- That approvals are durable. The only store is in-memory, marked non-durable, and a deployed worker
+  refuses to post on it.
+- That a real ERPNext Site enforces anything the way the fake does. The matrix proves platform
+  controls; it says nothing about a real deployment.
 - That reconciliation exists. It does not, and nothing here would notice a posting made outside the
   platform.
 

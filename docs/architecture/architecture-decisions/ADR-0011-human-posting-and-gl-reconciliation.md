@@ -24,6 +24,11 @@ the platform's own code and approval record on every call, so it is a different 
 different gate: it is Phase 1 in `docs/roadmap.md`, and it does not wait for reconciliation.
 Reconciliation remains the precondition for a person holding submit rights in a Site, which is Gate C.
 
+The platform's own path is single-use by construction: an approval names one customer, one Site, one
+legal entity, one Company and one canonical payload, it is claimed by exactly one posting operation,
+and the submit activity revalidates all of that before it calls ERPNext. That is what makes it
+reasonable to gate it separately from human posting authority, which no platform control constrains.
+
 ## Decision
 
 ### 1. Access tiers
