@@ -520,7 +520,7 @@ class ErpNextClient(FrappeClient):
                 seen.add(folded)
                 supplied[key] = value
 
-        if route.operation == "list" and set(supplied) == PROBE_PARAMS:
+        if route.operation == "list" and (set(supplied) == PROBE_PARAMS or operation == f"probe {route.doctype}"):
             route = ErpRoute("probe", route.doctype)
             label = f"probe {route.doctype}"
             self._check_probe_shape(supplied, label)
