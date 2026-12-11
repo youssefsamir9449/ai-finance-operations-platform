@@ -305,6 +305,41 @@ def test_a_raw_list_cannot_skip_the_company_filter():
     assert fake.requests == []
 
 
+def test_a_raw_request_from_another_thread_cannot_ride_a_scoped_call():
+    """The scope is per thread: one thread's typed read must not open the raw path for another."""
+    import threading
+
+    fake = site()
+    inside = threading.Event()
+    release = threading.Event()
+
+    def slow(_request):  # type: ignore[no-untyped-def]
+        inside.set()
+        release.wait(5)
+        return _json_response({"data": []})
+
+    fake.overrides[f"/api/resource/{QUOTATION}"] = slow
+    bound = transport(fake)
+    errors: list[BaseException] = []
+
+    def read() -> None:
+        try:
+            bound.find_documents(QUOTATION, [])
+        except BaseException as exc:  # noqa: BLE001 - reported below
+            errors.append(exc)
+
+    thread = threading.Thread(target=read)
+    thread.start()
+    assert inside.wait(5)
+    try:
+        with pytest.raises(AgencyRequestRefused):
+            bound.request("GET", f"/api/resource/{QUOTATION}")
+    finally:
+        release.set()
+        thread.join()
+    assert errors == []
+
+
 def test_the_readiness_probe_still_works_on_an_agency_doctype():
     fake = site()
     assert transport(fake).doctype_available(QUOTATION) is True

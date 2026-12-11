@@ -27,6 +27,7 @@ when missing, never invented.
 
 from __future__ import annotations
 
+import threading
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
@@ -116,19 +117,22 @@ class AgencySiteTransport(FrappeClient):
     COMPANY_SCOPED_DOCTYPES = AGENCY_COMPANY_SCOPED_DOCTYPES
 
     def __init__(self, *args: Any, **kw: Any) -> None:
-        #: How deep we are inside one of this transport's own validated methods. `request()` refuses
-        #: a call that is not inside one, so the typed methods are the only way to send anything.
-        self._scoped_depth = 0
+        #: How deep *this thread* is inside one of the transport's own validated methods. `request()`
+        #: refuses a call that is not inside one, so those methods are the only way to send anything.
+        #: It is thread-local on purpose: a shared counter would let one thread's typed read open the
+        #: raw path for another thread's direct call.
+        self._scope = threading.local()
         super().__init__(*args, **kw)
 
     @contextmanager
-    def _scoped(self, operation: str):  # type: ignore[no-untyped-def]
+    def _scoped_call(self, operation: str):  # type: ignore[no-untyped-def]
         """Mark a call as coming from a method that has already enforced DocType and Company."""
-        self._scoped_depth += 1
+        depth = getattr(self._scope, "depth", 0)
+        self._scope.depth = depth + 1
         try:
             yield
         finally:
-            self._scoped_depth -= 1
+            self._scope.depth = depth
 
     @property
     def company(self) -> str:
@@ -211,7 +215,7 @@ class AgencySiteTransport(FrappeClient):
                 f"{method} {path}",
                 "this transport only reaches the agency DocTypes it is composed for",
             )
-        if self._scoped_depth == 0:
+        if getattr(self._scope, "depth", 0) == 0:
             raise AgencyRequestRefused(
                 f"{method} {path}",
                 "the agency transport has no raw request path: reads and writes go through its own "
@@ -222,7 +226,7 @@ class AgencySiteTransport(FrappeClient):
     # -- reads ------------------------------------------------------------
     def get_document(self, doctype: str, name: str) -> dict[str, Any]:
         self._check_doctype(doctype, f"get {doctype}")
-        with self._scoped(f"get {doctype}"):
+        with self._scoped_call(f"get {doctype}"):
             document = super().get_document(doctype, name)
         self._check_record_company(doctype, document, f"get {doctype}")
         return document
@@ -237,7 +241,7 @@ class AgencySiteTransport(FrappeClient):
                 # The field is fetched so the answer can be attributed, and removed again below, so
                 # a caller that did not ask for it does not receive it.
                 requested_fields = [*requested_fields, "company"]
-        with self._scoped(f"list {doctype}"):
+        with self._scoped_call(f"list {doctype}"):
             rows = super().find_documents(
                 doctype, scoped_filters, fields=requested_fields, **kw
             )
@@ -253,7 +257,7 @@ class AgencySiteTransport(FrappeClient):
         scoped = list(filters or [])
         if doctype in self.COMPANY_SCOPED_DOCTYPES:
             scoped = self._scoped_filters(scoped, f"count {doctype}")
-        with self._scoped(f"count {doctype}"):
+        with self._scoped_call(f"count {doctype}"):
             return super().count_documents(doctype, scoped)
 
     def _scoped_filters(self, filters, operation: str):  # type: ignore[no-untyped-def]
@@ -304,13 +308,13 @@ class AgencySiteTransport(FrappeClient):
     def create_document(self, doctype: str, document) -> dict[str, Any]:  # type: ignore[no-untyped-def]
         self._check_doctype(doctype, f"create {doctype}")
         self._check_company(doctype, document, f"create {doctype}")
-        with self._scoped(f"create {doctype}"):
+        with self._scoped_call(f"create {doctype}"):
             return super().create_document(doctype, document)
 
     def update_document(self, doctype: str, name: str, document) -> dict[str, Any]:  # type: ignore[no-untyped-def]
         self._check_doctype(doctype, f"update {doctype}")
         self._check_company(doctype, document, f"update {doctype}")
-        with self._scoped(f"update {doctype}"):
+        with self._scoped_call(f"update {doctype}"):
             return super().update_document(doctype, name, document)
 
     def doctype_available(self, doctype: str) -> bool:
@@ -320,7 +324,7 @@ class AgencySiteTransport(FrappeClient):
         is wrapped in the same scope as the typed reads so that it is the only other way to send.
         """
         self._check_doctype(doctype, f"probe {doctype}")
-        with self._scoped(f"probe {doctype}"):
+        with self._scoped_call(f"probe {doctype}"):
             return super().doctype_available(doctype)
 
 
