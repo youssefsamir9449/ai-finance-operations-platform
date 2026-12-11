@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from finance_platform.domain.integration_mappings import ClientRegistry
+from finance_platform.domain.integration_mappings import ClientRegistry, LegalEntity
 from finance_platform.security.context import (
     ActorContext,
     AuthorizationError,
@@ -47,6 +47,25 @@ class IntegrationGateway:
     def revoke_scope(self, run_id: str) -> None:
         self._scopes.pop(run_id, None)
 
+    def resolve_legal_entity(
+        self,
+        *,
+        customer_id: str,
+        site: str,
+        legal_entity: str,
+        credential_ref: str,
+        site_base_url: str = "",
+    ) -> LegalEntity:
+        """Return the authoritative Company mapping, never a caller-supplied Company string."""
+        record = self._registry.get(customer_id)
+        if record.site.site_name != site:
+            raise ScopeViolation("the Site does not belong to this customer")
+        if record.site.secret_path != credential_ref:
+            raise ScopeViolation("the credential reference is not this customer's")
+        if site_base_url and record.site.base_url.rstrip("/") != site_base_url.rstrip("/"):
+            raise ScopeViolation("the Site URL does not match this customer's registry binding")
+        return record.site.resolve_entity(legal_entity)
+
     def authorize(self, request: GatewayRequest) -> ToolScope:
         scope = self._scopes.get(request.run_id)
         if scope is None:
@@ -76,13 +95,13 @@ class IntegrationGateway:
             legal_entity=request.legal_entity,
         )
 
-        # The Site and credential must come from the customer's own binding, never from the caller.
-        record = self._registry.get(request.customer_id)
-        if record.site.site_name != request.site:
-            raise ScopeViolation("the Site does not belong to this customer")
-        record.site.resolve_entity(request.legal_entity)
-        if record.site.secret_path != request.credential_ref:
-            raise ScopeViolation("the credential reference is not this customer's")
+        # Resolve the legal entity against the same registry used to authorize this operation.
+        self.resolve_legal_entity(
+            customer_id=request.customer_id,
+            site=request.site,
+            legal_entity=request.legal_entity,
+            credential_ref=request.credential_ref,
+        )
         return scope
 
 
