@@ -384,4 +384,26 @@ retain their existing generic operation mapping.
 
 The allowlist is a platform-side request guard, not a claim about the ERPNext API user's roles or
 Site-side User Permissions. Real Site verification and the staging-dependent controls remain open.
+### Draft-only Purchase Invoice lifecycle
+
+The customer Purchase Invoice create/update policy is Draft-only. The request boundary rejects a
+caller-supplied docstatus key anywhere in the document payload, including child-table rows. This
+includes docstatus: 0: callers cannot select or change the lifecycle field through generic
+draft-write authority.
+
+Create and update responses must explicitly return integer docstatus == 0. Update also reads the
+current document before PUT and refuses unless identity, immutable Company and exact integer Draft
+status are established. It validates those same identity, Company and Draft conditions on the
+response. Boolean values are not accepted as integers for this check.
+
+Only the separate submit operation may request a Draft-to-Submitted transition, and it retains
+submit authority plus the Site-read ownership check. Frappe v15/v16 REST v1 create/update handlers
+feed request data into document insert/save; Frappe v15 REST v2 exposes the corresponding
+document create/update operations. Frappe's own lifecycle code recognises Draft-to-Submitted
+transitions and checks Site Submit permission. The platform does not rely on that permission to
+protect WRITE-only callers.
+
+These controls do not replace Site roles or User Permissions. The ownership read before PUT is not
+atomic with the subsequent write, and no real Site has been tested; the TOCTOU limitation, Gate A18
+and the other staging gates remain open.
 

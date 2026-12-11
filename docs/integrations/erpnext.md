@@ -602,3 +602,46 @@ checks, submission semantics, and the typed workflow that needs it. Add the entr
 refusal tests in the same reviewed change. Validate the resulting behavior against a real Site before
 claiming Site permissions or tenant isolation. No such Site verification is established here.
 
+### Draft-only Purchase Invoice writes
+
+The generic customer create and update operations are strictly Draft-only. This is enforced at the
+customer request boundary and is independent of the ERPNext integration user's Site permissions.
+
+- docstatus is a platform-controlled lifecycle field. It is rejected if supplied anywhere in a
+  Purchase Invoice create or update payload, including nested mappings and child-table rows. Even
+  an explicit docstatus: 0 is rejected; callers do not select lifecycle state through generic writes.
+- Create responses must include docstatus as an actual integer equal to 0, as well as the exact
+  bound Company. A missing, boolean, floating-point, string, cancelled, submitted or otherwise
+  malformed status is not accepted as a successfully created Draft.
+- Update first reads the current Purchase Invoice through the same authorized customer client and
+  validates document identity, Company and exact integer docstatus == 0. A submitted, cancelled,
+  missing or malformed status stops before PUT.
+- After PUT, the returned document must again prove the expected identity, Company and exact integer
+  Draft status. HTTP success alone is not proof of a valid Draft update.
+- The dedicated version-specific submit operation remains the only platform route that can request
+  the Draft-to-Submitted transition. It keeps its separate submit authority and document-read
+  ownership verification.
+
+This is a platform-side restriction, not a substitute for ERPNext roles, User Permissions or Site
+network controls. The Frappe v15 and v16 REST v1 implementations pass create request fields into
+frappe.new_doc(...).insert() and update fields into doc.update(...) followed by doc.save().
+Frappe v15's REST v2 exposes the same create and update document operations. Frappe's document
+lifecycle validation recognises a Draft-to-Submitted transition and checks the Site user's Submit
+permission. That server-side permission is not relied on to enforce this platform's WRITE/submit
+separation.
+
+Upstream contract references:
+- [Frappe v15 REST v1 create/update handlers](https://github.com/frappe/frappe/blob/version-15/frappe/api/v1.py#L40-L59)
+- [Frappe v16 REST v1 create/update handlers](https://github.com/frappe/frappe/blob/version-16/frappe/api/v1.py#L40-L59)
+- [Frappe v15 REST v2 document routes](https://github.com/frappe/frappe/blob/version-15/frappe/api/v2.py)
+- [Frappe v15 document lifecycle transitions](https://github.com/frappe/frappe/blob/version-15/frappe/model/document.py#L789-L853)
+- [Frappe v16 document lifecycle transitions](https://github.com/frappe/frappe/blob/version-16/frappe/model/document.py#L1005-L1068)
+- [Frappe REST API documentation](https://docs.frappe.io/framework/user/en/guides/integration/rest_api)
+
+The update ownership read and subsequent PUT are separate requests, not an atomic transaction from
+the platform's perspective. A concurrent Site-side change remains a TOCTOU risk and must be closed
+by Site-side permissions and deployment controls. If a Site-side hook or customization returns a
+non-Draft response after a write, the platform refuses to accept it as a valid Draft; this response
+check is not a rollback mechanism. No real customer Site has been checked, so Gate A18 and the
+staging-dependent verification gates remain open.
+

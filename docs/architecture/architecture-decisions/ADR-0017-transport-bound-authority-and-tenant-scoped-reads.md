@@ -161,4 +161,29 @@ operations, authorities, Company binding, response/ownership validation, and sub
 endpoint availability nor a grant for another DocType is sufficient. Unit tests against mocked
 transports do not prove ERPNext Site permissions, User Permissions or production tenant isolation.
 Gate A18 and the staging-dependent gates remain open pending real-Site verification.
+**2f. Purchase Invoice create/update are Draft-only, even if the Site API user can submit.** The
+customer policy uses distinct response-check entries for Draft creation and Draft update. The
+boundary recursively rejects any caller docstatus key in either payload, including child rows and
+even when the caller sets the value to zero. Create must return an explicit integer docstatus == 0
+and the bound Company. Update first reads the current document through the same client, verifies
+identity and Company, and requires the existing status to be exactly integer zero before PUT. The
+PUT response must again prove identity, Company and integer Draft status. Python booleans, floats,
+strings, missing values and nonzero states are not Draft.
+
+This is required because Frappe's v15/v16 REST v1 create handlers pass request fields to
+frappe.new_doc(...).insert(), while update handlers pass fields through doc.update(...) and
+doc.save(). Frappe v15 REST v2 exposes its document create/update routes as well. Frappe's upstream
+Document lifecycle explicitly recognises Draft-to-Submitted as a submit transition and checks Site
+Submit permission. The platform boundary does not treat that Site check as a substitute for
+preventing a generic WRITE operation from selecting lifecycle state. See the upstream
+[Frappe v15 REST v1 handler](https://github.com/frappe/frappe/blob/version-15/frappe/api/v1.py#L40-L59),
+[Frappe v16 REST v1 handler](https://github.com/frappe/frappe/blob/version-16/frappe/api/v1.py#L40-L59),
+[Frappe v15 Document transitions](https://github.com/frappe/frappe/blob/version-15/frappe/model/document.py#L789-L853),
+and [Frappe v16 Document transitions](https://github.com/frappe/frappe/blob/version-16/frappe/model/document.py#L1005-L1068).
+
+The dedicated submit operation remains the only customer-platform route to request submission and
+retains its submit authority and read-before-submit ownership check. The update ownership read and
+PUT are still separate requests, not an atomic platform transaction. Post-response status
+validation is a refusal condition, not a rollback. Site roles, User Permissions, custom hooks,
+TOCTOU controls and staging gates remain unverified pending a real Site.
 

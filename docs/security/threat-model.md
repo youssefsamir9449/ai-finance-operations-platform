@@ -216,4 +216,24 @@ This removes arbitrary DocType reachability at the platform request boundary. It
 or prove the ERPNext Site's own user roles, User Permissions, API permissions or network restrictions.
 No real customer Site has been validated, so Gate A18 and the other staging-dependent gates remain
 open.
+**Draft lifecycle manipulation through generic writes.** Purchase Invoice create/update must not be
+a second submit mechanism. The customer boundary rejects docstatus recursively in every caller
+payload, including nested child-table rows. It requires create and update responses to establish
+integer docstatus == 0; update additionally reads the existing document and refuses before PUT
+unless its current status is exactly integer Draft. This blocks callers with WRITE, READ+WRITE, or
+all platform grants from selecting a Submitted or Cancelled lifecycle state through generic writes.
+Only the dedicated submit route retains the authority to request submission.
+
+The guard is independent of the target Site's permissions. Frappe REST v1 handlers in version-15
+and version-16 pass create/update data into Document insert/save methods; v15 REST v2 exposes
+document create and update endpoints. Frappe's document lifecycle handles Draft-to-Submitted as a
+Submit transition and checks the Site user's Submit permission. That server-side check is not a
+substitute for the platform's restriction. References are in the [Frappe v15 REST handlers](https://github.com/frappe/frappe/blob/version-15/frappe/api/v1.py#L40-L59),
+[Frappe v16 REST handlers](https://github.com/frappe/frappe/blob/version-16/frappe/api/v1.py#L40-L59),
+and [document lifecycle code](https://github.com/frappe/frappe/blob/version-16/frappe/model/document.py#L1005-L1068).
+
+The post-write response check rejects any result that does not prove Draft, but cannot roll back a
+write that a custom Site hook might already have changed. The pre-update ownership read and PUT are
+not atomic. Real-Site permissions, custom hooks and the TOCTOU window remain staging verification
+items; Gate A18 and the other open gates are not closed by mocked tests.
 
