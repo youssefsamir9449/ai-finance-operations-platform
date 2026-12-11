@@ -185,16 +185,21 @@ class FakeErpNextSite:
             return httpx.Response(200, json={"data": document})
         if path == "/api/resource/Purchase Invoice" and method == "GET":
             filters = json.loads(request.url.params.get("filters", "[]"))
+            raw_fields = request.url.params.get("fields")
+            # Frappe get_list defaults to the name column only. Do not make a list result
+            # look like a full document or invent Company/docstatus values for a stored row.
+            fields = json.loads(raw_fields) if raw_fields else ["name"]
             rows = []
             for name, stored in self.documents.items():
                 document = dict(stored)
                 document.setdefault("name", name)
-                document.setdefault("doctype", "Purchase Invoice")
-                document.setdefault("company", self.company)
                 if self.omit_company_on_reads:
                     document.pop("company", None)
                 if self._matches(document, filters):
-                    rows.append({"docstatus": document.get("docstatus", 0), **document})
+                    if "*" in fields:
+                        rows.append(document)
+                    else:
+                        rows.append({field: document[field] for field in fields if field in document})
             return httpx.Response(200, json={"data": rows})
         if path == "/api/method/finance_platform.api.get_company_gl_precision":
             self.precision_requests.append(dict(request.url.params))
@@ -225,7 +230,8 @@ class FakeErpNextSite:
             return httpx.Response(200, json={"data": count})
         if path == "/api/resource/GL Entry":
             filters = json.loads(request.url.params.get("filters", "[]"))
-            fields = json.loads(request.url.params.get("fields") or "[]")
+            raw_fields = request.url.params.get("fields")
+            fields = json.loads(raw_fields) if raw_fields else ["name"]
             limit = int(request.url.params.get("limit_page_length", 20))
             start_at = int(request.url.params.get("limit_start", 0))
             if self.gl_page_cap is not None:
@@ -234,9 +240,11 @@ class FakeErpNextSite:
                 {"filters": filters, "fields": fields, "limit": limit, "start": start_at}
             )
             page = self._matching_gl_rows(filters)[start_at : start_at + limit]
-            if fields:
-                # A real Site returns exactly the columns that were asked for, and nothing else.
-                page = [{name: row.get(name) for name in fields} for row in page]
+            if "*" in fields:
+                page = [dict(row) for row in page]
+            else:
+                # Match Frappe's projection: only asked-for fields that the stored row actually has.
+                page = [{field: row[field] for field in fields if field in row} for row in page]
             return httpx.Response(200, json={"data": page})
         if path.startswith("/api/v2/document/") and path.endswith("/method/submit"):
             parts = path.split("/")
