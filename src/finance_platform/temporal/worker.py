@@ -66,13 +66,26 @@ def build_activities(
         kv_mount=settings.openbao.kv_mount,
         timeout=settings.openbao.timeout_seconds,
     )
-    euron = EuronClient(
-        settings.euron.base_url or "",
-        api_key=settings.euron.api_key or "",
-        project_id=settings.euron.project_id or "",
-        timeout=settings.euron.timeout_seconds,
-        retry_policy=RetryPolicy(max_attempts=3),
-    )
+    def euron_for(customer_id: str) -> tuple[EuronClient, str]:
+        """One Euron client per customer, bound to that customer's own project and agent.
+
+        There is no shared default project: the customer's binding is the only source of both the
+        project and the agent id, so an activity cannot accidentally act in another customer's
+        project by falling back to a global setting.
+        """
+        record = registry.get(customer_id)
+        if not record.euron.agent_ids:
+            raise ConfigurationError(f"customer {customer_id} has no provisioned Euron agent")
+        return (
+            EuronClient(
+                settings.euron.base_url or "",
+                api_key=settings.euron.api_key or "",
+                project_id=record.euron.project_id,
+                timeout=settings.euron.timeout_seconds,
+                retry_policy=RetryPolicy(max_attempts=3),
+            ),
+            record.euron.agent_ids[0],
+        )
 
     def erpnext_for(binding) -> ErpNextClient:  # type: ignore[no-untyped-def]
         secret = openbao.read_kv(binding.secret_path)
@@ -84,10 +97,11 @@ def build_activities(
             timeout=settings.erpnext.timeout_seconds,
         )
 
+    registry = registry or InMemoryClientRegistry()
     return APInvoiceActivities(
-        registry=registry or InMemoryClientRegistry(),
+        registry=registry,
         extractor=extractor or _unconfigured_extractor(),
-        euron=euron,
+        euron_factory=euron_for,
         erpnext_factory=erpnext_for,
         approvals=ApprovalGate(),
         store=store or UnconfiguredStore(),
