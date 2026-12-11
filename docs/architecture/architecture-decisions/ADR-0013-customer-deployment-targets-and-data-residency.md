@@ -71,14 +71,42 @@ the strength of it.
 | Google Cloud | No | The locations page lists no Egypt region; the nearest listed regions in the published set are in the Gulf | https://cloud.google.com/about/locations |
 | Oracle Cloud | Not checked | — | — |
 
-**Service-level availability is not verified for any candidate.** Whether the specific services a
+**Service-level availability is not verified for any candidate**, and the assessment of it is a
+**Gate A** condition (A10 in `docs/architecture/release-gates.md`) for the first customer's target, not a
+Gate E expansion question. Whether the specific services a
 managed ERPNext deployment needs exist in `AF-Cairo` — compute, block storage, object storage, VPC and
 load balancing, KMS, backup/vault, and the monitoring needed for OpenTelemetry — must be checked
-service by service against vendor documentation before a provider is selected. One verified data point
-that illustrates why: Huawei's Cloud Connect "Supported Regions" document lists `AF-Johannesburg` for
-Southern Africa and does not list Cairo, which is a statement about *that service*, not about the
-region. A missing service in the candidate region is an architectural consequence to document, not a
-reason to silently move a customer's data to another geography.
+service by service against vendor documentation before a provider is selected. A missing service in the
+candidate region is an architectural consequence to document, not a reason to silently move a
+customer's data to another geography. The assessment itself is a Gate A condition, not an expansion
+question (see below).
+
+### Cloud Connect in Cairo: what the two tables actually say
+
+Huawei's Cloud Connect "Supported Regions" page
+(https://support.huaweicloud.com/intl/en-us/productdesc-cc/cc_01_0004.html, page updated 2026-10-28,
+checked **2026-12-11**) carries **two separate tables** covering different things:
+
+| Table | What it covers | Does `AF-Cairo` appear? |
+| --- | --- | --- |
+| Table 1 — *Cloud Connection Region Availability* | Regions where **cloud connections** are available (the Cloud Connect connection itself) | **No** |
+| Table 2 — *Central Network Region Availability* | Regions where **central networks** are available | **Yes** |
+
+What that means, and what it does not:
+
+- It does **not** mean Cloud Connect is unavailable in Cairo. It means the *cloud connection* construct
+  is not listed for Cairo, while the *central network* construct is.
+- It is a statement about **Cloud Connect**, not about Huawei Cloud in Cairo and not about any other
+  Huawei product. Nothing here generalises beyond that service.
+- **For the first deployment, Cloud Connect is not a mandatory dependency.** A single-region Cairo
+  deployment connects its own components with virtual networking inside that region. Cloud Connect
+  matters only for topologies that need a cloud connection — cross-region links, or a link into
+  customer or agency premises.
+- **Architectural consequence:** any future topology that needs a Cloud Connect *connection* in Cairo
+  cannot assume it exists there, and must either be redesigned for a supported region or be the subject
+  of a documented alternative. That is a constraint to evaluate if such a topology is proposed, not a
+  blocker for the first single-region deployment.
+- Huawei Cloud Cairo remains a **candidate only**.
 
 ### 4. Data residency covers the whole data plane
 

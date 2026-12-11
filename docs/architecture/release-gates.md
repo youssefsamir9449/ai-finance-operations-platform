@@ -22,6 +22,61 @@ against a real external system.
 | A7 | No cross-customer access, tested | design-only |
 | A8 | Backup and restore tested for that Site | design-only |
 | A9 | Data location documented for every in-scope system for that customer | design-only (inventory defined in ADR-0013) |
+| A10 | **Service-by-service regional availability assessment for the actual first deployment target**, completed before a provider and region are committed to and before any infrastructure commitment to a customer | design-only |
+| A11 | **Qualified legal review completed** before any customer-facing contractual commitment about residency, localisation, cross-border transfer, retention or deletion | design-only; not started |
+
+### Gate A10 — what the availability assessment must contain
+
+It is not enough to know that a region exists. The assessment covers what **the proposed deployment
+genuinely requires**, and it distinguishes required from optional:
+
+| Category | Required for a first deployment? |
+| --- | --- |
+| Compute | Required |
+| Block storage | Required |
+| Object storage | Required |
+| Virtual networking and VPC | Required |
+| Network security controls (security groups, ACLs, firewall) | Required |
+| Load balancing and ingress | Required |
+| DNS and TLS certificate handling | Required |
+| Key management and encryption | Required |
+| Backup and restore | Required |
+| Disaster recovery capability | Required |
+| Monitoring and observability (metrics, logs, traces for OpenTelemetry export) | Required |
+| Container or orchestration, if the deployment shape needs it | Decide per design, then treat as required |
+| Connectivity between components | Required |
+| Cloud Connect / cross-region or on-premises links | **Optional** — not required for a single-region first deployment |
+| Managed database service, managed queue, CDN, WAF | **Optional** — only if the design adopts them |
+
+For every **required** service the evidence records: provider, region identifier, exact service name,
+availability in that region, limitations and quotas, the official source URL, the date checked, and any
+workaround with its regional and security implications.
+
+**If a required service is unavailable in the chosen region, Gate A stays open** until a reviewed
+alternative is documented — a different region, a different provider, a different architecture, or an
+explicit accepted limitation signed off by the owner. A workaround that moves data to another geography
+is a residency decision (ADR-0013), not an infrastructure detail.
+
+### Gate A11 — legal review
+
+Required before any customer-facing contractual commitment about data residency, localisation,
+cross-border transfer, retention or deletion. The review considers the actual data flows and the
+ADR-0013 inventory: ERPNext Sites and databases, original and derived documents, object storage,
+evidence and audit records, PostgreSQL, Temporal history and payloads, Euron runs and agent logs,
+Docling processing and temporary files, OpenBao and its audit records, backups and DR copies, logs,
+traces and monitoring exports, LLM inference providers, sub-processors, and support and debugging
+access.
+
+It must cover cross-border processing and transfer obligations; whether localisation requirements apply
+to the customer's actual data categories; whether they reach backups, derived artifacts, logs and DR
+copies; retention versus deletion requests; what customer contracts must disclose about processing
+locations and sub-processors; and any approvals, licences or permits counsel identifies.
+
+**This repository gives no legal advice and draws no conclusion about Egyptian law.** No claim is made
+that hosting in Egypt makes anything compliant, that all accounting data is personal data, that the
+rules are the same for every customer or jurisdiction, or that any review has taken place. The review is
+an outstanding pre-contractual requirement, and its outcome is recorded against that customer's
+deployment and data-residency policy.
 
 ## Gate B — Contributor access
 
@@ -64,6 +119,10 @@ opens before reconciliation works**, and never merely because an ERPNext role ex
 | D7 | A recovery path exists for identity-plane failure | design-only |
 
 ## Gate E — Multi-region or on-premises expansion
+
+**Gate A verifies the first target. Gate E verifies each new one.** A region that passed Gate A is not
+thereby approved for the next customer, and a second region needs its own availability assessment,
+residency policy and legal position.
 
 | # | Condition | State |
 | --- | --- | --- |
