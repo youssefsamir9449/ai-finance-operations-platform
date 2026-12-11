@@ -109,14 +109,26 @@ class SqlIdempotencyStore:
             raise IdempotencyStoreUnavailable(f"the claim for {key} was not stored")
         return _record(row), True
 
-    def complete(self, key: str, *, remote_ref: str) -> IdempotencyRecord:
-        return self._update(key, state=OperationState.SUCCEEDED, remote_ref=remote_ref)
+    def complete(self, key: str, *, remote_ref: str) -> IdempotencyRecord | None:
+        return self.transition(
+            key,
+            expected=(OperationState.PENDING, OperationState.UNCERTAIN),
+            state=OperationState.SUCCEEDED,
+            remote_ref=remote_ref,
+        )
 
-    def fail(self, key: str, *, detail: str) -> IdempotencyRecord:
-        return self._update(key, state=OperationState.FAILED, detail=detail)
+    def fail(self, key: str, *, detail: str) -> IdempotencyRecord | None:
+        return self.transition(
+            key, expected=(OperationState.PENDING,), state=OperationState.FAILED, detail=detail
+        )
 
-    def mark_uncertain(self, key: str, *, detail: str) -> IdempotencyRecord:
-        return self._update(key, state=OperationState.UNCERTAIN, detail=detail)
+    def mark_uncertain(self, key: str, *, detail: str) -> IdempotencyRecord | None:
+        return self.transition(
+            key,
+            expected=(OperationState.PENDING,),
+            state=OperationState.UNCERTAIN,
+            detail=detail,
+        )
 
     def get(self, key: str) -> IdempotencyRecord | None:
         connection = self._connect()
@@ -130,29 +142,35 @@ class SqlIdempotencyStore:
             connection.close()
         return _record(row) if row is not None else None
 
-    def _update(
+    def transition(
         self,
         key: str,
         *,
+        expected: tuple[OperationState, ...],
         state: OperationState,
+        detail: str = "",
         remote_ref: str | None = None,
-        detail: str | None = None,
-    ) -> IdempotencyRecord:
+    ) -> IdempotencyRecord | None:
+        """Compare-and-set: the WHERE clause carries the states this attempt is allowed to move from."""
+        if not expected:  # pragma: no cover - the writer always names its expected states
+            raise IdempotencyStoreUnavailable("a transition must name the states it may move from")
+        placeholders = ", ".join("?" for _ in expected)
         assignments = ["state = ?", "updated_at = ?"]
         values: list[object] = [state.value, datetime.now(tz=timezone.utc).isoformat()]
+        if detail:
+            assignments.append("detail = ?")
+            values.append(detail)
         if remote_ref is not None:
             assignments.append("remote_ref = ?")
             values.append(remote_ref)
-        if detail is not None:
-            assignments.append("detail = ?")
-            values.append(detail)
         values.append(key)
+        values.extend(item.value for item in expected)
         connection = self._connect()
         try:
             connection.execute("BEGIN IMMEDIATE")
             cursor = connection.execute(
                 f"UPDATE external_operations SET {', '.join(assignments)} "
-                "WHERE idempotency_key = ?",
+                f"WHERE idempotency_key = ? AND state IN ({placeholders})",
                 tuple(values),
             )
             row = connection.execute(
@@ -160,13 +178,12 @@ class SqlIdempotencyStore:
             ).fetchone()
             connection.execute("COMMIT")
         except sqlite3.Error as exc:
-            raise IdempotencyStoreUnavailable(f"the idempotency record was not updated: {exc}")
+            raise IdempotencyStoreUnavailable(f"the idempotency transition failed: {exc}") from exc
         finally:
             connection.close()
-        if row is None or cursor.rowcount == 0:
-            raise IdempotencyStoreUnavailable(f"no idempotency record for {key}")
+        if cursor.rowcount == 0 or row is None:
+            return None
         return _record(row)
-
 
 def _record(row: sqlite3.Row) -> IdempotencyRecord:
     return IdempotencyRecord(

@@ -69,7 +69,12 @@ reach customer financial data and accounting systems.
 | T40 | Verification assumes two decimals and mis-verifies a zero- or three-decimal Company | Precision re-derived from the Company's own configuration with the pinned precedence, then required to equal the Site's answer; applied to expected and actual amounts; unresolvable or contradictory precision fails closed | implemented at unit level (`tests/unit/test_gl_precision.py`) |
 | T42 | Reading the precision configuration quietly grants System Manager or Administrator to the integration account | The configuration comes from a dedicated Site-side method restricted to a dedicated role; the adapter never reads `System Settings`, `DefaultValue` or `Currency` directly, and no privileged grant is made | contract implemented; the Site extension is not installed (Gate C12) |
 | T43 | A GL count is trusted, so an under- or over-reported set is verified as if complete | The count comes from the v2 route with strict envelope validation, the walk is bounded by it, a probe past the counted range catches an under-report, and the count is re-read afterwards | implemented at unit level (`tests/contracts/test_gl_adapter.py`) |
+| T46 | A direct call to a client's sending method sends a route the authorizer never allowed, because authorization happens only in the typed methods above it | Both agency clients authorize the parsed route's operation inside `request()` itself, so a direct call is decided by the same authority: a deny-all boundary sends nothing, a read grant does not authorize a write and a write grant does not authorize a read | implemented at unit level (`tests/security/test_request_boundary_authorization.py`) |
+| T47 | An update with no `company` in its payload modifies another Company's document, and a response naming another Company is reported as a successful write | Ownership is established through the authorized, Company-checked read before the `PUT`, a document belonging to another Company, naming none or unreadable is refused before it is sent, and the response's Company is validated | implemented at unit level (`tests/security/test_agency_company_scoped_reads.py`); the read-then-write window itself is closed only by Site permissions (A18) and network policy |
+| T48 | A CRM DocType with no declared write policy is writable through an inherited generic write, because a missing allowlist entry reads as "no restriction" | The write policy is default-deny per DocType and per operation and is enforced at the request boundary: a DocType with no entry cannot be written, an operation with no entry cannot be used, and `platform_operation_key` is create-only and DocType-specific | implemented at unit level (`tests/security/test_crm_write_policy.py`) |
 | T41 | An unauthenticated correction surface lets anyone rewrite an extracted field | No correction activity exists; the operation requires a verifier-authenticated principal with the correction permission and a document-bound record | fail-closed by construction; Gate A13 |
+| T44 | The agency transport reads or writes beyond the agency's Company: another Company's document, a list with no Company filter, an `or_filters` parameter, or a call that skips the checks entirely | The boundary is one choke point inside the private client's `request()`: route, DocType, Company filter, parameter allowlist, written Company and returned-record Company are all checked there, so reaching the client directly grants nothing. The public facade exposes no `request` at all | implemented at unit level (`tests/security/test_agency_company_scoped_reads.py`) |
+| T45 | A stale worker overwrites a settled idempotency record: a success becomes a failure or an uncertainty, and the next attempt goes looking for a document that already exists | Every state change is compare-and-set against the states it may move from, in both stores; the writer settles every outcome through those transitions, re-reads on a lost race, and never reports a reference the record does not hold | implemented at unit level (`tests/unit/test_idempotency_cas.py`) |
 
 ## Threat-specific notes
 
@@ -107,6 +112,45 @@ reporting control, not a filter: filters fail open, review does not.
 **T7, duplicate posting.** The dangerous retry is a submit whose response was lost. The workflow
 never retries submit blindly: it reads the document back first. If `docstatus` is 1 the submit
 already happened.
+
+**T45, the stale worker.** The record is what stands between a retry and a duplicate, so a state
+change that does not name the state it moves *from* is the hole: a worker whose create call timed out
+can come back after another worker finished and write `failed` or `uncertain` over `succeeded`, and the
+next attempt then treats a finished operation as unfinished. Every transition is now compare-and-set in
+both stores, and the writer settles every outcome through them. Losing the race is explicit: if the
+record already reached the same success with the same reference, that reference is returned; anything
+else is refused, and a reference this attempt created is never reported unless the record holds it.
+The alternative, reporting it, would hand the next replay a document the record does not own while a
+second document sat on the Site. A failure this attempt saw is still raised to its caller, and the
+record stays with whoever settled it first.
+
+**T48, the policy that only applied when it existed.** An allowlist consulted with `dict.get()` is an
+allowlist only for the entries somebody remembered: every CRM DocType without one - the organizations,
+the contacts, both status tables - was writable through an inherited generic create or update, and the
+create-only idempotency field was granted to anything that reached the write check. The policy is now a
+table of what the platform writes, read as permissions rather than prohibitions: a missing DocType, a
+missing operation and an empty allowlist are all refusals, and the create-only field is named per
+DocType and never on an update. It is enforced where the request is built, so the typed methods, the
+inherited generic methods and a direct call are answered the same way.
+
+**T46 and T47, the boundary at the request.** Two holes shared a shape: a control that lived in the
+typed methods rather than where the request is built. Authorization was one - a direct call to
+`request()` skipped it - and update ownership was the other, because a payload without `company` proves
+nothing about the document on the Site. Both now sit in the sending method: the route's operation is
+authorized there, and a Company-scoped update reads the document through the same checked path first
+and validates the answer afterwards. The read-then-write window is not atomic, and no claim is made
+that it is; what closes it is the Site's own permissions and the network policy, neither of which has
+been verified.
+
+**T44, the agency's reads.** The Company rule started as a write-side check, which left the reads open
+on a Site that holds more than one Company. An earlier fix gated the *path* and required the call to
+come from a typed method, which moved the hole rather than closing it: the gate was a caller-reachable
+context manager, so anyone holding the transport could open it. The boundary is now the client's
+`request()` itself - route, DocType, Company filter, parameter allowlist, written and returned Company -
+and the public transport is a facade with no `request` and no submit at all. What remains is a
+process-level assumption: code that deliberately reaches `HttpAdapter.request` or the `httpx.Client`
+underneath the client can still send a request, so the controls that hold outside the process are the
+Site's own user permissions (Gate A18, unverified) and the network policy in front of the Site.
 
 **T15-T22, direct customer access.** Since ADR-0010, a customer works inside their own ERPNext Site
 with their own account. Those requests never touch the platform, so none of the platform's controls

@@ -132,6 +132,36 @@ has to be installed on the Site, described in
 [the precision extension contract](erpnext-precision-extension.md). Nothing in this repository
 installs it, and precision verification stays unavailable until it exists.
 
+### The agency transport's own surface
+
+The agency Site has a second, narrower client: `AgencySiteTransport`, the transport `AgencyErpNext`
+drives. It is not the generic client with a flag; it is a separate boundary (ADR-0017), and the
+following are refused by the transport itself, before a request is built:
+
+| Refused at the transport | Because |
+| --- | --- |
+| Any DocType outside the agency set (`Customer`, `Quotation`, `Project`, `Task`, `Timesheet`, `Sales Invoice`, `Payment Entry`) | A generic call cannot reach a DocType the agency operations do not use |
+| Any route other than those DocTypes' `/api/resource` routes and their v2 count | The route is parsed, not pattern-matched: an `/api/method/...` RPC, the v1 or v2 submit route, an encoded or traversing path, a `DELETE` and another DocType's route are refused before a request is built |
+| Any query parameter the boundary does not understand | Each route has an allowlist (`filters`, `fields`, `limit_page_length`, `limit_start`, `order_by` for a list; `filters` for a count; none for a single read or a write). A parameter the boundary cannot reason about - `or_filters` above all - is refused rather than forwarded |
+| A Company-scoped create that does not name the agency's own Company | The Company belongs to the transport, not to the caller |
+| A Company-scoped update whose target belongs to another Company, names none, or cannot be read | Ownership is established by reading the document through the same authorized, Company-checked path before the `PUT`; the update's response is validated too. The read is a precondition, not a lock: Frappe offers no conditional update on a field value, so a Company change in between is closed only by Site permissions (A18) and network policy |
+| Any route the bound authority does not grant | The parsed route's operation is authorized inside `request()`, so a direct call is decided by the same authority as a typed one |
+| A read of a Company-scoped record that belongs to another Company, or that names none | The record's Company is checked after the answer arrives, so a Site that ignores the filter cannot hand back a foreign row |
+| A caller Company filter that differs from the agency's, or that would loosen it (`!=`, `like`, `in`, `>`) | The filter is checked rather than trusted |
+| Any submit | `SUBMIT_OPERATION = None`: there is no submit operation to call |
+
+`find_documents` and `count_documents` add the agency Company to the filters themselves. When a caller
+asks for specific fields and does not ask for `company`, the field is fetched for the check and removed
+again, so the caller gets what it asked for and the check still happened. This is the platform refusing
+to be the thing that widens the Site's own permissions, not a replacement for them.
+
+All of it lives at one choke point: the private client's `request()`, which every call passes through.
+`AgencySiteTransport` itself is a facade with no `request` and no submit, so holding it does not give a
+caller a raw path or a window to open; reaching the private client directly gets the same checks, not
+fewer. What no Python-level design can stop is code in the same process that reaches `HttpAdapter.request`
+or the `httpx.Client` underneath it; the controls that hold there are the Site's own permissions
+(Gate A18) and the network policy in front of the Site.
+
 ## Posting verification (the part that matters)
 
 A stored external id is not proof of posting, and a balanced journal is not proof of a correct one.
@@ -328,7 +358,22 @@ Postgres deployment):
 - a stored remote document name, so a replay returns the document the first attempt created even
   after a restart;
 - an `uncertain` state for a create whose response was lost or timed out. An uncertain operation is
-  **not** retried: it is reconciled against the Site, or it blocks until a human reconciles it.
+  **not** retried: it is reconciled against the Site, or it blocks until a human reconciles it;
+- **interrupted claims stay closed.** A record left `pending` by a process that died is not permission
+  to create again when its claim expires. The next attempt reconciles; if reconciliation finds nothing,
+  the record moves to `uncertain` and the write stays blocked, because a lookup that returns nothing is
+  not proof that the Site did not create the document;
+- **compare-and-set on every transition.** `complete`, `fail`, `mark_uncertain` and `transition` all
+  name the states they may move from, in the durable store and in the in-memory one alike, and the
+  writer settles every outcome through them: a success, an adopted document, a permanent failure, a
+  retryable failure and an unknown exception. A stale attempt cannot overwrite a terminal state or
+  invalidate an operation another worker is running;
+- **losing that race is explicit.** The writer re-reads the record. If it already reached the same
+  successful outcome with the same reference, that reference is the answer. Anything else is a refusal
+  (`OperationInProgress`): a reference this attempt produced is never reported unless it is the one the
+  record holds, because reporting it would hand the next replay a document the record does not own
+  while a second document sat on the Site. A failure this attempt saw is still raised, and the record
+  stays with whoever settled it first.
 
 The pre-read by supplier invoice number is still there, but as an *adoption* step inside the record:
 it can recognise a draft that already exists, and it is not what makes the write safe.
@@ -341,6 +386,12 @@ needs the Site to carry the platform's key, which stock ERPNext does not do:
   on the agency DocTypes the platform creates, added by the Site administrator as part of the
   deployment. The adapter checks for it with `supports_field` and only sends it when the Site can
   accept it.
+- **What the field does and does not give.** It gives the platform a way to *look a document up* by
+  its own key, which is what makes reconciliation possible. It is not a database uniqueness guarantee
+  and the platform does not treat it as one: a field exists whether or not it is indexed uniquely, and
+  whether the Site enforces uniqueness under concurrent inserts cannot be established through the REST
+  surface the platform uses. A Site that needs the stronger guarantee must add a unique index as well,
+  and even then the platform keeps its own record as the authority for what it has attempted.
 - **Without that field,** an ambiguous create stays uncertain and is not retried automatically. The
   platform prefers a blocked operation to a duplicate invoice.
 - No claim is made that this field exists on any real Site: none has been inspected.

@@ -123,13 +123,80 @@ Two boundaries exist and are separate objects, not one object with a nullable cu
 | Point | What is checked | State |
 | --- | --- | --- |
 | Every Frappe client call | The platform operation the call performs, against the authorizer the client was composed with. The default authorizer is `DenyAll`, so an adapter built without an authorization dependency refuses before it builds a request | implemented, unit-tested |
+| The transport itself | An authorizer names the endpoint it is valid for (`transport_base_url`), and a client bound to it refuses to talk to any other URL. A bound client cannot be rebound to another authority, and the agency transport accepts only an agency boundary | implemented, unit-tested |
+| The agency transport's surface | A facade over one private client, with no `request`, no submit and no scope to open. The boundary is enforced inside that client's `request()` - the single point every call passes through - so reaching the client directly grants nothing: the route, the DocType, the Company filter, the parameters, the Company on a written document and the Company on every returned record are all checked there. There is no submit operation at all | implemented, unit-tested |
+| The request boundary | Both agency clients authorize the platform operation their parsed route requires inside `request()` itself, so a direct call is decided by the same authority as a typed one: a boundary that grants nothing sends nothing, a read grant does not authorize a write, and a write grant does not authorize a read | implemented, unit-tested |
+| Document reads | The object key is attributed to a customer at read time; another customer's key, a malformed key, a traversing key or bytes that do not match the receipt's digest are refused before extraction | implemented, unit-tested |
 | Workflow activity | The authenticated principal behind the request's assertion, verified by the platform's identity verifier, then that principal's scope minted for this customer, Site and process, then the specific operation | implemented, unit-tested against mocked transports |
 | Integration gateway | Customer → Site binding, legal entity, credential reference, run, operation allowlist for the actor kind, and the actor-operation policy re-checked on every call | implemented, unit-tested |
 | Approval store | Ownership, lifecycle, expiry, authenticated decision, single-use claim, compare-and-set on every transition | implemented, unit-tested (in-memory store only: Gate A12) |
 | Submit activity | The service account's pre-minted posting scope, the approval revalidated at the boundary, the canonical snapshot recomputed from the document ERPNext stored, and a refusal on any difference before the claim | implemented, mocked integration-tested |
-| Agency ERPNext adapter | The Company boundary before any request, the agency operation, and a transport with no submit operation at all | implemented, unit-tested |
+| Agency ERPNext adapter | The Company boundary before any request, the agency operation, and a transport with no submit operation at all. Its reads are Company-scoped: a list or count carries the agency's Company, a caller's Company filter is checked rather than trusted, and a returned record naming another Company is refused | implemented, unit-tested |
 | Evidence and document reads | `evidence.read_document` for the principal that prepares, `erpnext.read_gl` for the principal that reviews | implemented, unit-tested |
 | Customer browser → ERPNext UI | **Not the platform.** ERPNext's own role permissions, `User Permission` scoping and document permission checks. This is the one path the gateway cannot see | out of scope by design |
+
+### Identity of the request and of the object
+
+Two things that used to be conventions are now checks:
+
+* **The request.** `APInvoiceRequest` refuses a document receipt that names a different customer or a
+  different process than the request itself. Two identities in one payload is one too many unless they
+  agree, and the refusal happens when the request is built, before any store read or adapter call.
+* **The object.** `storage.read_document` attributes a document key to a customer from the key itself
+  and refuses anything that is not exactly the shape `document_key` produces: another customer's key,
+  `..`, an empty segment, a backslash, a NUL byte, a leading slash or a different number of segments.
+  The bytes must then hash to the digest recorded on the receipt. Every store implementation goes
+  through that function, so a production store cannot be laxer than the in-memory one.
+
+Evidence chains are keyed by (customer, process), because a process id is not globally unique.
+
+### The agency transport's read side
+
+A write-side Company rule left the read side open: a list with no Company filter returned every
+Company's rows on the agency Site, a single-record read returned whatever the Site held, and a caller
+holding the transport could reach any URL through `request()`. Three things close that, and all three
+are in the transport rather than in the adapter above it:
+
+* **One choke point, not a window.** The object that sends is a private client (`_AgencySiteClient`)
+  whose `request()` decides the route, the DocType, the Company filter, the parameters it will accept,
+  the Company on a written document and the Company on every returned record - before and after the
+  single call to the framework's client. Nothing about that depends on who is calling, on a flag or on
+  a naming convention, so a caller who reaches the client directly gets the same treatment as a typed
+  method: a direct list still carries the Company filter, a direct write for another Company is still
+  refused, and a direct `/api/method/...` RPC is still refused.
+* **The facade names only validated operations.** `AgencySiteTransport` is a facade over that client,
+  and its supported API is the operations the platform needs: there is no `request`, no
+  `submit_document`, no scope-opening context manager and no mutable window on it.
+* **What this cannot do.** In one Python process, code that deliberately reaches into another object's
+  internals - `HttpAdapter.request`, or the underlying `httpx.Client` - can still send a request, and
+  no naming convention changes that. The boundary that holds outside the process is the agency Site
+  credential's own role permissions (Gate A18) and the network policy in front of it; neither is
+  optional, and neither has been verified against a real Site.
+* **The filters.** `find_documents` and `count_documents` add the agency Company themselves. A caller
+  that supplies a Company filter is checked: a different Company, or an operator that would loosen the
+  result (`!=`, `like`, `in`, `>`), is refused rather than merged.
+* **The answer.** Every returned Company-scoped record is checked against the agency's Company, because
+  a filter is a request and the Site's answer is what a caller actually gets. A row naming another
+  Company, or naming none, is refused. When the caller did not ask for the `company` field, it is
+  fetched for the check and removed again.
+
+The tests are `tests/security/test_agency_company_scoped_reads.py`. They are unit tests against a fake
+Site: no real Site has been read, so nothing here establishes what a Site's own permissions do.
+
+### Updates, and the ownership they require
+
+An update payload that omits `company` says nothing about which Company the document on the Site
+belongs to: the field is simply not changed. So a Company-scoped update first establishes ownership
+through the same authorized, Company-checked read path, and refuses a document that belongs to another
+Company, names none, or cannot be read at all - all before the `PUT` is sent. The response is checked
+again, so an update whose answer names another Company, or names none, is refused rather than reported
+as a successful, verified write. An update therefore needs read authority as well as write authority.
+
+This is a precondition check, not a lock. Frappe's REST surface offers no conditional update on a field
+value, so a Company change between that read and the `PUT` is not prevented here. Closing that residual
+needs controls outside this process: the Site's own role permissions (Gate A18, never inspected on a
+real Site) and the network policy in front of it. It is stated here rather than presented as atomicity
+the platform does not have.
 
 ### Call sites reviewed, and the ones that stay outside this boundary
 
@@ -140,7 +207,7 @@ listed here with its reason:
 | --- | --- |
 | `FrappeClient` (generic) | Authorizes every read, write and submit against its own operation map. Default `DenyAll` |
 | `ErpNextClient` (customer Site) | The generic map, plus GL reads. The worker composes it with the customer's own credential; the activity binds the authenticated principal's scope to it |
-| `FrappeCrmClient` | Agency operations only, `SUBMIT_OPERATION = None` |
+| `FrappeCrmClient` | Agency operations only, `SUBMIT_OPERATION = None`, and the same choke point as the agency transport: `request()` authorizes the route's operation, refuses a DocType outside the CRM set, an RPC, a submit route, a traversal and any parameter it does not understand, and applies a default-deny write policy per DocType and per operation, so the generic reads and writes it inherits cannot reach beyond its own records or write a field the platform does not own |
 | `AgencyErpNext` / `AgencySiteTransport` | Agency operations only, Company enforced before any request, no submit path at all |
 | `EuronClient.start_agent_run` | Authorized by the only caller, `analyse_with_agent`, with the customer's own client from the worker factory. The client itself holds no authorizer because there is no second caller; if one is added, it must go through the same activity boundary |
 | `DoclingClient` (via the extractor protocol) | Reached only from `extract_document`, after `evidence.read_document` is authorized for the authenticated principal |

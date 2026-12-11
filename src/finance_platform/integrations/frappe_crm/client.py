@@ -33,7 +33,12 @@ from finance_platform.domain.idempotency import (
     IdempotentWriter,
 )
 from finance_platform.integrations.base import PermanentError
-from finance_platform.integrations.frappe.client import FrappeClient
+from finance_platform.integrations.frappe.client import (
+    ROUTE_PARAMS,
+    FrappeClient,
+    _normalise_url,
+    resource_route,
+)
 from finance_platform.security.authorization import (
     AgencyAuthorizer,
     AgencyContext,
@@ -93,6 +98,48 @@ LEAD_WRITABLE_FIELDS: frozenset[str] = frozenset(
         "lost_notes",
     }
 )
+
+#: The only Deal fields this adapter writes. `ensure_deal` builds exactly these, and the custom
+#: fields the deployment adds for identity and idempotency. A direct write of any other field is
+#: refused at the request boundary, not only in the typed method.
+DEAL_WRITABLE_FIELDS: frozenset[str] = frozenset(
+    {
+        "organization",
+        "status",
+        "lead",
+        "deal_owner",
+        "expected_deal_value",
+        "expected_closure_date",
+        "currency",
+        DEAL_IDENTITY_FIELD,
+    }
+)
+
+#: The write policy, per DocType and per operation: the only fields that operation may carry.
+#:
+#: It is default-deny in both directions. A DocType with no entry here cannot be written at all, and a
+#: DocType with an entry but no key for an operation cannot be written that way. "No policy" is never
+#: read as "no limits": a future CRM DocType, or a new operation on an existing one, is refused until
+#: somebody decides what it may write and says so here.
+#:
+#: The typed operations are the source of this table, not the other way round: `ensure_organization`
+#: sends `organization_name`, `ensure_lead` sends the lead fields, `ensure_deal` sends the deal fields,
+#: and `update_lead` updates the lead fields. There is no typed update for an organization or a deal,
+#: so neither may be updated through this client at all.
+CRM_WRITE_POLICY: dict[str, dict[str, frozenset[str]]] = {
+    CRM_ORGANIZATION: {"create": frozenset({"organization_name"})},
+    CRM_LEAD: {"create": LEAD_WRITABLE_FIELDS, "update": LEAD_WRITABLE_FIELDS},
+    CRM_DEAL: {"create": DEAL_WRITABLE_FIELDS},
+}
+
+#: The fields a create may carry on top of its policy, per DocType: the idempotency key, and only for
+#: the creation flows that actually run through the durable writer. It is not a general permission,
+#: it is never allowed on an update, and a DocType that has no entry gets none.
+CRM_CREATE_ONLY_FIELDS: dict[str, frozenset[str]] = {
+    CRM_ORGANIZATION: frozenset({CRM_OPERATION_KEY_FIELD}),
+    CRM_LEAD: frozenset({CRM_OPERATION_KEY_FIELD}),
+    CRM_DEAL: frozenset({CRM_OPERATION_KEY_FIELD}),
+}
 
 LEAD_FIELDS: tuple[str, ...] = (
     "name",
@@ -198,6 +245,11 @@ class FrappeCrmClient(FrappeClient):
             resolved = DenyAllAuthorizer(
                 "the CRM client was constructed without an agency authorization boundary"
             )
+        if site and _normalise_url(site) != _normalise_url(base_url):
+            raise CrmRequestRefused(
+                "__init__",
+                f"the CRM client talks to {base_url!r} but its authority names {site!r}",
+            )
         super().__init__(
             base_url,
             api_key=api_key,
@@ -207,6 +259,108 @@ class FrappeCrmClient(FrappeClient):
         )
         self._idempotency = idempotency
         self._writer = IdempotentWriter(store=idempotency) if idempotency is not None else None
+
+    #: The DocTypes the CRM operations need. A request for anything else never leaves this client.
+    ALLOWED_DOCTYPES = CRM_REQUIRED_DOCTYPES
+    #: The operation-specific write policy, and the create-only allowance that goes with it.
+    WRITE_POLICY = CRM_WRITE_POLICY
+    CREATE_ONLY_FIELDS = CRM_CREATE_ONLY_FIELDS
+    #: The query parameters each route may carry. A parameter the client cannot reason about - such
+    #: as `or_filters`, which is a filter dialect no check here sees - is refused, not forwarded.
+    ALLOWED_PARAMS = ROUTE_PARAMS
+
+    def request(self, method, path, *, params=None, json=None, **kw):  # type: ignore[no-untyped-def]
+        """Send one request for the agency's CRM, or refuse it.
+
+        The operations above are purpose-specific, but this client inherits generic reads and writes
+        from the Frappe client, so the DocType boundary has to be enforced where the request is sent
+        rather than only in the methods this class happens to define. Only the CRM DocTypes' resource
+        routes and their v2 count exist here: no `/api/method/...` RPC, no submit route, no other
+        DocType, and no parameter this client does not understand.
+        """
+        route = resource_route(method, path)
+        if route is None:
+            raise CrmRequestRefused(
+                f"{method} {path}",
+                "the CRM client reaches only the CRM DocTypes' resource routes and their v2 count: "
+                "no RPC, no submit route, and no other DocType",
+            )
+        doctype = route.doctype
+        operation = f"{route.operation} {doctype}"
+        # Authorization at the boundary: the typed operations authorize too, and this is the same
+        # authority checked again where the request is actually built, so a direct call to this
+        # method is authorized exactly as a typed call is.
+        self.authorize_route(route)
+        if doctype not in self.ALLOWED_DOCTYPES:
+            raise CrmRequestRefused(
+                operation,
+                f"{doctype!r} is not one of the CRM DocTypes this client may touch",
+            )
+        unknown = set(params or {}) - self.ALLOWED_PARAMS[route.operation]
+        if unknown:
+            raise CrmRequestRefused(
+                operation,
+                f"the CRM client does not send {sorted(unknown)}: a parameter it does not understand "
+                "is one it cannot keep inside its own records",
+            )
+        if route.operation in {"create", "update"}:
+            self._check_write_policy(doctype, route.operation, json)
+        return super().request(method, path, params=params, json=json, **kw)
+
+    def ensure_authorizer(self, authorizer, *, allow_same_authority: bool = True) -> None:  # type: ignore[no-untyped-def]
+        """Only an agency boundary may drive the CRM client. `DenyAll` is the unbound state."""
+        if not isinstance(authorizer, (AgencyAuthorizer, DenyAllAuthorizer)):
+            raise CrmRequestRefused(
+                "bind authorizer",
+                "this client belongs to the agency's CRM; a non-agency authorization boundary "
+                "cannot be bound to it",
+            )
+        super().ensure_authorizer(authorizer, allow_same_authority=allow_same_authority)
+
+    def _check_write_policy(self, doctype: str, operation: str, payload: Any) -> None:
+        """The fields this operation may carry on this DocType, or a refusal.
+
+        A missing DocType, a missing operation or an empty allowlist is a refusal, never "no limits":
+        the policy is a list of what the platform writes, not a list of what it must not.
+        """
+        label = f"{operation} {doctype}"
+        policy = self.WRITE_POLICY.get(doctype)
+        if policy is None:
+            raise CrmRequestRefused(
+                label,
+                f"the platform does not write {doctype}: it has no declared write policy, and an "
+                "absent policy is a refusal rather than permission",
+            )
+        allowed = policy.get(operation)
+        if allowed is None:
+            raise CrmRequestRefused(
+                label,
+                f"the platform does not {operation} a {doctype}: only "
+                + ", ".join(sorted(policy))
+                + " is supported on it",
+            )
+        if not allowed:
+            # An empty allowlist is a refusal, not a permission that happens to permit nothing: with
+            # an empty payload it would let a write through, and the create-only allowance below
+            # would make it look non-empty for a payload that carried only that field.
+            raise CrmRequestRefused(
+                label,
+                f"the platform does not {operation} a {doctype}: its {operation} policy allows no "
+                "fields, and an empty allowlist is a refusal rather than permission",
+            )
+        if not isinstance(payload, Mapping):
+            raise CrmRequestRefused(label, "a write must carry an object payload")
+        if operation == "create":
+            # Only a create, and only the fields declared for this DocType: an allowance never
+            # rescues an empty policy, because the empty policy is refused above.
+            allowed = allowed | self.CREATE_ONLY_FIELDS.get(doctype, frozenset())
+        refused = sorted(set(payload) - allowed)
+        if refused:
+            # The typed operations restrict which fields the platform may write (a lead's
+            # `converted`, for one). An inherited generic write would otherwise skip that.
+            raise CrmRequestRefused(
+                label, "the platform may not write " + ", ".join(refused) + f" on a {doctype}"
+            )
 
     # -- helpers ---------------------------------------------------------
     def _writer_or_refuse(self, operation: str) -> IdempotentWriter:

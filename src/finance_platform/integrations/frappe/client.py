@@ -21,8 +21,9 @@ boundary, and a subclass that sets `SUBMIT_OPERATION = None` has no submit path 
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from typing import Any, ClassVar, Mapping, Sequence
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 from pydantic import SecretStr
 
@@ -61,6 +62,76 @@ def _json(value: Any) -> str:
     return json.dumps(value)
 
 
+#: The query parameters each route may carry. A parameter a boundary does not understand is a
+#: parameter it cannot reason about, so the transports that enforce one refuse anything outside it.
+ROUTE_PARAMS: dict[str, frozenset[str]] = {
+    "list": frozenset({"filters", "fields", "limit_page_length", "limit_start", "order_by"}),
+    "count": frozenset({"filters"}),
+    "get": frozenset(),
+    "create": frozenset(),
+    "update": frozenset(),
+}
+
+
+@dataclass(frozen=True)
+class ResourceRoute:
+    """What a Frappe resource path would do: the operation, the DocType, and the document it names."""
+
+    operation: str
+    doctype: str
+    name: str = ""
+
+
+def resource_route(method: str, path: str) -> ResourceRoute | None:
+    """Parse a Frappe resource path, or None if it is not one of the routes below.
+
+    Parsed rather than pattern-matched, because a boundary that reads a path loosely is a boundary
+    that can be walked out of: a percent-encoded segment is decoded first, and only the exact shapes
+    below are recognised. `/api/method/...` RPCs, the submit routes, a traversal and any other path
+    shape return None.
+    """
+    verb = str(method or "").upper()
+    segments = [segment for segment in unquote(path or "").strip().split("/") if segment]
+    if len(segments) >= 3 and segments[0] == "api" and segments[1] == "resource":
+        if len(segments) == 3:
+            if verb == "GET":
+                return ResourceRoute("list", segments[2])
+            if verb == "POST":
+                return ResourceRoute("create", segments[2])
+        elif len(segments) == 4:
+            if verb == "GET":
+                return ResourceRoute("get", segments[2], segments[3])
+            if verb == "PUT":
+                return ResourceRoute("update", segments[2], segments[3])
+        return None
+    if (
+        len(segments) == 5
+        and segments[0] == "api"
+        and segments[1] == "v2"
+        and segments[2] == "doctype"
+        and segments[4] == "count"
+        and verb == "GET"
+    ):
+        return ResourceRoute("count", segments[3])
+    return None
+
+
+#: The platform operation each parsed route requires. This is the mapping both enforcing clients use
+#: at the request boundary, so a caller who reaches the sending method directly is authorized exactly
+#: as a typed call would be.
+ROUTE_AUTHORIZATION: dict[str, str] = {
+    "list": "read",
+    "get": "read",
+    "count": "read",
+    "create": "write",
+    "update": "write",
+}
+
+
+def _normalise_url(value: str) -> str:
+    return (value or "").strip().rstrip("/").lower()
+
+
 class FrappeClient(HttpAdapter):
     """A Frappe Site, addressed by DocType and document name.
 
@@ -96,9 +167,13 @@ class FrappeClient(HttpAdapter):
         if api_version not in API_VERSIONS:
             raise ValueError("api_version must be 'v1' or 'v2'")
         self._api_version = api_version
-        self._authorizer: OperationAuthorizer = authorizer or DenyAllAuthorizer(
+        self._authorizer: OperationAuthorizer = DenyAllAuthorizer(
             "this Frappe client was constructed without an authorization dependency"
         )
+        if authorizer is not None:
+            # Through the hook, so a subclass that only accepts its own boundary (the agency
+            # transports) refuses a foreign authorizer at construction as well as on rebinding.
+            self.ensure_authorizer(authorizer)
 
     def _default_headers(self) -> dict[str, str]:
         return {
@@ -117,30 +192,61 @@ class FrappeClient(HttpAdapter):
     def boundary(self) -> AuthorizationBoundary:
         return self._authorizer.boundary
 
-    def bind_authorizer(self, authorizer: OperationAuthorizer) -> None:
-        """Attach the boundary this client acts on, once.
+    def _check_boundary_site(self, authorizer: OperationAuthorizer) -> None:
+        """The authority must name the endpoint this client actually talks to.
 
-        Composition happens after construction for the adapters that wrap a transport (the agency
-        ERPNext adapter binds its own boundary onto the client it was given). Rebinding is only
-        allowed onto the same customer and Site, so a second scope for the same customer can be
-        bound for a new run while a different customer's authority cannot be installed.
+        An authorizer is a statement about one Site. If it names a different one, the request would
+        be authorized for one Site and sent to another, so it is refused before the first call.
         """
-        current = self._authorizer
-        if not isinstance(current, DenyAllAuthorizer):
-            same_site = getattr(current, "site", None) == getattr(authorizer, "site", None)
-            same_customer = getattr(current, "customer_id", None) == getattr(
-                authorizer, "customer_id", None
+        expected = getattr(authorizer, "transport_base_url", "") or ""
+        if not expected:
+            return
+        if _normalise_url(expected) != _normalise_url(self.base_url):
+            raise AuthorizationError(
+                "the authorization boundary names "
+                f"{expected!r} but this client talks to {self.base_url!r}"
             )
-            if not (same_site and same_customer):
-                raise AuthorizationError(
-                    "this client is already bound to another authorization boundary"
-                )
-        self._authorizer = authorizer
+
+    def bind_authorizer(self, authorizer: OperationAuthorizer) -> None:
+        """Attach the boundary this client acts on, once, and never to a different authority.
+
+        A transport is composed for one boundary. Rebinding it - to another Site, another Company,
+        another customer or a more privileged principal - is refused, because a transport that can
+        change hands is a transport whose authority is decided by whoever holds it last.
+        """
+        self.ensure_authorizer(authorizer, allow_same_authority=False)
+
+    def ensure_authorizer(
+        self, authorizer: OperationAuthorizer, *, allow_same_authority: bool = True
+    ) -> None:
+        """Bind an unbound client, accept the same authority again, refuse anything else."""
+        current = self._authorizer
+        if isinstance(current, DenyAllAuthorizer):
+            self._check_boundary_site(authorizer)
+            self._authorizer = authorizer
+            return
+        if allow_same_authority and _same_authority(current, authorizer):
+            return
+        raise AuthorizationError(
+            "this client is already bound to an authorization boundary; it cannot be rebound to "
+            "another authority"
+        )
 
     def _authorize(self, operation: str | None) -> None:
         if operation is None:
             return
         self._authorizer.authorize(operation)
+
+    def authorize_route(self, route: ResourceRoute) -> None:
+        """Authorize the platform operation a parsed route requires.
+
+        The typed methods authorize before they build a request, and the clients that enforce a
+        boundary call this at the request boundary as well, so a caller who reaches `request()`
+        directly is authorized exactly as a typed call is - including when the authorizer denies
+        everything. It is a second check of the same authority, never a weaker one.
+        """
+        kind = ROUTE_AUTHORIZATION[route.operation]
+        self._authorize(self.READ_OPERATION if kind == "read" else self.WRITE_OPERATION)
 
     # -- reads -----------------------------------------------------------
     def get_document(self, doctype: str, name: str) -> dict[str, Any]:
@@ -336,6 +442,24 @@ class FrappeClient(HttpAdapter):
         except PermanentError:
             return False
         return True
+
+
+def _same_authority(left: OperationAuthorizer, right: OperationAuthorizer) -> bool:
+    """Whether two authorizers describe the same boundary, Site and subject."""
+    if left is right:
+        return True
+    if getattr(left, "boundary", None) != getattr(right, "boundary", None):
+        return False
+    if _normalise_url(getattr(left, "transport_base_url", "") or "") != _normalise_url(
+        getattr(right, "transport_base_url", "") or ""
+    ):
+        return False
+    for attribute in ("company", "customer_id"):
+        left_value = getattr(left, attribute, None)
+        right_value = getattr(right, attribute, None)
+        if left_value != right_value:
+            return False
+    return True
 
 
 __all__ = ["API_VERSIONS", "FrappeClient", "UnsupportedOperation"]

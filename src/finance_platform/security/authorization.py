@@ -121,6 +121,11 @@ class AgencyAuthorizer:
         return self.context.site
 
     @property
+    def transport_base_url(self) -> str:
+        """The endpoint this authority is valid for. A client bound to it must talk to this URL."""
+        return self.context.site
+
+    @property
     def company(self) -> str:
         return self.context.company
 
@@ -151,6 +156,9 @@ class CustomerContext:
     legal_entity: str
     credential_ref: str
     run_id: str
+    #: The customer's Site URL, when the caller knows it. A client bound to this context must talk to
+    #: this endpoint; empty means the gateway and the binding are the only checks.
+    site_base_url: str = ""
 
     def __post_init__(self) -> None:
         for label, value in (
@@ -191,6 +199,10 @@ class CustomerAuthorizer:
     @property
     def site(self) -> str:
         return self.context.site
+
+    @property
+    def transport_base_url(self) -> str:
+        return self.context.site_base_url
 
     @property
     def customer_id(self) -> str:

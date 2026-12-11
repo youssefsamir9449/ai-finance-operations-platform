@@ -11,6 +11,34 @@ status. It is not a customer system, it is not installed on customer Sites by de
 platform is not a second CRM. What the platform keeps is the mapping from its customer key to the
 CRM records, never a copy of them (ADR-0015).
 
+The client authorizes and restricts where the request is sent, not only in the methods it defines: the
+parsed route's operation (`crm.read_record` or `crm.write_record`) is authorized there, and it inherits generic reads and writes from the Frappe client, so `request()` refuses a DocType
+outside the CRM set, an `/api/method/...` RPC, a submit route, a traversal and any query parameter it
+does not understand (`or_filters` above all). A caller holding the client cannot use an inherited
+generic call to reach another app's records on the same Site.
+
+### What the platform may write, per DocType and per operation
+
+The write policy is default-deny, and it is enforced at the request boundary, so a typed method, an
+inherited generic `create_document`/`update_document` and a direct `request()` all get the same answer.
+A DocType with no entry cannot be written at all; a DocType with an entry but no key for an operation
+cannot be written that way; and an operation whose allowlist is empty is refused too. "No policy" is
+never read as "no limits", so a future CRM DocType, or a new operation on an existing one, is refused
+until somebody decides what it may write and says so here. The create-only idempotency field cannot
+rescue an empty policy either: the empty allowlist is refused before any create-only field is added.
+
+| DocType | Create | Update | Read | Fields |
+| --- | --- | --- | --- | --- |
+| `CRM Organization` | Yes, `ensure_organization` | No typed update exists, so no | Yes | `organization_name` |
+| `CRM Lead` | Yes, `ensure_lead` | Yes, `update_lead` | Yes | the lead's writable fields: names, contact details, organization, source, industry, job title, website, status, owner, lost reason and notes. `converted` is the CRM's, never the platform's |
+| `CRM Deal` | Yes, `ensure_deal` | No typed update exists, so no | Yes | organization, status, lead, owner, expected value and closure date, currency, and the opportunity-identity field |
+| `Contact`, `CRM Lead Status`, `CRM Deal Status` | No | No | Yes | read-only: no typed write exists for them |
+
+`platform_operation_key` is create-only and DocType-specific: it is permitted only on the three DocTypes
+whose creation flows run through the durable writer, it is never permitted on an update, and it grants
+nothing on a read-only DocType. When the Site does not carry the custom field, the writer does not send
+it, which is unchanged.
+
 CRM and the agency's ERPNext are apps on **one agency Frappe Site**, so they share one connection,
 one credential and one transport. They are separated by typed clients and by the roles the
 integration user holds, not by two deployments.

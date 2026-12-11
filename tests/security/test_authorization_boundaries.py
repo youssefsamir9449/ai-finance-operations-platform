@@ -484,13 +484,15 @@ def test_the_worker_composes_a_gateway_and_a_service_account():
     )
     acts = build_activities(settings)
     assert acts.gateway is not None
-    assert acts.service_account is not None
-    assert acts.service_account.kind is ActorKind.SERVICE_ACCOUNT
-    assert not acts.service_account.can(
-        __import__(
-            "finance_platform.security.context", fromlist=["Permission"]
-        ).Permission.APPROVE_TRANSACTION
-    )
+    # The bindings are re-read at call time rather than frozen at construction, and the resolved
+    # actor is a service account that may submit and may never approve.
+    assert acts.service_account_resolver is not None
+    actor = acts.service_account_resolver()
+    assert actor.kind is ActorKind.SERVICE_ACCOUNT
+    from finance_platform.security.context import Permission
+
+    assert not actor.can(Permission.APPROVE_TRANSACTION)
+    assert actor.can(Permission.SUBMIT_TO_ERPNEXT)
 
 
 # -- 7: no public raw-client escape from the draft-only adapter ----------
@@ -507,8 +509,12 @@ def test_the_agency_adapter_exposes_no_raw_client_and_no_submit_path():
     assert not hasattr(adapter, "client")
     assert not hasattr(adapter, "_client")
     assert not hasattr(adapter, "submit_document")
-    with pytest.raises(UnsupportedOperation):
-        transport.submit_document("Sales Invoice", "SINV-0001")
+    # The transport itself no longer offers a submit method, which is the stronger form of the same
+    # rule: submission is absent rather than refused.
+    assert not hasattr(transport, "submit_document")
+    assert not hasattr(transport, "request")
+    with pytest.raises(AttributeError):
+        transport.submit_document("Sales Invoice", "SINV-0001")  # type: ignore[attr-defined]
     assert site.requests == []
 
 
