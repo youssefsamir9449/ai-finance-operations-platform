@@ -228,3 +228,64 @@ def test_the_typed_and_direct_paths_get_the_same_answer():
     with pytest.raises(CrmRequestRefused):
         bound.request("POST", f"/api/resource/{CRM_CONTACT}", json={"first_name": "N"})
     assert fake.requests == []
+
+
+# -- an empty allowlist is a refusal, not an empty permission ------------
+def test_no_declared_policy_is_empty():
+    """The table is a list of permissions: an empty entry would permit nothing, which is a mistake
+    rather than a grant, and the table itself says so."""
+    from finance_platform.integrations.frappe_crm.client import CRM_WRITE_POLICY
+
+    for doctype, operations in CRM_WRITE_POLICY.items():
+        for operation, fields in operations.items():
+            assert fields, (doctype, operation)
+
+
+def test_an_empty_create_allowlist_is_refused_even_with_a_create_only_field(monkeypatch):
+    """`frozenset()` is not `None`: an empty base policy used to pass an empty payload, and the
+    create-only allowance made it look non-empty for a payload carrying only that field."""
+    from finance_platform.integrations.frappe_crm.client import CRM_WRITE_POLICY
+
+    fake = site()
+    monkeypatch.setattr(
+        FrappeCrmClient, "WRITE_POLICY", {**CRM_WRITE_POLICY, CRM_DEAL: {"create": frozenset()}}
+    )
+    bound = crm(fake)
+    assert FrappeCrmClient.CREATE_ONLY_FIELDS[CRM_DEAL], "the allowance must still be declared"
+    with pytest.raises(CrmRequestRefused):
+        bound.create_document(CRM_DEAL, {CRM_OPERATION_KEY_FIELD: "crm:deal:x"})
+    with pytest.raises(CrmRequestRefused):
+        bound.create_document(CRM_DEAL, {})
+    with pytest.raises(CrmRequestRefused):
+        bound.request("POST", f"/api/resource/{CRM_DEAL}", json={CRM_OPERATION_KEY_FIELD: "k"})
+    assert fake.requests == []
+
+
+def test_an_empty_update_allowlist_is_refused_even_with_an_empty_payload(monkeypatch):
+    from finance_platform.integrations.frappe_crm.client import CRM_WRITE_POLICY
+
+    fake = site()
+    fake.rows[CRM_LEAD] = [{"name": "LEAD-1", "email": "buyer@acme.test", "first_name": "Buyer"}]
+    monkeypatch.setattr(
+        FrappeCrmClient, "WRITE_POLICY", {**CRM_WRITE_POLICY, CRM_LEAD: {"update": frozenset()}}
+    )
+    bound = crm(fake)
+    with pytest.raises(CrmRequestRefused):
+        bound.update_document(CRM_LEAD, "LEAD-1", {})
+    with pytest.raises(CrmRequestRefused):
+        bound.request("PUT", f"/api/resource/{CRM_LEAD}/LEAD-1", json={})
+    assert fake.requests == []
+
+
+def test_a_declared_policy_with_the_operation_missing_is_still_refused(monkeypatch):
+    from finance_platform.integrations.frappe_crm.client import CRM_WRITE_POLICY
+
+    fake = site()
+    monkeypatch.setattr(
+        FrappeCrmClient,
+        "WRITE_POLICY",
+        {**CRM_WRITE_POLICY, CRM_LEAD: {"create": frozenset({"first_name"})}},
+    )
+    with pytest.raises(CrmRequestRefused):
+        crm(fake).request("PUT", f"/api/resource/{CRM_LEAD}/LEAD-1", json={"first_name": "X"})
+    assert fake.requests == []
