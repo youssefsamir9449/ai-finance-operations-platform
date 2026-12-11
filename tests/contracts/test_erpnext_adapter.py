@@ -14,7 +14,11 @@ from finance_platform.integrations.base import (
     TransientError,
     VerificationError,
 )
-from finance_platform.integrations.erpnext.client import ErpNextClient, ErpNextCompanyBinding
+from finance_platform.integrations.erpnext.client import (
+    ErpNextClient,
+    ErpNextCompanyBinding,
+    ErpRequestRefused,
+)
 from finance_platform.domain.idempotency import InMemoryIdempotencyStore
 from tests.harness import PermissiveAuthorizer
 from tests.fakes import FakeErpNextSite
@@ -63,11 +67,14 @@ def verify(erp: ErpNextClient, name: str):
     )
 
 
-def client(site: FakeErpNextSite, *, timeout: float = 5.0) -> ErpNextClient:
+def client(
+    site: FakeErpNextSite, *, timeout: float = 5.0, api_version: str = "v2"
+) -> ErpNextClient:
     return ErpNextClient(
         "https://erp.example.test",
         api_key="key",
         api_secret="secret",
+        api_version=api_version,
         authorizer=PermissiveAuthorizer(),
         company_binding=ErpNextCompanyBinding(
             customer_id="cust-a", site="acme.frappe.test", site_base_url="https://erp.example.test",
@@ -338,3 +345,206 @@ def test_frappe_server_messages_are_surfaced_in_the_error():
     with pytest.raises(PermanentError) as exc:
         erp.get_document("Purchase Invoice", "PI-1")
     assert "Supplier invoice number is mandatory" in str(exc.value)
+
+
+
+def test_fake_frappe_list_defaults_to_name_and_returns_only_requested_stored_fields():
+    site = FakeErpNextSite()
+    site.documents.update({
+        "PI-FULL": {
+            "name": "PI-FULL", "company": "Acme Trading LLC", "docstatus": 1,
+            "bill_no": "INV-FULL",
+        },
+        "PI-SPARSE": {"name": "PI-SPARSE", "bill_no": "INV-SPARSE"},
+    })
+    http = site.client()
+    default_rows = http.get("/api/resource/Purchase Invoice").json()["data"]
+    assert default_rows == [{"name": "PI-FULL"}, {"name": "PI-SPARSE"}]
+
+    selected_rows = http.get(
+        "/api/resource/Purchase Invoice",
+        params={"fields": json.dumps(["name", "docstatus", "company"])},
+    ).json()["data"]
+    assert selected_rows == [
+        {"name": "PI-FULL", "docstatus": 1, "company": "Acme Trading LLC"},
+        {"name": "PI-SPARSE"},
+    ]
+
+
+@pytest.mark.parametrize("api_version", ["v1", "v2"])
+def test_ensure_draft_requests_explicit_lifecycle_and_company_projection_before_no_match_create(
+    api_version,
+):
+    site = FakeErpNextSite()
+    erp = client(site, api_version=api_version)
+    filters = [
+        ["bill_no", "=", "INV-1"],
+        ["supplier", "=", "SUP-1"],
+        ["company", "=", "Acme Trading LLC"],
+    ]
+
+    result = erp.ensure_draft(
+        "Purchase Invoice", payload().to_erpnext_document(), match_filters=filters
+    )
+
+    assert result.created is True
+    assert type(result.document["docstatus"]) is int and result.document["docstatus"] == 0
+    assert result.document["company"] == "Acme Trading LLC"
+    assert json.loads(site.query_requests[0]["fields"]) == ["name", "docstatus", "company"]
+    assert ["company", "=", "Acme Trading LLC"] in site.query_requests[0]["filters"] if isinstance(site.query_requests[0]["filters"], list) else ["company", "=", "Acme Trading LLC"] in json.loads(site.query_requests[0]["filters"])
+    assert [method for method, path in site.requests if method == "POST"] == ["POST"]
+
+
+@pytest.mark.parametrize("api_version", ["v1", "v2"])
+def test_ensure_draft_adopts_one_existing_explicit_draft_only_after_fresh_read(api_version):
+    site = FakeErpNextSite()
+    existing = payload().to_erpnext_document()
+    existing.update({
+        "name": "PI-EXISTING",
+        "doctype": "Purchase Invoice",
+        "company": "Acme Trading LLC",
+        "docstatus": 0,
+    })
+    site.documents["PI-EXISTING"] = existing
+    erp = client(site, api_version=api_version)
+    filters = [
+        ["bill_no", "=", "INV-1"],
+        ["supplier", "=", "SUP-1"],
+        ["company", "=", "Acme Trading LLC"],
+    ]
+
+    result = erp.ensure_draft(
+        "Purchase Invoice", payload().to_erpnext_document(), match_filters=filters
+    )
+
+    assert result.created is False
+    assert result.document["name"] == "PI-EXISTING"
+    assert type(result.document["docstatus"]) is int and result.document["docstatus"] == 0
+    assert result.document["company"] == "Acme Trading LLC"
+    assert json.loads(site.query_requests[0]["fields"]) == ["name", "docstatus", "company"]
+    assert ("GET", "/api/resource/Purchase Invoice/PI-EXISTING") in site.requests
+    assert site.requests.count(("GET", "/api/resource/Purchase Invoice/PI-EXISTING")) == 1
+    assert not [path for method, path in site.requests if method == "POST"]
+
+
+@pytest.mark.parametrize(
+    "status",
+    [1, 2, "missing", None, False, True, 0.0, "0", "1", {"unexpected": "value"}],
+    ids=["submitted", "cancelled", "missing", "null", "false", "true", "float-zero", "string-zero", "string-one", "malformed"],
+)
+def test_ensure_draft_refuses_matching_invoice_without_exact_integer_draft_status(status):
+    site = FakeErpNextSite()
+    existing = {
+        "name": "PI-NON-DRAFT",
+        "doctype": "Purchase Invoice",
+        "company": "Acme Trading LLC",
+        "bill_no": "INV-1",
+        "supplier": "SUP-1",
+    }
+    if status != "missing":
+        existing["docstatus"] = status
+    site.documents["PI-NON-DRAFT"] = existing
+    erp = client(site)
+    filters = [
+        ["bill_no", "=", "INV-1"],
+        ["supplier", "=", "SUP-1"],
+        ["company", "=", "Acme Trading LLC"],
+    ]
+
+    with pytest.raises(ErpRequestRefused, match="not explicitly Draft"):
+        erp.ensure_draft(
+            "Purchase Invoice", payload().to_erpnext_document(), match_filters=filters
+        )
+
+    assert json.loads(site.query_requests[0]["fields"]) == ["name", "docstatus", "company"]
+    assert not [path for method, path in site.requests if method == "POST"]
+    assert len(site.documents) == 1
+
+
+def test_ensure_draft_refuses_multiple_matching_invoices_without_choosing_one():
+    site = FakeErpNextSite()
+    for name in ("PI-FIRST", "PI-SECOND"):
+        site.documents[name] = {
+            "name": name,
+            "doctype": "Purchase Invoice",
+            "company": "Acme Trading LLC",
+            "docstatus": 0,
+            "bill_no": "INV-1",
+            "supplier": "SUP-1",
+        }
+    erp = client(site)
+    filters = [
+        ["bill_no", "=", "INV-1"],
+        ["supplier", "=", "SUP-1"],
+        ["company", "=", "Acme Trading LLC"],
+    ]
+
+    with pytest.raises(ErpRequestRefused, match="ambiguous adoption"):
+        erp.ensure_draft(
+            "Purchase Invoice", payload().to_erpnext_document(), match_filters=filters
+        )
+
+    assert len(site.documents) == 2
+    assert not [path for method, path in site.requests if method == "POST"]
+    assert not [path for method, path in site.requests if path.endswith("/PI-FIRST") or path.endswith("/PI-SECOND")]
+
+
+@pytest.mark.parametrize(
+    ("read_back", "message"),
+    [
+        (
+            {"name": "PI-OTHER", "doctype": "Purchase Invoice", "company": "Acme Trading LLC", "docstatus": 0},
+            "identity",
+        ),
+        (
+            {"name": "PI-EXISTING", "doctype": "Purchase Invoice", "company": "Beta Trading LLC", "docstatus": 0},
+            "Company",
+        ),
+        (
+            {"name": "PI-EXISTING", "doctype": "Purchase Invoice", "company": "Acme Trading LLC", "docstatus": 1},
+            "Draft",
+        ),
+        (
+            {"name": "PI-EXISTING", "doctype": "Purchase Invoice", "company": "Acme Trading LLC"},
+            "Draft",
+        ),
+    ],
+    ids=["identity-changed", "company-changed", "submitted-on-read-back", "status-missing-on-read-back"],
+)
+def test_ensure_draft_refuses_candidate_when_fresh_document_read_does_not_prove_identity_company_and_draft(
+    read_back, message
+):
+    site = FakeErpNextSite()
+    site.documents["PI-EXISTING"] = {
+        "name": "PI-EXISTING",
+        "doctype": "Purchase Invoice",
+        "company": "Acme Trading LLC",
+        "docstatus": 0,
+        "bill_no": "INV-1",
+        "supplier": "SUP-1",
+    }
+    original = site.handle
+
+    def handle(request):
+        if request.method == "GET" and request.url.path.endswith("/PI-EXISTING"):
+            site.requests.append(("GET", "/api/resource/Purchase Invoice/PI-EXISTING"))
+            site.query_requests.append(dict(request.url.params))
+            return httpx.Response(200, json={"data": read_back})
+        return original(request)
+
+    site.handle = handle
+    erp = client(site)
+    filters = [
+        ["bill_no", "=", "INV-1"],
+        ["supplier", "=", "SUP-1"],
+        ["company", "=", "Acme Trading LLC"],
+    ]
+
+    with pytest.raises(ErpRequestRefused):
+        erp.ensure_draft(
+            "Purchase Invoice", payload().to_erpnext_document(), match_filters=filters
+        )
+
+    assert ("GET", "/api/resource/Purchase Invoice/PI-EXISTING") in site.requests
+    assert not [path for method, path in site.requests if method == "POST"]
+    assert len(site.documents) == 1
