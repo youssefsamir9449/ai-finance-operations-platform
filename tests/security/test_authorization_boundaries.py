@@ -26,7 +26,7 @@ from finance_platform.integrations.erpnext.agency import (
     AgencyRequestRefused,
     AgencySiteTransport,
 )
-from finance_platform.integrations.erpnext.client import ErpNextClient
+from finance_platform.integrations.erpnext.client import ErpNextClient, ErpNextCompanyBinding
 from finance_platform.integrations.frappe.client import UnsupportedOperation
 from finance_platform.integrations.frappe_crm.client import (
     CRM_ORGANIZATION,
@@ -118,10 +118,22 @@ def customer_scope(
 
 
 def customer_erpnext(site: FakeErpNextSite, authorizer) -> ErpNextClient:
+    company_binding = None
+    if isinstance(authorizer, CustomerAuthorizer):
+        company_binding = ErpNextCompanyBinding(
+            customer_id=authorizer.customer_id,
+            site=authorizer.site,
+            site_base_url=authorizer.transport_base_url,
+            secret_path=authorizer.credential_ref,
+            legal_entity=authorizer.legal_entity,
+            company=authorizer.company,
+            currency=authorizer.company_currency,
+        )
     return ErpNextClient(
         "https://erp.example.test",
         api_key="key",
         api_secret="secret",
+        company_binding=company_binding,
         client=site.client(),
         sleep=lambda _s: None,
         authorizer=authorizer,
@@ -185,6 +197,7 @@ def activities(
             "https://erp.example.test",
             api_key="key",
             api_secret="secret",
+            company_binding=ErpNextCompanyBinding.from_site_binding(binding),
             client=site.client(),
             sleep=lambda _s: None,
             idempotency=InMemoryIdempotencyStore(),
