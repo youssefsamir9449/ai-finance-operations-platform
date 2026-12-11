@@ -93,8 +93,13 @@ receive_document ──▶ extract_document ──▶ normalise_invoice ──�
     field cannot pass.
 16. A GL set the Site will not return in full is refused rather than verified in part; an extra row
     beyond the Site's page cap is found, not hidden.
-17. The Company's monetary precision is resolved from the Site and applied to expected and actual
-    amounts; an unresolvable precision fails closed.
+17. The Company's monetary precision is re-derived with the pinned framework precedence, required to
+    match the Site's own answer, and applied to expected and actual amounts; an unresolvable or
+    contradictory precision fails closed.
+22. Every GL read is scoped by voucher number, voucher type and Company, and a count that is too low,
+    too high, changes mid-read, or hides a row past a page is refused rather than verified.
+23. There is one verification path: no public route can report a successful posting from a balanced
+    journal alone.
 18. A cancelled entry on a submitted voucher fails verification instead of being filtered out.
 19. The normalized record survives the activity serialization boundary, so a fresh activity instance
     or a worker change builds the identical payload.

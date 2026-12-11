@@ -74,10 +74,14 @@ refusing to post without them.
 
 That phase also carries the Site checks this round could only read from source: confirm every GL Entry
 field the adapter requests exists and comes back populated on the pinned version; confirm the API user
-may read `Currency`, `System Settings` and `frappe.client.get_count`; confirm the Company's
-`number_format` and `smallest_currency_fraction_value` agree, and verify one zero-decimal and one
-three-decimal Company; confirm that a cancelled voucher really presents the row pattern the cancellation
-policy refuses (Gate C12).
+may read `GL Entry` and may call the v2 count route; install the Site-side precision extension
+(`finance_platform.api.get_company_gl_precision`, role `Finance Precision Reader`) and confirm its
+answer matches the platform's re-derivation for a two-, a zero- and a three-decimal Company; confirm
+that a cancelled voucher really presents the row pattern the cancellation policy refuses (Gate C12).
+
+The precision extension is an external prerequisite, not part of this repository and not part of
+standard ERPNext: see `docs/integrations/erpnext-precision-extension.md`. Until it is installed,
+posting verification fails closed at the precision step, which is the intended state.
 
 ## Phase 1b — Customer direct access (pre-launch requirements, not implementation)
 

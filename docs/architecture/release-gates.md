@@ -117,7 +117,7 @@ never opens before reconciliation works**, and never merely because an ERPNext r
 | C9 | The grace-window behaviour is tested: delayed visibility is not reported as missing | design-only |
 | C10 | Approvals are single-use authorizations, revalidated at the submission boundary, with replay and concurrency protection verified against a real Site | mock-tested only (request idempotency, context conflict and concurrent creation are covered in-process) |
 | C11 | The expected accounting effect is verified against the GL entries a real Site creates, including tax distribution, payable posting and dimensions | mock-tested only (ERPNext-shaped records, read through the real adapter with the complete field list, a count-proven paged read and the Site's own currency precision) |
-| C12 | The Company's configured monetary precision, the GL completeness proof and the cancelled-entry refusal are confirmed against a real Site, including a zero-decimal and a three-decimal Company | design-only; the source is read from the pinned framework, not from a live Site |
+| C12 | The Company's configured monetary precision, the GL completeness proof and the cancelled-entry refusal are confirmed against a real Site, including a zero-decimal and a three-decimal Company, and the required Site-side precision extension (`finance_platform.api.get_company_gl_precision`) is installed with its dedicated role and Company scoping | design-only; the precedence is read from the pinned framework and the extension exists only as an adapter-side contract |
 
 ## Gate D — Break-glass readiness
 

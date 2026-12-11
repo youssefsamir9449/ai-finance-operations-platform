@@ -102,10 +102,14 @@ the verification step depends on.
 | Submit (default) | `POST /api/v2/document/<DocType>/<name>/method/submit` | Submit after approval, on a Site that exposes v2 |
 | Submit (v1 compatibility) | `POST /api/method/frappe.client.submit` with `{"doc": {...}}` | Submit on a Site without v2; deprecated upstream, removed in v18 |
 | List with filters | `GET /api/resource/{doctype}?filters=[...]&fields=[...]&limit_start=N&order_by=...` | Duplicate detection, and paged reads of GL entries |
-| Count with filters | `GET /api/method/frappe.client.get_count?doctype=...&filters=[...]` | Prove a paged GL read returned every row |
-| GL entries for a document | `GET /api/resource/GL Entry?filters=[["voucher_no","=",name]]` | Verify the accounting effect, not just the document |
-| Currency metadata | `GET /api/resource/Currency/{code}` | Resolve the Company's monetary precision |
-| System settings | `GET /api/resource/System Settings/System Settings` | Whether the Currency number format decides precision |
+| Count with filters | `GET /api/v2/doctype/{doctype}/count?filters=[...]` | Prove a paged GL read returned every row |
+| GL entries for a document | `GET /api/resource/GL Entry?filters=[voucher_no, voucher_type, company]` | Verify the accounting effect, not just the document |
+| Precision configuration | `GET /api/method/finance_platform.api.get_company_gl_precision?company=...&currency=...` | Resolve the Company's monetary precision, from a required Site-side extension |
+
+The precision row is not standard Frappe REST: it comes from a narrowly scoped Site-side method that
+has to be installed on the Site, described in
+[the precision extension contract](erpnext-precision-extension.md). Nothing in this repository
+installs it, and precision verification stays unavailable until it exists.
 
 ## Posting verification (the part that matters)
 
@@ -166,43 +170,77 @@ does not model gets noticed instead of silently changing what was compared.
 
 ### Establishing completeness of a GL read
 
-One request cannot prove a set is complete: the Site may cap the page length, and a row beyond the
-first page is invisible. So the adapter reads `frappe.client.get_count` for the voucher first, then
-pages through `/api/resource/GL Entry` in a stable order (`order_by=name asc`) until the counted
-number of rows has arrived. It refuses, rather than returning a partial set, when:
+Both the count and every page carry the **same three filters**: `voucher_no` equals the expected
+voucher, `voucher_type` equals `Purchase Invoice`, and `company` equals the expected Company. They
+are passed explicitly from the verification path, so a row belonging to another document type or
+another Company can be neither counted nor returned, and a missing filter refuses before any request
+is made rather than becoming an unfiltered read.
 
-- the count cannot be read as a non-negative integer;
-- a page comes back empty before the count is reached, or the count and the rows disagree;
-- the same GL entry name appears on more than one page (unstable paging);
-- a row arrives without a field the contract requested;
-- the count exceeds `GL_MAX_ENTRIES` (2000) for a single voucher.
+The count comes from the framework's supported v2 route:
 
-A refused read is a failed verification with the reason, never an empty or partial success.
+```
+GET /api/v2/doctype/GL Entry/count?filters=[["voucher_no","=","PI-0001"],...]
+-> {"data": 3}
+```
+
+The v1 `frappe.client.get_count` RPC is deprecated upstream and is **not** used, not even as a
+fallback: the adapter reads only the `data` envelope, and a `message` envelope, a null, a boolean, a
+string, a negative number or a missing key all fail closed.
+
+A count alone cannot prove a set is complete in either direction, so the adapter:
+
+1. reads the count and refuses anything above `GL_MAX_ENTRIES` (2000);
+2. walks `/api/resource/GL Entry` with `order_by=name asc` and `limit_start` until the counted rows
+   have arrived, refusing an empty page, a duplicate entry name or a row without a requested field;
+3. probes **one row past** the counted range with the same filters, and refuses if one exists (an
+   under-reported count would otherwise stop the walk early);
+4. re-reads the count and requires it to equal the first one.
+
+A refused read is a failed verification with the reason, never an empty or partial success, and the
+2,000-row ceiling is never raised to make a set fit.
 
 ### Monetary precision
 
-Precision is resolved from the Company's own configuration, not assumed:
+Precision is resolved by reproducing the framework's own precedence, not by approximating it. From
+`frappe/model/meta.py::get_field_precision` and `get_precision_from_currency_format`, with
+`frappe/utils/data.py::get_currency_precision`, `frappe/defaults.py` and
+`frappe/database/database.py::get_default`:
 
-| Step | Source |
-| --- | --- |
-| Whether the Currency's format decides precision | `System Settings.use_number_format_from_currency` must be on |
-| The Company's default currency | the document (`company_currency`) or the customer's Site binding |
-| The number format of that currency | `Currency.<code>.number_format` |
-| The precision that format means | `frappe/utils/number_format.py::NUMBER_FORMAT_MAP` at the pinned commit |
-| Cross-check | `Currency.<code>.smallest_currency_fraction_value` must equal one minor unit |
+| Order | Input | Note |
+| --- | --- | --- |
+| 1 | The DocField's explicit `precision` | Wins over everything else |
+| 2 | The global `currency_precision` DefaultValue | A configured `0` is a real precision; a missing value is not the same as zero |
+| 3 | The global `number_format` DefaultValue | Used when there is no override |
+| 4 | `System Settings.use_number_format_from_currency` | Decides whether the Currency's own format is used |
+| 5 | `Currency.<code>.number_format` | Used when the setting is on and the format is non-empty |
+| 6 | The global `number_format` | Used when the setting is off, or the Currency format is empty |
+| 7 | `NUMBER_FORMAT_MAP` | The closed format-to-precision table at the pinned commit |
 
-`get_field_precision` in `frappe/model/meta.py` resolves a Currency field's precision this way, and
-`merge_similar_entries` in `erpnext/accounts/general_ledger.py` uses it for GL Entry amounts. The
-resolved precision is passed explicitly into the deterministic contract, quantizes expected and
+GL Entry's `debit` and `credit` are Currency fields with options
+`Company:company:default_currency`, and neither carries an explicit `precision` in the pinned
+metadata, so the relevant currency is the **Company's default currency**, not the invoice currency.
+That metadata is checked on every resolution rather than hardcoded: an explicit DocField precision
+would win, and the response identifies the field whose precision was resolved. A test pins the
+eleven-format table against a fixture taken from the pinned `NUMBER_FORMAT_MAP`, and an unknown
+format fails closed.
+
+`Currency.smallest_currency_fraction_value` is **not** part of this resolution. The framework uses it
+in a separate rounding path; here it is supplementary metadata in the evidence, it never determines
+the precision, and a disagreement never invalidates a legitimate global override.
+
+The resolved precision is passed explicitly into the deterministic contract, quantizes expected and
 actual amounts alike, sets the tolerance to exactly one minor unit (0.01, 1 or 0.001), and is
-recorded in the evidence so a verification can be reproduced. Anything that cannot be resolved, or
-that contradicts itself, fails closed: the platform does not fall back to two decimals.
+recorded in the evidence with its resolution path, source and the field metadata, so a verification
+can be reproduced. Anything that cannot be resolved, or where the Site's own answer disagrees with
+the configuration it reported, fails closed: the platform does not fall back to two decimals.
 
-**Known limit.** If an administrator sets a global `currency_precision` default (the `DefaultValue`
-table), `get_currency_precision()` takes precedence over the Currency format and that value is not
-readable through the resource API. A Site configured that way is out of the supported contract; the
-resolved precision is recorded so the mismatch is visible, and the first live Site check must
-confirm it (Gate C11).
+**Where the inputs come from.** Not from ordinary resource reads. `DefaultValue` is a child table
+with no standalone read permission, and `System Settings` grants its read permission to System
+Manager, which the integration account must never hold. The configuration therefore arrives from a
+dedicated Site-side method, `finance_platform.api.get_company_gl_precision`, restricted to a
+dedicated role. That method is a **required Site extension**, not part of standard Frappe REST, and
+it is not installed on any Site yet. See
+[the precision extension contract](erpnext-precision-extension.md).
 
 ### Cancelled entries
 
@@ -263,41 +301,67 @@ ERPNext has no idempotency header. The platform therefore:
 - Never reads or stores a ledger balance as its own record.
 - Never uses an ERPNext credential shared between customers.
 
-## Mock-tested vs needing a real Site
+## Verification status
 
-| Behaviour | State |
+Four states, kept apart on purpose. Nothing below claims live verification.
+
+**Confirmed against the pinned upstream source** (`frappe@fcf9412`, `erpnext@58f9eef`):
+
+- the GL Entry field list, `debit`/`credit` as Currency fields on `Company:company:default_currency`
+  with no explicit `precision`;
+- the precision precedence and the eleven-format `NUMBER_FORMAT_MAP`;
+- `get_currency_precision` treating a configured `0` as real and `None`/`""` as unset;
+- the cancellation path that sets `is_cancelled` on a voucher's own entries;
+- the v2 count route and its `{"data": ...}` envelope;
+- `DefaultValue` being a child table with no standalone read permission, and `System Settings` being
+  readable by System Manager.
+
+**Unit and contract tested against the fake** (`tests/unit`, `tests/contracts`):
+
+| Behaviour | Suite |
 | --- | --- |
-| v2 submit route selection and request shape | mock-tested (`tests/contracts/test_erpnext_adapter.py`) |
-| v1 compatibility submit | mock-tested |
-| Draft creation and duplicate reuse by business identity | mock-tested |
-| Read-back verification: `docstatus`, totals, currency, supplier, balanced GL entries | mock-tested |
-| The adapter requests every GL field the verifier uses, and the Site returns only those | mock-tested (`tests/contracts/test_gl_adapter.py`) |
-| Full path `verify_posting` → `gl_entries` → HTTP → Site → `verify_gl` | mock-tested |
-| Paging past a Site page cap, and refusing an incomplete set | mock-tested |
-| Precision resolution from `Currency` + `System Settings` | mock-tested (`tests/unit/test_gl_precision.py` covers the contract itself) |
-| Cancelled entry on a submitted voucher refused | mock-tested |
-| `_server_messages` surfaced as a readable error | mock-tested |
-| Authentication with a real API key/secret pair | **needs a real Site** |
-| Whether the v2 route exists and behaves as read in the source | **needs a real Site** |
-| Actual `Purchase Invoice` field acceptance (`bill_no`, `bill_date`, `credit_to`, `expense_account`, `taxes[].account_head`) | **needs a real Site** |
-| GL entry shape and the trial-balance effect | **needs a real Site** |
-| Whether the API user may read `Currency`, `System Settings` and `frappe.client.get_count` | **needs a real Site** |
-| The Company's real `number_format` and `smallest_currency_fraction_value` | **needs a real Site** |
-| Multi-company Sites (the platform sends `company` explicitly) | **needs a real Site** |
-| Customer read-only role, Company restriction, private-file access, report scoping | **needs a real Site**; see the verification matrix |
+| v2 submit route selection, v1 compatibility submit, draft reuse | `test_erpnext_adapter.py` |
+| The adapter requests every GL field the verifier uses; the fake returns only those | `test_gl_adapter.py` |
+| Full path `verify_posting` -> `verify_posted` -> `gl_entries` -> HTTP -> Site -> `verify_gl` | `test_gl_adapter.py` |
+| The three exact filters on the count and on every page; cross-type and cross-Company rows excluded | `test_gl_adapter.py` |
+| v2 count envelope, malformed counts, under- and over-reported counts, changing counts, empty pages, duplicates, missing fields, the 2,000 ceiling, the extra-row probe | `test_gl_adapter.py` |
+| One verification path: no balance-only success, `require_posted` on the same contract | `test_gl_adapter.py` |
+| Precision precedence, the eleven-format fixture, strict parsing of the Site response | `test_gl_precision.py` |
+| Cancelled entry on a submitted voucher refused | `test_gl.py`, `test_gl_adapter.py` |
+| `_server_messages` surfaced as a readable error | `test_erpnext_adapter.py` |
+
+**Implemented against a contract that is not installed anywhere**: the Site-side precision method
+(`finance_platform.api.get_company_gl_precision`). The adapter validates its response strictly and
+fails closed, but no Site runs it, so no precision has ever been resolved from a real Site. See
+[the precision extension contract](erpnext-precision-extension.md).
+
+**Still unverified because no ERPNext Site exists**:
+
+- Authentication with a real API key/secret pair, and whether the v2 routes exist and behave as read.
+- Actual `Purchase Invoice` field acceptance (`bill_no`, `bill_date`, `credit_to`,
+  `expense_account`, `taxes[].account_head`).
+- The GL entry shape a real Site creates, and the trial-balance effect.
+- Whether the API user may read `GL Entry`, and whether the Site extension and its role are
+  installed and correctly scoped.
+- The Company's real `number_format`, `currency_precision` default and
+  `smallest_currency_fraction_value`, and whether the platform's re-derivation agrees with the
+  Site's own `get_field_precision` answer.
+- Multi-company Sites (the platform sends `company` explicitly).
+- Customer read-only role, Company restriction, private-file access, report scoping; see the
+  verification matrix.
 
 ## Gaps and unverified areas
 
 - No ERPNext Site exists in this bootstrap. Every ERPNext call in tests is served by a mocked
   transport, so no GL verification in this repository has been run against a customer Site.
-- The API user needs read access to `Currency`, `System Settings` and `frappe.client.get_count` for
-  verification to work at all. That is an additional permission requirement on the Site, and it is
-  unverified until a real Site exists.
+- Precision verification depends on a Site-side extension this repository does not install. Until it
+  exists, `currency_precision` fails closed and posting verification cannot complete: that is the
+  intended state, not a defect to work around by granting System Manager.
 - The exact JSON shape of `Purchase Invoice` fields (`bill_no`, `bill_date`, `credit_to`,
   `items[].expense_account`, tax rows) was read from the schema file, not validated against a live
   Site. **Field mapping is provisional** and stays provisional until it is confirmed against a real
   Site (tracked in `docs/roadmap.md`, phase 1).
-- The v2 response envelope was not exercised against a live Site. The adapter therefore does not
+- The v2 response envelopes were not exercised against a live Site. The adapter therefore does not
   trust the submit response for anything: it reads the document back.
 - Frappe's permission model was reviewed at the call site (`doc.check_permission`), not exercised.
   Which role the platform's API user needs for `submit` on a Purchase Invoice is a question for the

@@ -182,9 +182,17 @@ and one debit or credit per tax row by its add/deduct treatment. Rows are merged
 merges them, the comparison is per accounting key, and a one-minor-unit difference per key is the
 documented FX rounding tolerance.
 
-The minor unit is resolved, not assumed: it comes from the Company's currency configuration on the
-Site (see `docs/integrations/erpnext.md`), so a zero-decimal or three-decimal Company is verified at
-its own precision and an unresolvable precision fails closed.
+The minor unit is resolved, not assumed: it is re-derived from the Company's own configuration
+reported by a restricted Site-side method, reproducing the framework's precedence (explicit DocField
+precision, then the global `currency_precision` override, then the Currency or global number format),
+so a zero-decimal or three-decimal Company is verified at its own precision and an unresolvable
+precision fails closed. See `docs/integrations/erpnext.md` and
+`docs/integrations/erpnext-precision-extension.md`.
+
+There is exactly one verification path. The activity resolves the precision and delegates to
+`ErpNextClient.verify_posted`, which compares the document against the approved content and every GL
+row against the expected effect. No caller can obtain a success from a balanced journal alone, and a
+caller that cannot supply the approved content gets a refusal instead of a weaker check.
 
 A cancelled entry on a submitted voucher is refused rather than excluded, because in the pinned source
 cancelling a voucher cancels the document; a cancelled row on a submitted document does not describe
