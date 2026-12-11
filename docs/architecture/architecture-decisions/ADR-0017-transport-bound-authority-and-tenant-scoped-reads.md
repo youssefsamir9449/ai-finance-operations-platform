@@ -46,8 +46,12 @@ what the platform asked for and the answer is what it got. It has no submit oper
 adapter still validates its own Company; the transport check is what makes a generic call unable to
 bypass it.
 
-**2a. Authorization is decided where the request is built.** Both agency clients authorize the platform
-operation their parsed route requires inside `request()`, not only in the typed methods above it. A
+**2a. Authorization is decided where the request is built.** All three clients authorize the platform
+operation their parsed route requires inside `request()`, not only in the typed methods above it: the two
+agency clients, and the customer `ErpNextClient`, whose route list, submit route (tied to the configured
+API version), precision method and metadata probe are named explicitly. Each boundary also declares its
+own route parameter policy - one dictionary shared between boundaries meant a parameter added for one
+widened the other - and a route with no declared parameters is refused. A
 caller who reaches the sending method directly is decided by the same authority: a boundary that grants
 nothing sends nothing, and a read grant does not authorize a write. The typed methods keep their own
 authorization as the first check; the boundary check is the same authority, never a weaker one.
