@@ -99,10 +99,10 @@ curl -s localhost:8000/healthz
 curl -s localhost:8000/readyz | jq
 ```
 
-`/healthz` reports liveness only. `/readyz` reports, per dependency, whether it is configured, and
-returns 503 when a dependency the process requires is missing. In the bootstrap every external
-dependency is unconfigured, so `/readyz` reports `degraded` and lists exactly what is missing
-rather than pretending to be ready.
+`/healthz` reports liveness only. `/readyz` reports, per dependency, whether it is configured and
+returns 503 when a dependency the deployment requires is missing. With `FINPLAT_ENVIRONMENT=local`
+it answers `ready` and lists every integration as `unconfigured`; with `staging` or `production` it
+answers 503 and names exactly what is missing, rather than pretending to be ready.
 
 ## Security posture
 
