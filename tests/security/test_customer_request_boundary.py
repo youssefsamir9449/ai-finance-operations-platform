@@ -16,6 +16,7 @@ import pytest
 from finance_platform.integrations.erpnext.client import (
     ERP_ROUTE_PARAMS,
     ErpNextClient,
+    ErpNextCompanyBinding,
     ErpRequestRefused,
     erp_route,
 )
@@ -40,6 +41,12 @@ class ScopedAuthorizer:
         self.allowed = frozenset(allowed)
         self.calls: list[str] = []
         self._base_url = base_url
+        self.customer_id = "cust-a"
+        self.site = "acme.frappe.test"
+        self.legal_entity = "ATL"
+        self.company = "Acme Trading LLC"
+        self.company_currency = "USD"
+        self.credential_ref = "customers/cust-a/erpnext"
 
     @property
     def transport_base_url(self) -> str:
@@ -70,10 +77,17 @@ def client(
     api_version: str = "v2",
     sleeps: Sleeps | None = None,
 ) -> ErpNextClient:
+    from finance_platform.integrations.erpnext.client import ErpNextCompanyBinding
+
     return ErpNextClient(
         SITE,
         api_key="key",
         api_secret="secret",
+        company_binding=ErpNextCompanyBinding(
+            customer_id="cust-a", site="acme.frappe.test", site_base_url=SITE,
+            secret_path="customers/cust-a/erpnext", legal_entity="ATL",
+            company="Acme Trading LLC", currency="USD",
+        ),
         api_version=api_version,
         authorizer=authorizer,
         client=fake.client(),
@@ -158,7 +172,7 @@ def test_a_submit_needs_the_submit_operation():
             "POST", "/api/v2/document/Purchase Invoice/PI-1/method/submit", json={}
         )
     assert fake.requests == []
-    submitting = ScopedAuthorizer((SUBMIT,))
+    submitting = ScopedAuthorizer((READ, SUBMIT))
     assert client(fake, submitting).submit_document("Purchase Invoice", "PI-1")["name"] == "PI-1"
     assert SUBMIT in submitting.calls
 
@@ -292,7 +306,7 @@ def test_the_supported_customer_workflows_still_work():
     fake.documents["PI-1"] = {"name": "PI-1", "docstatus": 0, "supplier": "SUP-1"}
     fake.gl_entries["PI-1"] = []
     bound = client(fake, ScopedAuthorizer((READ, WRITE, GL, SUBMIT)))
-    created = bound.create_document("Purchase Invoice", {"supplier": "SUP-1"})
+    created = bound.create_document("Purchase Invoice", {"supplier": "SUP-1", "company": "Acme Trading LLC"})
     assert created["name"]
     assert bound.get_document("Purchase Invoice", created["name"])["name"] == created["name"]
     assert bound.find_documents("Purchase Invoice", []) is not None
@@ -327,3 +341,105 @@ def test_every_route_has_a_declared_parameter_policy():
     """A route without a parameter decision is a route nobody has decided how to constrain."""
     for operation in ("list", "get", "create", "update", "count", "submit", "precision", "probe"):
         assert operation in ERP_ROUTE_PARAMS, operation
+
+
+@pytest.mark.parametrize("headers", [
+    {"Authorization": "token other:secret"}, {"authorization": "token other:secret"},
+    {"aUtHoRiZaTiOn": "token other:secret"}, {"Host": "evil.example.test"},
+    {"Proxy-Authorization": "Basic attacker"}, {"Forwarded": "host=evil.example.test"},
+    {"X-Forwarded-Host": "evil.example.test"}, {"X-Forwarded-Proto": "http"},
+    {"X-Original-URL": "/api/resource/User"}, {"X-Rewrite-URL": "/api/resource/User"},
+    {"X-Frappe-Site-Name": "other-site"}, {"Cookie": "sid=attacker"},
+    {"Set-Cookie": "sid=attacker"}, {"X-Custom-Header": "unapproved"},
+    {"Authorization": "token one:secret", "authorization": "token two:secret"},
+])
+def test_customer_request_does_not_accept_caller_controlled_headers(headers):
+    fake, sleeps = site(), Sleeps()
+    with pytest.raises(TypeError):
+        client(fake, ScopedAuthorizer((READ,)), sleeps=sleeps).request(
+            "GET", "/api/resource/Purchase Invoice/PI-1", headers=headers
+        )
+    assert fake.requests == [] and sleeps.calls == []
+
+
+@pytest.mark.parametrize("path", [
+    "/api//resource/Purchase Invoice", "/api/resource/Purchase Invoice?x=1",
+    "/api/resource/Purchase Invoice#frag", "/api/resource/Purchase%2FInvoice",
+    "/api/resource/%252e%252e/User", "/api/resource/./User",
+    "/api/resource/../User", "/api\\\\resource\\\\Purchase Invoice",
+])
+def test_customer_request_refuses_noncanonical_paths(path):
+    fake = site()
+    with pytest.raises(ErpRequestRefused):
+        client(fake, ScopedAuthorizer((READ, WRITE, GL, SUBMIT))).request("GET", path)
+    assert fake.requests == []
+
+
+def test_typed_precision_requires_gl_read_only():
+    fake = site()
+    assert client(fake, ScopedAuthorizer((GL,))).currency_precision(
+        company="Acme Trading LLC", currency="USD"
+    )
+    assert {row["field"] for row in fake.precision_requests} == {"debit", "credit"}
+    denied = site()
+    with pytest.raises(OperationNotPermitted):
+        client(denied, ScopedAuthorizer((READ,))).currency_precision(
+            company="Acme Trading LLC", currency="USD"
+        )
+    assert denied.requests == []
+
+
+def test_direct_v1_submit_requires_read_and_submit_and_reads_current_site_document():
+    fake = site()
+    fake.documents["PI-1"] = {
+        "name": "PI-1", "doctype": "Purchase Invoice", "company": "Acme Trading LLC",
+        "grand_total": 123.45, "supplier": "REAL",
+    }
+    bound = client(fake, ScopedAuthorizer((READ, SUBMIT)), api_version="v1")
+    bound.request(
+        "POST", "/api/method/frappe.client.submit",
+        json={"doc": {"doctype": "Purchase Invoice", "name": "PI-1", "grand_total": 0, "supplier": "FORGED"}},
+    )
+    assert [method for method, _ in fake.requests].count("GET") == 1
+    assert [method for method, _ in fake.requests].count("POST") == 1
+    assert fake.documents["PI-1"]["grand_total"] == 123.45
+
+
+@pytest.mark.parametrize("body", [
+    None, {}, {"doc": None}, {"doc": []}, {"doc": {"doctype": "Purchase Invoice"}},
+    {"doc": {"name": "PI-1"}}, {"doc": {"doctype": "", "name": "PI-1"}},
+    {"doc": {"doctype": "Purchase Invoice", "name": ""}},
+    {"doc": {"doctype": "Supplier", "name": "SUP-1"}},
+])
+def test_direct_v1_submit_rejects_invalid_document_references(body):
+    fake = site()
+    with pytest.raises(ErpRequestRefused):
+        client(fake, ScopedAuthorizer((READ, SUBMIT)), api_version="v1").request(
+            "POST", "/api/method/frappe.client.submit", json=body
+        )
+    assert fake.requests == []
+
+
+@pytest.mark.parametrize("permissions", [(READ,), (SUBMIT,)])
+def test_direct_v1_submit_needs_both_operation_grants(permissions):
+    fake = site()
+    with pytest.raises(OperationNotPermitted):
+        client(fake, ScopedAuthorizer(permissions), api_version="v1").request(
+            "POST", "/api/method/frappe.client.submit",
+            json={"doc": {"doctype": "Purchase Invoice", "name": "PI-1"}},
+        )
+    assert fake.requests == []
+
+
+def test_v1_direct_submit_foreign_company_stops_after_read_before_post():
+    fake = site()
+    fake.documents["PI-B"] = {
+        "name": "PI-B", "doctype": "Purchase Invoice", "company": "Beta Trading LLC"
+    }
+    with pytest.raises(ErpRequestRefused):
+        client(fake, ScopedAuthorizer((READ, SUBMIT)), api_version="v1").request(
+            "POST", "/api/method/frappe.client.submit",
+            json={"doc": {"doctype": "Purchase Invoice", "name": "PI-B"}},
+        )
+    assert [method for method, _ in fake.requests].count("GET") == 1
+    assert [method for method, _ in fake.requests].count("POST") == 0
