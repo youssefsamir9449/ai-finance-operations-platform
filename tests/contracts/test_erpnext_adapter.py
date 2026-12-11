@@ -81,19 +81,28 @@ def client(site: FakeErpNextSite, *, timeout: float = 5.0) -> ErpNextClient:
     )
 
 
+def test_company_binding() -> ErpNextCompanyBinding:
+    """A complete registry-shaped binding for isolated adapter transport tests."""
+    return ErpNextCompanyBinding(
+        customer_id="cust-a", site="acme.frappe.test",
+        site_base_url="https://erp.example.test",
+        secret_path="customers/cust-a/erpnext", legal_entity="ATL",
+        company="Acme Trading LLC", currency="USD",
+    )
 def test_auth_header_is_a_frappe_token():
     captured = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
         captured["auth"] = request.headers.get("authorization")
         captured["correlation"] = request.headers.get("x-correlation-id")
-        return httpx.Response(200, json={"data": {"name": "PI-1", "docstatus": 0}})
+        return httpx.Response(200, json={"data": {"name": "PI-1", "docstatus": 0, "company": "Acme Trading LLC"}})
 
     erp = ErpNextClient(
         "https://erp.example.test",
         api_key="key",
         api_secret="secret",
         authorizer=PermissiveAuthorizer(),
+        company_binding=test_company_binding(),
         idempotency=InMemoryIdempotencyStore(),
         client=httpx.Client(
             base_url="https://erp.example.test", transport=httpx.MockTransport(handler)
@@ -192,6 +201,7 @@ def test_auth_failure_is_not_retried():
         api_key="key",
         api_secret="secret",
         authorizer=PermissiveAuthorizer(),
+        company_binding=test_company_binding(),
         idempotency=InMemoryIdempotencyStore(),
         client=httpx.Client(
             base_url="https://erp.example.test", transport=httpx.MockTransport(handler)
@@ -210,13 +220,14 @@ def test_transient_read_is_retried():
         attempts["n"] += 1
         if attempts["n"] == 1:
             return httpx.Response(503, text="unavailable")
-        return httpx.Response(200, json={"data": {"name": "PI-1", "docstatus": 0}})
+        return httpx.Response(200, json={"data": {"name": "PI-1", "docstatus": 0, "company": "Acme Trading LLC"}})
 
     erp = ErpNextClient(
         "https://erp.example.test",
         api_key="key",
         api_secret="secret",
         authorizer=PermissiveAuthorizer(),
+        company_binding=test_company_binding(),
         idempotency=InMemoryIdempotencyStore(),
         client=httpx.Client(
             base_url="https://erp.example.test", transport=httpx.MockTransport(handler)
@@ -236,6 +247,7 @@ def test_timeout_is_reported_as_transient():
         api_key="key",
         api_secret="secret",
         authorizer=PermissiveAuthorizer(),
+        company_binding=test_company_binding(),
         idempotency=InMemoryIdempotencyStore(),
         client=httpx.Client(
             base_url="https://erp.example.test", transport=httpx.MockTransport(handler)
@@ -316,6 +328,7 @@ def test_frappe_server_messages_are_surfaced_in_the_error():
         api_key="key",
         api_secret="secret",
         authorizer=PermissiveAuthorizer(),
+        company_binding=test_company_binding(),
         idempotency=InMemoryIdempotencyStore(),
         client=httpx.Client(
             base_url="https://erp.example.test", transport=httpx.MockTransport(handler)
