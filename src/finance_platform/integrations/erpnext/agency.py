@@ -37,7 +37,7 @@ from finance_platform.domain.idempotency import (
     WriteResult,
 )
 from finance_platform.integrations.base import PermanentError
-from finance_platform.integrations.frappe.client import FrappeClient
+from finance_platform.integrations.frappe.client import FrappeClient, _normalise_url
 from finance_platform.security.authorization import (
     AgencyAuthorizer,
     AgencyContext,
@@ -85,12 +85,24 @@ class AgencyRequestRefused(PermanentError):
         super().__init__("agency_erpnext", operation, message)
 
 
-class AgencySiteTransport(FrappeClient):
-    """The agency Site's transport: drafts and reads only.
+#: DocTypes whose records belong to one Company on the agency Site. A write to one of these through
+#: the agency transport must name the agency's own Company, whoever the caller is.
+AGENCY_COMPANY_SCOPED_DOCTYPES: frozenset[str] = frozenset(
+    {QUOTATION, PROJECT, TIMESHEET, SALES_INVOICE, PAYMENT_ENTRY}
+)
 
-    `SUBMIT_OPERATION = None` is what makes the draft-only contract structural. A caller that reaches
-    for submission gets `UnsupportedOperation` from the transport itself, not a permission error that
-    a different credential could turn into a success.
+
+class AgencySiteTransport(FrappeClient):
+    """The agency Site's transport: drafts and reads only, on the agency's own DocTypes.
+
+    Three things are structural here rather than left to the typed adapter above it:
+
+    * `SUBMIT_OPERATION = None`, so submission raises `UnsupportedOperation` from the transport
+      itself instead of depending on a permission that a different credential could grant;
+    * `ALLOWED_DOCTYPES`, so a generic call cannot reach any DocType the agency operations do not
+      use;
+    * the Company check, so a generic create or update of a Company-scoped record cannot name another
+      Company even if it never passes through `AgencyErpNext`.
     """
 
     service = "agency_frappe"
@@ -98,6 +110,74 @@ class AgencySiteTransport(FrappeClient):
     WRITE_OPERATION = AGENCY_WRITE_OPERATION
     GL_READ_OPERATION = AGENCY_READ_OPERATION
     SUBMIT_OPERATION = None
+    ALLOWED_DOCTYPES = AGENCY_REQUIRED_DOCTYPES
+    COMPANY_SCOPED_DOCTYPES = AGENCY_COMPANY_SCOPED_DOCTYPES
+
+    @property
+    def company(self) -> str:
+        """The Company this transport may write for, from the authority it was composed with."""
+        return str(getattr(self._authorizer, "company", "") or "")
+
+    def ensure_authorizer(self, authorizer, *, allow_same_authority: bool = True) -> None:  # type: ignore[no-untyped-def]
+        """Only an agency boundary may drive the agency Site's transport.
+
+        `DenyAllAuthorizer` is allowed because it is the unbound state: it authorizes nothing, so
+        binding it cannot widen what this transport may do.
+        """
+        if not isinstance(authorizer, (AgencyAuthorizer, DenyAllAuthorizer)):
+            raise AgencyRequestRefused(
+                "bind authorizer",
+                "this transport belongs to the agency Site; a non-agency authorization boundary "
+                "cannot be bound to it",
+            )
+        super().ensure_authorizer(authorizer, allow_same_authority=allow_same_authority)
+
+    def _check_doctype(self, doctype: str, operation: str) -> None:
+        if doctype not in self.ALLOWED_DOCTYPES:
+            raise AgencyRequestRefused(
+                operation,
+                f"{doctype!r} is not one of the agency DocTypes this transport may touch",
+            )
+
+    def _check_company(self, doctype: str, document: Mapping[str, Any], operation: str) -> None:
+        if doctype not in self.COMPANY_SCOPED_DOCTYPES:
+            return
+        company = self.company
+        if not company:
+            raise AgencyRequestRefused(
+                operation,
+                "this transport has no agency Company bound to it, so a Company-scoped record "
+                "cannot be written",
+            )
+        supplied = str(document.get("company") or "").strip()
+        if supplied != company:
+            raise AgencyRequestRefused(
+                operation,
+                f"a {doctype} written through the agency transport must belong to the agency's "
+                f"Company {company!r}, not {supplied or 'no Company'!r}",
+            )
+
+    def get_document(self, doctype: str, name: str) -> dict[str, Any]:
+        self._check_doctype(doctype, f"get {doctype}")
+        return super().get_document(doctype, name)
+
+    def find_documents(self, doctype, filters, **kw):  # type: ignore[no-untyped-def]
+        self._check_doctype(doctype, f"list {doctype}")
+        return super().find_documents(doctype, filters, **kw)
+
+    def count_documents(self, doctype: str, filters) -> int:  # type: ignore[no-untyped-def]
+        self._check_doctype(doctype, f"count {doctype}")
+        return super().count_documents(doctype, filters)
+
+    def create_document(self, doctype: str, document) -> dict[str, Any]:  # type: ignore[no-untyped-def]
+        self._check_doctype(doctype, f"create {doctype}")
+        self._check_company(doctype, document, f"create {doctype}")
+        return super().create_document(doctype, document)
+
+    def update_document(self, doctype: str, name: str, document) -> dict[str, Any]:  # type: ignore[no-untyped-def]
+        self._check_doctype(doctype, f"update {doctype}")
+        self._check_company(doctype, document, f"update {doctype}")
+        return super().update_document(doctype, name, document)
 
 
 @dataclass(frozen=True)
@@ -159,6 +239,7 @@ class AgencyErpNext:
                     "__init__", "an agency adapter requires an agency authorization boundary"
                 )
             self._authorizer = authorizer
+            self.site = self.site or authorizer.site
         elif actor is not None and self.site:
             self._authorizer = AgencyAuthorizer(
                 AgencyContext(actor=actor, site=self.site, company=self.company)
@@ -168,8 +249,31 @@ class AgencyErpNext:
             self._authorizer = DenyAllAuthorizer(
                 "the agency adapter was constructed without an agency authorization boundary"
             )
+        if not self.site:
+            raise AgencyRequestRefused(
+                "__init__", "the agency adapter requires the agency Site it is bound to"
+            )
+        if not isinstance(self._authorizer, DenyAllAuthorizer):
+            if getattr(self._authorizer, "company", None) != self.company:
+                raise AgencyRequestRefused(
+                    "__init__",
+                    "the authorization boundary and the adapter name different Companies",
+                )
+            if _normalise_url(getattr(self._authorizer, "transport_base_url", "")) != _normalise_url(
+                self.site
+            ):
+                raise AgencyRequestRefused(
+                    "__init__",
+                    "the authorization boundary and the adapter name different Sites",
+                )
+        if _normalise_url(getattr(transport, "base_url", "")) != _normalise_url(self.site):
+            raise AgencyRequestRefused(
+                "__init__",
+                f"the transport talks to {getattr(transport, 'base_url', '')!r} but the adapter is "
+                f"bound to {self.site!r}",
+            )
         self._transport = transport
-        self._transport.bind_authorizer(self._authorizer)
+        self._transport.ensure_authorizer(self._authorizer)
         self._idempotency = idempotency
         self._writer = (
             IdempotentWriter(store=idempotency) if idempotency is not None else None

@@ -123,6 +123,16 @@ def build_activities(
             "temporal is not configured: the worker has no process engine to serve"
         )
 
+    if registry is None:
+        if settings.environment not in (Environment.LOCAL, Environment.CI):
+            raise ConfigurationError(
+                "no durable customer registry is configured: this deployment would run with an "
+                "empty in-memory registry, no customer bindings and a service account that could "
+                "authorize nothing. The worker refuses to start instead"
+            )
+        # Local and CI only: an empty registry is a development convenience, named as one.
+        registry = InMemoryClientRegistry()
+
     openbao = OpenBaoClient(
         settings.openbao.base_url or "",
         token=settings.openbao.token or "",
@@ -130,7 +140,6 @@ def build_activities(
         timeout=settings.openbao.timeout_seconds,
     )
     idempotency = idempotency or idempotency_store(settings)
-    registry = registry or InMemoryClientRegistry()
 
     def euron_for(customer_id: str) -> tuple[EuronClient, str]:
         """One Euron client per customer, bound to that customer's own project and agent.
@@ -192,7 +201,13 @@ def build_activities(
         approvals=build_approval_service(),
         store=store or UnconfiguredStore(),
         gateway=gateway,
-        service_account=service_account or service_account_for(registry),
+        service_account=service_account,
+        # Without an explicit actor, the bindings are re-read from the registry on every privileged
+        # call, so a newly provisioned customer becomes available and a removed one stops being
+        # authorized without a restart.
+        service_account_resolver=(
+            None if service_account is not None else lambda: service_account_for(registry)
+        ),
     )
 
 

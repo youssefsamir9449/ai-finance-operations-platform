@@ -77,7 +77,7 @@ from finance_platform.security.context import (
 from finance_platform.security.gateway import GatewayRequest, IntegrationGateway
 from finance_platform.security.identity import IdentityError
 from finance_platform.security.policy import authorize_operation
-from finance_platform.storage import ObjectStore
+from finance_platform.storage import DocumentOwnershipError, ObjectStore, read_document
 
 log = get_logger("finance_platform.activities.ap_invoice")
 
@@ -108,21 +108,27 @@ class APInvoiceActivities:
     #: The gateway and the service account's own context. Without both, posting is refused.
     gateway: IntegrationGateway | None = None
     service_account: ActorContext | None = None
+    #: Recomputes the service account from the authoritative registry at call time, so a customer
+    #: provisioned after the worker started is not invisible and a stale binding is not reused.
+    service_account_resolver: Callable[[], ActorContext] | None = None
     service_account_id: str = "finance-platform-service-account"
     validation_context: Callable[[APInvoiceRequest], ValidationContext] = lambda _r: ValidationContext()
     policy: ValidationPolicy = field(default_factory=ValidationPolicy)
-    _evidence: dict[str, EvidenceLog] = field(default_factory=dict)
+    #: Keyed by (customer, process): a process id is not globally unique, so two customers' process
+    #: 1 must not share one evidence chain.
+    _evidence: dict[tuple[str, str], EvidenceLog] = field(default_factory=dict)
 
     # -- helpers ---------------------------------------------------------
     def _evidence_log(self, request: APInvoiceRequest) -> EvidenceLog:
-        log_ = self._evidence.get(request.process_id)
+        key = (request.customer_id, request.process_id)
+        log_ = self._evidence.get(key)
         if log_ is None:
             log_ = EvidenceLog(
                 customer_id=request.customer_id,
                 process_id=request.process_id,
                 correlation_id=request.correlation_id,
             )
-            self._evidence[request.process_id] = log_
+            self._evidence[key] = log_
         return log_
 
     def _binding(self, request: APInvoiceRequest) -> SiteBindingInfo:
@@ -249,6 +255,7 @@ class APInvoiceActivities:
                 legal_entity=request.legal_entity,
                 credential_ref=binding.secret_path,
                 run_id=run_id,
+                site_base_url=binding.site_base_url,
             )
         )
 
@@ -286,7 +293,21 @@ class APInvoiceActivities:
             operation=EVIDENCE_READ_OPERATION,
             request=request,
         )
-        data = self.store.get(request.document.object_key)
+        try:
+            data = read_document(
+                self.store,
+                customer_id=request.customer_id,
+                object_key=request.document.object_key,
+                expected_sha256=request.document.sha256,
+            )
+        except DocumentOwnershipError as exc:
+            # The read is refused before any byte is returned: this is not a document this customer
+            # may see, or not the document that was received.
+            raise ApplicationError(
+                f"the document could not be read for this customer: {exc}",
+                type="DocumentOwnershipRefused",
+                non_retryable=True,
+            ) from exc
         extraction = self.extractor.convert(data, filename=request.document.filename)
         self._evidence_log(request).append(
             "document_extracted",
@@ -967,15 +988,27 @@ class APInvoiceActivities:
         )
         return outcome
 
+    def _service_account_actor(self) -> ActorContext | None:
+        """The service account as of now: a fixed actor, or the registry's current answer."""
+        if self.service_account is not None:
+            return self.service_account
+        if self.service_account_resolver is None:
+            return None
+        try:
+            return self.service_account_resolver()
+        except Exception:  # noqa: BLE001 - a resolver that cannot answer denies the operation
+            return None
+
     def _authorize_posting(self, request: APInvoiceRequest) -> CustomerAuthorizer:
         """The executing service account must hold the submit operation for this exact Site.
 
         The scope is minted by the worker's composition, not by this activity: an activity that
         could mint its own posting authority would make the check a formality.
         """
-        if self.gateway is None or self.service_account is None:
+        actor = self._service_account_actor()
+        if self.gateway is None or actor is None:
             raise ApplicationError(
-                "no integration gateway is configured; posting is refused",
+                "no integration gateway or service account is configured; posting is refused",
                 type="ScopeViolation",
                 non_retryable=True,
             )
@@ -983,7 +1016,7 @@ class APInvoiceActivities:
         try:
             self.gateway.authorize(
                 GatewayRequest(
-                    actor=self.service_account,
+                    actor=actor,
                     customer_id=request.customer_id,
                     legal_entity=request.legal_entity,
                     site=binding.site,
@@ -1001,7 +1034,8 @@ class APInvoiceActivities:
         return CustomerAuthorizer(
             CustomerContext(
                 gateway=self.gateway,
-                actor=self.service_account,
+                actor=actor,
+                site_base_url=binding.site_base_url,
                 customer_id=request.customer_id,
                 site=binding.site,
                 legal_entity=request.legal_entity,

@@ -484,13 +484,15 @@ def test_the_worker_composes_a_gateway_and_a_service_account():
     )
     acts = build_activities(settings)
     assert acts.gateway is not None
-    assert acts.service_account is not None
-    assert acts.service_account.kind is ActorKind.SERVICE_ACCOUNT
-    assert not acts.service_account.can(
-        __import__(
-            "finance_platform.security.context", fromlist=["Permission"]
-        ).Permission.APPROVE_TRANSACTION
-    )
+    # The bindings are re-read at call time rather than frozen at construction, and the resolved
+    # actor is a service account that may submit and may never approve.
+    assert acts.service_account_resolver is not None
+    actor = acts.service_account_resolver()
+    assert actor.kind is ActorKind.SERVICE_ACCOUNT
+    from finance_platform.security.context import Permission
+
+    assert not actor.can(Permission.APPROVE_TRANSACTION)
+    assert actor.can(Permission.SUBMIT_TO_ERPNEXT)
 
 
 # -- 7: no public raw-client escape from the draft-only adapter ----------

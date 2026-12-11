@@ -11,7 +11,7 @@ from decimal import Decimal
 from enum import Enum
 from typing import Any, Mapping
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 
 from finance_platform.domain.canonical import (
     ApprovalIdentity,
@@ -284,6 +284,13 @@ class DocumentReceipt(BaseModel):
     mime_type: str
     received_at: str
 
+    @field_validator("customer_id", "process_id", "object_key", "sha256", "filename")
+    @classmethod
+    def _required(cls, value: str, info: Any) -> str:
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{info.field_name} is required and must be non-empty")
+        return value
+
 
 class APInvoiceRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -313,6 +320,24 @@ class APInvoiceRequest(BaseModel):
     #: Reviewing is a different permission from preparing, so it is a different principal.
     reviewed_by_assertion: str | None = None
     required_approver_role: str | None = None
+
+    @model_validator(mode="after")
+    def _document_belongs_to_this_request(self) -> "APInvoiceRequest":
+        """The receipt and the request must name the same customer and the same process.
+
+        Two identities in one payload is one too many unless they agree. A receipt for another
+        customer, or from another process, is refused here - before any object is read, and before
+        any adapter is asked to do anything - rather than being checked somewhere downstream.
+        """
+        if self.document.customer_id != self.customer_id:
+            raise ValueError(
+                "the document receipt belongs to a different customer than the request"
+            )
+        if self.document.process_id != self.process_id:
+            raise ValueError(
+                "the document receipt belongs to a different process than the request"
+            )
+        return self
 
 
 class Decision(str, Enum):
