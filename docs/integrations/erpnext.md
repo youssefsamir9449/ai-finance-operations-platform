@@ -140,15 +140,15 @@ Site legitimately needs:
 
 | Route | Method | Required operation | Parameters |
 | --- | --- | --- | --- |
-| `/api/resource/{DocType}` | GET | `erpnext.read_document` | `filters`, `fields`, `limit_page_length`, `limit_start`, `order_by` |
-| `/api/resource/{DocType}/{name}` | GET | `erpnext.read_document` | none |
+| `/api/resource/{DocType}` | GET | `erpnext.read_document` for non-GL types; `erpnext.read_gl` for `GL Entry` | `filters`, `fields`, `limit_page_length`, `limit_start`, `order_by` |
+| `/api/resource/{DocType}/{name}` | GET | `erpnext.read_document` for non-GL types; `erpnext.read_gl` for `GL Entry` | none |
 | `/api/resource/{DocType}` | POST | `erpnext.create_draft` | none |
 | `/api/resource/{DocType}/{name}` | PUT | `erpnext.create_draft` | none |
 | `/api/v2/doctype/{DocType}/count` | GET | `erpnext.read_gl` | `filters` |
 | `/api/v2/document/{DocType}/{name}/method/submit` | POST | `erpnext.submit_document` | none, and only on a v2 client |
 | `/api/method/frappe.client.submit` | POST | `erpnext.submit_document` | none, and only on a v1 client |
 | `/api/method/finance_platform.api.get_company_gl_precision` | GET | `erpnext.read_gl` | `company`, `currency`, `field` (debit or credit) |
-| `/api/resource/{DocType}` | GET, probe shape | `erpnext.read_document` | exactly `fields=["name"]` and `limit_page_length=1` |
+| `/api/resource/{DocType}` | GET, metadata probe | `erpnext.read_document` for non-GL types; `erpnext.read_gl` for `GL Entry` | exactly `fields=["name"]` and `limit_page_length=1` |
 
 Everything else is refused before a request is built: an arbitrary `/api/method/...` RPC, the submit
 route of the other API version, a `DELETE`, a traversal, an absolute or protocol-relative URL, a
@@ -160,6 +160,8 @@ the request is actually built.
 The precision method is authorized as a GL read, not a document read: it exists to verify an accounting
 effect, and a caller that may read documents should not thereby be able to read the precision
 configuration.
+
+The GL completeness probe is a separate one-row, name-only `GL Entry` list query with its approved voucher/Company filters and an offset; it requires `erpnext.read_gl`, and is not the metadata probe.
 
 ### Registry-derived Company binding
 
