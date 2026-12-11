@@ -33,6 +33,11 @@ from finance_platform.domain.precision import (
     PrecisionUnavailable,
     resolve_gl_entry_precision,
 )
+from finance_platform.domain.idempotency import (
+    IdempotencyStore,
+    IdempotencyStoreUnavailable,
+    IdempotentWriter,
+)
 from finance_platform.integrations.base import (
     MalformedResponse,
     VerificationError,
@@ -91,6 +96,7 @@ class ErpNextClient(FrappeClient):
         api_secret: SecretStr | str,
         timeout: float = 20.0,
         api_version: str = "v2",
+        idempotency: IdempotencyStore | None = None,
         **kw: Any,
     ) -> None:
         super().__init__(
@@ -101,6 +107,7 @@ class ErpNextClient(FrappeClient):
             api_version=api_version,
             **kw,
         )
+        self._writer = IdempotentWriter(store=idempotency) if idempotency is not None else None
 
     # -- the GL-specific error contract ----------------------------------
     def find_documents(
@@ -287,6 +294,7 @@ class ErpNextClient(FrappeClient):
     def _precision_configuration(
         self, *, company: str, currency: str, field_name: str
     ) -> PrecisionConfiguration:
+        self._authorize(self.READ_OPERATION)
         response = self.request(
             "GET",
             f"/api/method/{PRECISION_METHOD}",
@@ -314,20 +322,63 @@ class ErpNextClient(FrappeClient):
         document: Mapping[str, Any],
         *,
         match_filters: Sequence[Sequence[Any]],
+        idempotency_key: str = "",
     ) -> DraftResult:
-        """Return an existing draft matching the business identity, or create one.
+        """Return the draft this logical write already produced, or create it once.
 
-        ERPNext has no idempotency header, so the platform checks before it writes. The residual
-        race is documented in docs/integrations/erpnext.md and mitigated by one workflow instance
-        per supplier invoice.
+        The durable record is what makes this safe to retry; the pre-read is only an adoption step
+        for a draft that already exists. A client composed without a store refuses the write instead
+        of creating a document nothing would remember, and an interrupted attempt is recorded as
+        uncertain rather than retried into a duplicate.
+
+        `idempotency_key` defaults to a key derived from the Doctype and the match filters, which is
+        the caller's statement of business identity.
         """
-        existing = self.find_documents(doctype, match_filters, limit=5)
-        drafts = [row for row in existing if int(row.get("docstatus", 0)) == 0]
-        if drafts:
+        if self._writer is None:
+            raise IdempotencyStoreUnavailable(
+                f"ensure_draft({doctype}) requires a durable idempotency store; none was "
+                "configured, so the write is refused rather than performed without a record"
+            )
+        key = idempotency_key or "draft:" + ":".join(
+            [doctype, *[f"{condition[0]}={condition[2]}" for condition in match_filters]]
+        )
+        if not match_filters and not idempotency_key:
+            raise IdempotencyStoreUnavailable(
+                f"ensure_draft({doctype}) needs either match filters or an explicit idempotency "
+                "key; without one there is no logical write to be idempotent about"
+            )
+
+        def find_existing() -> str | None:
+            existing = self.find_documents(doctype, match_filters, limit=5)
+            drafts = [row for row in existing if int(row.get("docstatus", 0)) == 0]
+            if not drafts:
+                return None
             name = str(drafts[0]["name"])
             log.info("reusing existing draft", extra={"doctype": doctype, "document": name})
-            return DraftResult(document=self.get_document(doctype, name), created=False)
-        return DraftResult(document=self.create_document(doctype, document), created=True)
+            return name
+
+        created: dict[str, Any] = {}
+
+        def create() -> str:
+            created_document = self.create_document(doctype, document)
+            created.update(created_document)
+            return str(created_document["name"])
+
+        result = self._writer.write(
+            key=key,
+            operation=f"erpnext.ensure_draft.{doctype}",
+            payload=dict(document),
+            create=create,
+            find_existing=find_existing,
+            reconcile=lambda: find_existing(),
+        )
+        if result.created and created:
+            # The create response is the document this call wrote; a read-back is only needed when
+            # the document was already there.
+            return DraftResult(document=created, created=True)
+        return DraftResult(
+            document=self.get_document(doctype, result.remote_ref), created=False
+        )
 
     # -- verification ----------------------------------------------------
     def verify_posted(

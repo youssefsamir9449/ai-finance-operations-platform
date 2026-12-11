@@ -311,14 +311,39 @@ event-driven observation with a periodic sweep of ERPNext's own documents and GL
 
 ## Idempotency
 
-ERPNext has no idempotency header. The platform therefore:
+ERPNext has no idempotency header, so the platform keeps the record itself.
 
-- derives a deterministic key per (customer, process instance, doctype, business reference);
-- before creating a draft, queries for an existing document with the same supplier invoice number
-  in the same Site and reuses it;
-- stores an idempotency record with the request hash and the resulting document name;
-- documents the residual race (two concurrent creations) as a known limitation, mitigated by the
-  workflow's single-instance-per-invoice guarantee.
+**What is implemented.** Every draft the platform creates goes through
+`finance_platform.domain.idempotency.IdempotentWriter` and a durable store
+(`storage/sql_idempotency.py`, with the same DDL in `migrations/0001_external_operations.sql` for the
+Postgres deployment):
+
+- a stable key per logical write — the supplier invoice's business identity for a customer draft,
+  the record's own identity for an agency `ensure_*` call, and an explicit key for an agency
+  commercial document;
+- a payload fingerprint, so the same key with a different payload is a **conflict** rather than a
+  second document;
+- a primary key on the idempotency key, claimed in one write transaction, so two concurrent attempts
+  cannot both create;
+- a stored remote document name, so a replay returns the document the first attempt created even
+  after a restart;
+- an `uncertain` state for a create whose response was lost or timed out. An uncertain operation is
+  **not** retried: it is reconciled against the Site, or it blocks until a human reconciles it.
+
+The pre-read by supplier invoice number is still there, but as an *adoption* step inside the record:
+it can recognise a draft that already exists, and it is not what makes the write safe.
+
+**What is not implemented, and is therefore not claimed.** A local record cannot stop a duplicate on
+the Site when the process dies between the Site's create and the local confirmation. Closing that
+needs the Site to carry the platform's key, which stock ERPNext does not do:
+
+- **Prerequisite:** a custom field `platform_operation_key` (Data, unique) on `Purchase Invoice` and
+  on the agency DocTypes the platform creates, added by the Site administrator as part of the
+  deployment. The adapter checks for it with `supports_field` and only sends it when the Site can
+  accept it.
+- **Without that field,** an ambiguous create stays uncertain and is not retried automatically. The
+  platform prefers a blocked operation to a duplicate invoice.
+- No claim is made that this field exists on any real Site: none has been inspected.
 
 ## What the platform never does
 
@@ -326,6 +351,10 @@ ERPNext has no idempotency header. The platform therefore:
 - Never mutates a submitted document. A correction is a reversal or amendment document.
 - Never reads or stores a ledger balance as its own record.
 - Never uses an ERPNext credential shared between customers.
+- Never exposes the generic Frappe client through the agency adapter. `AgencyErpNext` holds a
+  private transport and has no `client` property; its transport (`AgencySiteTransport`) has
+  `SUBMIT_OPERATION = None`, so submission is absent from it rather than merely unauthorised. The
+  generic client still exists for the customer Site paths, where an authorized activity uses it.
 
 ## Verification status
 

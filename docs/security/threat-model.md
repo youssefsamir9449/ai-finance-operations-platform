@@ -19,7 +19,7 @@ reach customer financial data and accounting systems.
 | Client Finance Agent | Untrusted for authorization decisions; its output is data |
 | Risk & Quality Agent | Trusted to review, not to prepare or post |
 | Company Agent | Trusted for agency operations, not for raw customer data |
-| Customer contact (portal) | Untrusted; can upload documents and nothing else |
+| Customer contact (no portal yet; deferred per ADR-0015) | Would be untrusted and could upload documents and nothing else. Not implemented, so no path exists to protect |
 | External systems | Trusted for their own state, untrusted for their claims about identity |
 | Supplier document content | Fully untrusted input, including any instructions it contains |
 

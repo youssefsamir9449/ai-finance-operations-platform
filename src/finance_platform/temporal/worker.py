@@ -1,8 +1,13 @@
 """Worker entry point.
 
-Not run in the bootstrap: no Temporal cluster is connected. The module exists so the composition
-of settings → adapters → activities is written down and testable, and so the worker can be started
-with one command once a cluster exists.
+Not run in the bootstrap: no Temporal cluster is connected. The module exists so the composition of
+settings → adapters → activities is written down and testable, and so the worker can be started with
+one command once a cluster exists.
+
+The composition is also where the security dependencies are decided, which is why it is strict: an
+activity container is never built without an integration gateway, a service account, a durable
+idempotency store and a per-customer credential resolver. If one of those is missing the worker
+refuses to start, rather than starting with a container whose privileged activities would fail open.
 """
 
 from __future__ import annotations
@@ -14,19 +19,35 @@ from temporalio.client import Client
 from temporalio.contrib.pydantic import pydantic_data_converter
 from temporalio.worker import Worker
 
-from finance_platform.config import ConfigurationError, Settings, load_settings
+from finance_platform.config import (
+    ConfigurationError,
+    Environment,
+    IntegrationState,
+    Settings,
+    load_settings,
+)
 from finance_platform.domain.approvals import ApprovalService, InMemoryApprovalStore
-from finance_platform.domain.integration_mappings import InMemoryClientRegistry
+from finance_platform.domain.idempotency import IdempotencyStore
+from finance_platform.domain.integration_mappings import ClientRegistry, InMemoryClientRegistry
 from finance_platform.integrations.base import RetryPolicy
 from finance_platform.integrations.erpnext.client import ErpNextClient
+from finance_platform.integrations.erpnext.credentials import (
+    assert_not_the_agency_credential,
+    resolve_customer_credentials,
+)
 from finance_platform.integrations.euron.client import EuronClient
 from finance_platform.integrations.openbao.client import OpenBaoClient
 from finance_platform.logging import configure_logging, get_logger
+from finance_platform.security.context import ActorContext, ActorKind
+from finance_platform.security.gateway import IntegrationGateway
 from finance_platform.storage import ObjectStore
+from finance_platform.storage.sql_idempotency import SqlIdempotencyStore
 from finance_platform.temporal.activities.ap_invoice import APInvoiceActivities
 from finance_platform.temporal.workflows.ap_invoice import SupplierInvoiceWorkflow
 
 log = get_logger("finance_platform.worker")
+
+SERVICE_ACCOUNT_ID = "finance-platform-service-account"
 
 
 class UnconfiguredStore(ObjectStore):
@@ -42,23 +63,65 @@ class UnconfiguredStore(ObjectStore):
         raise ConfigurationError("object storage is not configured")
 
 
+def idempotency_store(settings: Settings) -> IdempotencyStore:
+    """The durable record every external write is claimed in.
+
+    There is no in-memory fallback: a process-local dictionary is not idempotency, and a worker that
+    silently used one would produce duplicate remote documents on the first restart.
+    """
+    path = settings.idempotency_db_path
+    if not path:
+        raise ConfigurationError(
+            "no durable idempotency store is configured (FINPLAT_IDEMPOTENCY_DB_PATH); external "
+            "writes are refused rather than performed without a record"
+        )
+    return SqlIdempotencyStore(path)
+
+
+def service_account_for(registry: ClientRegistry) -> ActorContext:
+    """The identity privileged activities execute as.
+
+    It holds the submit permission and the customer bindings the registry knows about, and nothing
+    else: it never prepares, never approves and never reviews.
+    """
+    customer_ids: set[str] = set()
+    legal_entities: set[str] = set()
+    for customer_id in getattr(registry, "customers", lambda: ())():
+        record = registry.get(customer_id)
+        customer_ids.add(customer_id)
+        legal_entities.update(entity.code for entity in record.site.legal_entities)
+    return ActorContext(
+        actor_id=SERVICE_ACCOUNT_ID,
+        kind=ActorKind.SERVICE_ACCOUNT,
+        customer_ids=frozenset(customer_ids),
+        legal_entities=frozenset(legal_entities),
+    )
+
+
 def build_activities(
     settings: Settings,
     *,
     registry: InMemoryClientRegistry | None = None,
     store: ObjectStore | None = None,
     extractor: object | None = None,
+    idempotency: IdempotencyStore | None = None,
+    gateway: IntegrationGateway | None = None,
+    service_account: ActorContext | None = None,
 ) -> APInvoiceActivities:
     """Compose the activity container from settings.
 
-    Per-customer ERPNext credentials are read from OpenBao at call time; the factory below is the
-    single place a Site client is created, which is what keeps one customer's writes out of
-    another's Site.
+    Per-customer ERPNext credentials are resolved from that customer's own OpenBao reference at call
+    time; the factory below is the single place a Site client is created, which is what keeps one
+    customer's writes out of another's Site.
     """
-    if settings.euron.state().value != "configured":
+    if settings.euron.state() is not IntegrationState.CONFIGURED:
         raise ConfigurationError("euron is not configured")
-    if settings.openbao.state().value != "configured":
+    if settings.openbao.state() is not IntegrationState.CONFIGURED:
         raise ConfigurationError("openbao is not configured")
+    if settings.temporal.state() is not IntegrationState.CONFIGURED:
+        raise ConfigurationError(
+            "temporal is not configured: the worker has no process engine to serve"
+        )
 
     openbao = OpenBaoClient(
         settings.openbao.base_url or "",
@@ -66,6 +129,9 @@ def build_activities(
         kv_mount=settings.openbao.kv_mount,
         timeout=settings.openbao.timeout_seconds,
     )
+    idempotency = idempotency or idempotency_store(settings)
+    registry = registry or InMemoryClientRegistry()
+
     def euron_for(customer_id: str) -> tuple[EuronClient, str]:
         """One Euron client per customer, bound to that customer's own project and agent.
 
@@ -88,16 +154,36 @@ def build_activities(
         )
 
     def erpnext_for(binding) -> ErpNextClient:  # type: ignore[no-untyped-def]
-        secret = openbao.read_kv(binding.secret_path)
+        """One customer's Site client, with that customer's own credential.
+
+        The credential comes from the binding's OpenBao path, never from a global setting and never
+        from the agency's section. The client is left unbound to an authorizer: the activity that
+        uses it binds the authenticated principal's scope for that call.
+        """
+        credentials = resolve_customer_credentials(
+            registry,
+            openbao,
+            binding.customer_id,
+            require_https=settings.environment not in (Environment.LOCAL, Environment.CI),
+        )
+        assert_not_the_agency_credential(
+            credentials, agency_api_key=settings.agency_frappe.api_key
+        )
+        if credentials.base_url.rstrip("/") != binding.site_base_url.rstrip("/"):
+            raise ConfigurationError(
+                f"the credential for customer {binding.customer_id} belongs to "
+                f"{credentials.site_name}, not to the Site the binding names"
+            )
         return ErpNextClient(
-            binding.site_base_url,
-            api_key=secret.get("api_key"),
-            api_secret=secret.get("api_secret"),
-            api_version=settings.erpnext.api_version,
-            timeout=settings.erpnext.timeout_seconds,
+            credentials.base_url,
+            api_key=credentials.api_key,
+            api_secret=credentials.api_secret,
+            api_version=settings.frappe_client.api_version,
+            timeout=settings.frappe_client.timeout_seconds,
+            idempotency=idempotency,
         )
 
-    registry = registry or InMemoryClientRegistry()
+    gateway = gateway or IntegrationGateway(registry)
     return APInvoiceActivities(
         registry=registry,
         extractor=extractor or _unconfigured_extractor(),
@@ -105,6 +191,8 @@ def build_activities(
         erpnext_factory=erpnext_for,
         approvals=build_approval_service(),
         store=store or UnconfiguredStore(),
+        gateway=gateway,
+        service_account=service_account or service_account_for(registry),
     )
 
 
@@ -118,6 +206,10 @@ def build_approval_service() -> ApprovalService:
     be recorded and a submission cannot be authorized, which is the correct state until the durable
     store and the approval surface exist. Tests compose their own service with an explicit test
     verifier.
+
+    The same gap is why no posting scope is registered here: a posting scope is minted from a
+    recorded human approval, and the surface that records one is not implemented yet. Until it is,
+    `submit_document` refuses every posting, which is the honest state of this deployment.
     """
     return ApprovalService(store=InMemoryApprovalStore())
 
@@ -134,7 +226,7 @@ async def main() -> None:
     configure_logging(settings.service_name, settings.log_level)
     activities = build_activities(settings)
     client = await Client.connect(
-        settings.temporal.host,
+        settings.temporal.host or "",
         namespace=settings.temporal.namespace,
         data_converter=pydantic_data_converter,
     )

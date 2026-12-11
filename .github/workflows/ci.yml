@@ -1,10 +1,12 @@
 name: ci
 
 on:
+  # A fix branch is opened against `foundation`, so a pull request whose base is `foundation` has to
+  # run the same checks as one against `main`.
   push:
-    branches: [main, foundation]
+    branches: [main, foundation, "fix/**"]
   pull_request:
-    branches: [main]
+    branches: [main, foundation]
 
 permissions:
   contents: read

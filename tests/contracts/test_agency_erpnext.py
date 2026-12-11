@@ -28,6 +28,7 @@ from finance_platform.integrations.erpnext.agency import (
     TIMESHEET,
     AgencyErpNext,
     AgencyRequestRefused,
+    AgencySiteTransport,
 )
 from tests.frappe_fake import FakeFrappeSite
 
@@ -42,16 +43,24 @@ def site_with_doctypes() -> FakeFrappeSite:
 
 
 def agency(site: FakeFrappeSite, company: str = AGENCY) -> AgencyErpNext:
-    from finance_platform.integrations.frappe.client import FrappeClient
+    from finance_platform.domain.idempotency import InMemoryIdempotencyStore
+    from finance_platform.integrations.erpnext.agency import AgencySiteTransport
+    from tests.harness import agency_actor
 
-    client = FrappeClient(
+    transport = AgencySiteTransport(
         "https://agency.frappe.test",
         api_key="integration-key",
         api_secret="integration-secret",
         client=site.client(),
         sleep=lambda _s: None,
     )
-    return AgencyErpNext(client, company=company)
+    return AgencyErpNext(
+        transport,
+        company=company,
+        site="https://agency.frappe.test",
+        actor=agency_actor(),
+        idempotency=InMemoryIdempotencyStore(),
+    )
 
 
 def item(**overrides) -> dict:
@@ -169,6 +178,7 @@ def test_a_quotation_is_created_as_a_draft_with_the_price_list_it_was_given():
         selling_price_list="Standard Selling",
         price_list_currency="USD",
         plc_conversion_rate="1.000000",
+        idempotency_key="test-quotation-1",
     )
 
     assert record.doctype == QUOTATION
@@ -193,6 +203,7 @@ def test_a_quotation_without_items_is_refused_before_any_request():
             selling_price_list="Standard Selling",
             price_list_currency="USD",
             plc_conversion_rate="1.000000",
+            idempotency_key="test-quotation-1",
         )
     assert site.requests == []
 
@@ -209,6 +220,7 @@ def test_a_quotation_without_a_price_list_is_refused_rather_than_guessed():
             selling_price_list="",
             price_list_currency="USD",
             plc_conversion_rate="1.000000",
+            idempotency_key="test-quotation-1",
         )
     assert "selling_price_list" in str(exc.value)
     assert site.requests == []
@@ -219,7 +231,10 @@ def test_a_timesheet_needs_at_least_one_time_log():
     site = site_with_doctypes()
     with pytest.raises(AgencyRequestRefused):
         agency(site).create_timesheet(
-            employee="HR-EMP-0001", time_logs=[], naming_series="TS-.YYYY.-"
+            employee="HR-EMP-0001",
+            time_logs=[],
+            naming_series="TS-.YYYY.-",
+            idempotency_key="test-timesheet-1",
         )
     assert site.requests == []
 
@@ -230,6 +245,7 @@ def test_a_timesheet_is_created_with_its_logs():
         employee="HR-EMP-0001",
         time_logs=[{"activity_type": "Consulting", "hours": 2}],
         naming_series="TS-.YYYY.-",
+        idempotency_key="test-timesheet-1",
     )
     assert record.doctype == TIMESHEET
     [payload] = site.created(TIMESHEET)
@@ -250,6 +266,7 @@ def test_a_sales_invoice_needs_the_receivable_account_it_posts_to():
             price_list_currency="USD",
             plc_conversion_rate="1.000000",
             debit_to="",
+            idempotency_key="test-invoice-1",
         )
     assert "debit_to" in str(exc.value)
     assert site.requests == []
@@ -268,6 +285,7 @@ def test_a_sales_invoice_is_created_as_a_draft():
         plc_conversion_rate="1.000000",
         debit_to="Debtors - AS",
         project="PROJ-0001",
+        idempotency_key="test-invoice-1",
     )
     assert record.doctype == SALES_INVOICE
     [payload] = site.created(SALES_INVOICE)
@@ -291,6 +309,7 @@ def test_a_payment_entry_type_outside_the_pinned_options_is_refused():
             source_exchange_rate="1.000000",
             target_exchange_rate="1.000000",
             naming_series="PE-.YYYY.-",
+            idempotency_key="test-payment-1",
         )
     assert site.requests == []
 
@@ -311,6 +330,7 @@ def test_a_payment_entry_is_created_as_a_draft_with_its_references():
         target_exchange_rate="1.000000",
         naming_series="PE-.YYYY.-",
         references=[{"reference_doctype": SALES_INVOICE, "reference_name": "SINV-0001"}],
+        idempotency_key="test-payment-1",
     )
     assert record.doctype == PAYMENT_ENTRY
     [payload] = site.created(PAYMENT_ENTRY)
@@ -332,14 +352,43 @@ def test_a_site_validation_failure_is_a_permanent_error_and_never_a_silent_succe
             selling_price_list="Standard Selling",
             price_list_currency="USD",
             plc_conversion_rate="1.000000",
+            idempotency_key="test-quotation-1",
         )
     assert "Naming series" in str(exc.value)
 
 
 def test_a_missing_document_is_not_found():
+    from finance_platform.security.authorization import AgencyAuthorizer, AgencyContext
+    from finance_platform.security.context import AuthorizationError
+    from tests.harness import agency_actor
+
     site = site_with_doctypes()
+    unbound = AgencySiteTransport(
+        "https://agency.frappe.test",
+        api_key="integration-key",
+        api_secret="integration-secret",
+        client=site.client(),
+        sleep=lambda _s: None,
+    )
+    # An agency transport with no boundary refuses before it builds a request.
+    with pytest.raises(AuthorizationError):
+        unbound.get_document(PROJECT, "PROJ-9999")
+    assert site.requests == []
+
+    bound = AgencySiteTransport(
+        "https://agency.frappe.test",
+        api_key="integration-key",
+        api_secret="integration-secret",
+        client=site.client(),
+        sleep=lambda _s: None,
+        authorizer=AgencyAuthorizer(
+            AgencyContext(
+                actor=agency_actor(), site="https://agency.frappe.test", company=AGENCY
+            )
+        ),
+    )
     with pytest.raises(NotFoundError):
-        agency(site).client.get_document(PROJECT, "PROJ-9999")
+        bound.get_document(PROJECT, "PROJ-9999")
 
 
 def test_a_rejected_credential_on_the_agency_site_is_an_authentication_error():
@@ -372,9 +421,13 @@ def test_a_credential_without_the_role_reports_the_doctype_missing():
 
 def test_the_agency_client_is_bound_to_the_agency_site_not_a_customer_site():
     site = site_with_doctypes()
-    client = agency(site)
-    assert client.client.base_url == "https://agency.frappe.test"
-    assert "customer" not in client.client.base_url
+    adapter = agency(site)
+    # No public raw client: the transport is not reachable through the adapter, so the draft-only
+    # contract cannot be stepped around by grabbing it.
+    assert not hasattr(adapter, "client")
+    assert not hasattr(adapter, "_client")
+    assert adapter.site == "https://agency.frappe.test"
+    assert "customer" not in adapter.site
 
 
 def test_an_unreachable_site_is_a_transient_error_on_a_read_and_is_retried():
@@ -390,4 +443,5 @@ def test_forbidden_writes_are_refused_without_a_retry():
     site.forbidden.add(CUSTOMER)
     with pytest.raises(ForbiddenError):
         agency(site).ensure_customer("Acme Trading LLC")
-    assert len(site.requests) == 1
+    # Nothing was written and the refusal was not retried.
+    assert site.writes() == []

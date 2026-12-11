@@ -25,6 +25,8 @@ from finance_platform.integrations.erpnext.client import (
     PostingUnverifiable,
     ErpNextClient,
 )
+from finance_platform.domain.idempotency import InMemoryIdempotencyStore
+from tests.harness import PermissiveAuthorizer
 from tests.fakes import FakeErpNextSite
 from tests.slice_fixtures import build, request, submitted
 
@@ -38,6 +40,8 @@ def client(site: FakeErpNextSite) -> ErpNextClient:
         "https://erp.example.test",
         api_key="key",
         api_secret="secret",
+        authorizer=PermissiveAuthorizer(),
+        idempotency=InMemoryIdempotencyStore(),
         client=site.client(),
         sleep=lambda _s: None,
     )

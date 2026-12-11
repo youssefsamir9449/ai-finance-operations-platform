@@ -1,12 +1,23 @@
 """Configuration loading and environment safety checks.
 
-Every integration is optional at the type level and required at the deployment level: a
-production process refuses to start when a dependency it needs is not configured, rather than
-failing on the first request.
+Every integration is optional at the type level and required at the deployment level: a production
+process refuses to start when a dependency it needs is not configured, rather than failing on the
+first request.
+
+Two credential models are kept apart here, because conflating them is how a shared credential ends up
+in production:
+
+* the **agency** Site has one global section, because there is one agency Site, and its credential is
+  the agency's own;
+* a **customer** Site has no global credential at all. Each customer's Site binding names the OpenBao
+  path that holds that customer's key/secret, and the credential is resolved at the trusted execution
+  boundary for that customer. `FrappeClientSettings` holds only what is genuinely shared: the API
+  version and the timeout.
 """
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Literal
@@ -30,6 +41,22 @@ class IntegrationState(str, Enum):
     CONFIGURED = "configured"
     UNCONFIGURED = "unconfigured"
     INVALID = "invalid"
+
+
+class ReadinessState(str, Enum):
+    """What a readiness answer actually established.
+
+    The distinctions matter: "configured" is a statement about this process's settings, "healthy" is
+    a statement about a dependency that was actually asked, and "not_probed" is the honest answer when
+    nothing was asked. None of them may be reported as another.
+    """
+
+    CONFIGURED = "configured"
+    NOT_CONFIGURED = "not_configured"
+    NOT_PROBED = "not_probed"
+    HEALTHY = "healthy"
+    UNHEALTHY = "unhealthy"
+    CAPABILITY_UNAVAILABLE = "capability_unavailable"
 
 
 class _Section(BaseModel):
@@ -56,16 +83,23 @@ class AgencyFrappeSettings(_Section):
     the roles the integration user holds. The credential is a dedicated integration user's API
     key/secret held in OpenBao, never an employee account and never an Administrator. See
     docs/integrations/frappe-crm.md and docs/architecture/architecture-decisions/ADR-0015.
+
+    `company` is the agency's legal Company on that Site. It is required, because every agency record
+    is created inside a Company and the adapter refuses to guess one.
     """
 
     base_url: str | None = None
     api_key: SecretStr | None = None
     api_secret: SecretStr | None = None
+    company: str | None = None
     api_version: Literal["v1", "v2"] = "v2"
     timeout_seconds: float = Field(default=20.0, gt=0)
 
     def state(self) -> IntegrationState:
-        return _state(required=True, values=(self.base_url, self.api_key, self.api_secret))
+        return _state(
+            required=True,
+            values=(self.base_url, self.api_key, self.api_secret, self.company),
+        )
 
 
 class EuronSettings(_Section):
@@ -78,16 +112,22 @@ class EuronSettings(_Section):
         return _state(required=True, values=(self.base_url, self.api_key, self.project_id))
 
 
-class ErpNextSettings(_Section):
-    base_url: str | None = None
-    api_key: SecretStr | None = None
-    api_secret: SecretStr | None = None
-    #: Which Frappe HTTP API the Site exposes. v2 is the framework's current surface.
+class FrappeClientSettings(_Section):
+    """Settings shared by every Frappe/ERPNext client. Deliberately credential-free.
+
+    Customer Sites are addressed by their own binding and their own OpenBao secret reference, so a
+    global customer URL, API key or API secret is not part of this model and is not accepted here: a
+    deployment that sets `FINPLAT_ERPNEXT__API_KEY` is telling the platform to share one credential
+    across customers, and it is refused at load time rather than ignored.
+    """
+
+    #: Which Frappe HTTP API the Sites expose. v2 is the framework's current surface.
     api_version: Literal["v1", "v2"] = "v2"
     timeout_seconds: float = Field(default=20.0, gt=0)
 
     def state(self) -> IntegrationState:
-        return _state(required=True, values=(self.base_url, self.api_key, self.api_secret))
+        # Nothing has to be supplied: these are defaults every deployment shares.
+        return IntegrationState.CONFIGURED
 
 
 class FrappePressSettings(_Section):
@@ -119,9 +159,18 @@ class OpenBaoSettings(_Section):
 
 
 class TemporalSettings(_Section):
-    host: str = "localhost:7233"
+    """The finance process engine's connection.
+
+    `host` has no default. A default of `localhost:7233` would let a production deployment look
+    configured while pointing at nothing, so it has to be stated. A stated host is still only a
+    statement about configuration: reachability is established by the readiness probe, never by the
+    presence of this value.
+    """
+
+    host: str | None = None
     namespace: str = "finance"
     task_queue: str = "finance-processes"
+    connect_timeout_seconds: float = Field(default=5.0, gt=0)
 
     def state(self) -> IntegrationState:
         return _state(required=True, values=(self.host,))
@@ -131,11 +180,21 @@ class TemporalSettings(_Section):
 class ReadinessReport:
     """Per-dependency readiness, reported by /readyz and used at startup.
 
-    Two different questions are kept apart. `states` and `required_missing` answer whether this
-    deployment is configured; `capabilities` and `capability_missing` answer whether the Site it
-    talks to actually has the apps and DocTypes the platform uses. A deployment is ready only when
-    both are satisfied, and a capability probe that was never taken is reported as absent rather
-    than assumed to pass.
+    Three different questions are kept apart:
+
+    * `states` and `required_missing` answer whether this deployment is configured;
+    * `capabilities`, `capability_missing` and `probe` answer whether the Sites it talks to actually
+      have the apps and DocTypes the platform uses, and whether that question was asked at all;
+    * `dependencies` and `dependency_missing` answer whether a dependency that has no DocTypes of its
+      own - Temporal - actually answered.
+
+    A deployment is ready only when every applicable question was asked and answered well. A
+    capability probe that was never taken is reported as `not_probed`, and outside local development
+    that alone makes the deployment not ready.
+
+    `unverified` lists what this endpoint deliberately does not prove: per-customer Site capability,
+    write and submit permissions, and operation authorization. Those stay release gates, and saying so
+    here is the difference between an honest readiness answer and a false one.
     """
 
     environment: str
@@ -143,30 +202,64 @@ class ReadinessReport:
     required_missing: tuple[str, ...] = ()
     capabilities: dict[str, str] = field(default_factory=dict)
     capability_missing: tuple[str, ...] = ()
+    dependencies: dict[str, str] = field(default_factory=dict)
+    dependency_missing: tuple[str, ...] = ()
+    probe: str = ReadinessState.NOT_PROBED.value
+    capability_probe_required: bool = False
+    unverified: tuple[str, ...] = ()
 
     @property
     def ready(self) -> bool:
-        return not self.required_missing and not self.capability_missing
+        if self.required_missing or self.capability_missing or self.dependency_missing:
+            return False
+        if self.capability_probe_required and self.probe != ReadinessState.HEALTHY.value:
+            return False
+        return True
+
+    @property
+    def scope(self) -> str:
+        return (
+            "configuration_and_capabilities"
+            if self.probe == ReadinessState.HEALTHY.value
+            else "configuration_only"
+        )
 
     def as_dict(self) -> dict[str, object]:
         return {
             "status": "ready" if self.ready else "degraded",
             "environment": self.environment,
+            "scope": self.scope,
             "integrations": dict(self.states),
             "required_missing": list(self.required_missing),
             "capabilities": dict(self.capabilities),
             "capability_missing": list(self.capability_missing),
+            "capabilities_probed": self.probe,
+            "dependencies": dict(self.dependencies),
+            "dependency_missing": list(self.dependency_missing),
+            "unverified": list(self.unverified),
         }
 
 
 #: Dependencies a deployed process must have. Local and CI runs need none of them.
+#:
+#: Customer ERPNext is deliberately absent: there is no global customer credential or URL to require.
+#: Each customer's Site is reached through that customer's own binding and secret reference.
 PRODUCTION_REQUIRED: tuple[str, ...] = (
     "agency_frappe",
     "euron",
-    "erpnext",
     "frappe_press",
     "docling",
     "openbao",
+    "temporal",
+)
+
+#: What a readiness probe of the global integrations cannot establish. Kept in one place so the
+#: documentation, the endpoint and the release gates say the same thing.
+READINESS_UNVERIFIED: tuple[str, ...] = (
+    "per-customer ERPNext Site capability (resolved per customer at execution time)",
+    "write, submit and cancel permission of the integration users",
+    "operation authorization on the Sites (a read-only DocType probe proves no write permission)",
+    "live end-to-end behaviour against a real Frappe, ERPNext or Temporal deployment",
 )
 
 
@@ -183,35 +276,39 @@ class Settings(BaseSettings):
     environment: Environment = Environment.LOCAL
     service_name: str = "finance-platform"
     log_level: str = "INFO"
+    #: Where the durable idempotency records live. Required outside local development: without it
+    #: external writes are refused rather than performed without a record.
+    idempotency_db_path: str | None = None
 
     agency_frappe: AgencyFrappeSettings = Field(default_factory=AgencyFrappeSettings)
     euron: EuronSettings = Field(default_factory=EuronSettings)
-    erpnext: ErpNextSettings = Field(default_factory=ErpNextSettings)
+    frappe_client: FrappeClientSettings = Field(default_factory=FrappeClientSettings)
     frappe_press: FrappePressSettings = Field(default_factory=FrappePressSettings)
     docling: DoclingSettings = Field(default_factory=DoclingSettings)
     openbao: OpenBaoSettings = Field(default_factory=OpenBaoSettings)
     temporal: TemporalSettings = Field(default_factory=TemporalSettings)
 
     def sections(self) -> dict[str, _Section]:
+        """The integration sections, one per dependency. Shared client settings are not one."""
         return {
             "agency_frappe": self.agency_frappe,
             "euron": self.euron,
-            "erpnext": self.erpnext,
             "frappe_press": self.frappe_press,
             "docling": self.docling,
             "openbao": self.openbao,
             "temporal": self.temporal,
         }
 
+    @property
+    def requires_capability_probe(self) -> bool:
+        return self.environment in (Environment.STAGING, Environment.PRODUCTION)
+
     def integration_states(self) -> dict[str, IntegrationState]:
         return {name: section.state() for name, section in self.sections().items()}
 
     def readiness(self) -> ReadinessReport:
         states = self.integration_states()
-        required = PRODUCTION_REQUIRED if self.environment in (
-            Environment.STAGING,
-            Environment.PRODUCTION,
-        ) else ()
+        required = PRODUCTION_REQUIRED if self.requires_capability_probe else ()
         missing = tuple(
             name for name in required if states[name] is not IntegrationState.CONFIGURED
         )
@@ -219,11 +316,25 @@ class Settings(BaseSettings):
             environment=self.environment.value,
             states={name: state.value for name, state in states.items()},
             required_missing=missing,
+            capability_probe_required=self.requires_capability_probe,
+            unverified=READINESS_UNVERIFIED,
         )
 
     def validate_for_environment(self) -> None:
         """Fail fast when the configuration would be unsafe for the declared environment."""
         problems: list[str] = []
+
+        # A global customer credential is not part of this model. Rather than ignore the variables a
+        # previous deployment may still set, they are refused: silently ignoring them is how a shared
+        # credential stays in an environment file long after the code stopped using it.
+        retired = sorted(
+            name for name in os.environ if name.startswith("FINPLAT_ERPNEXT__")
+        )
+        if retired:
+            problems.append(
+                "customer ERPNext credentials are resolved per customer from OpenBao, not from "
+                "global settings: remove " + ", ".join(retired)
+            )
 
         if self.log_level.upper() in {"DEBUG", "TRACE"} and self.environment in (
             Environment.STAGING,
@@ -243,6 +354,13 @@ class Settings(BaseSettings):
                 base_url = getattr(section, "base_url", None)
                 if base_url and not base_url.startswith("https://"):
                     problems.append(f"{name} must use https outside local development")
+
+        if self.environment in (Environment.STAGING, Environment.PRODUCTION):
+            if not self.idempotency_db_path:
+                problems.append(
+                    "no durable idempotency store is configured: external writes would have no "
+                    "record and are refused"
+                )
 
         report = self.readiness()
         if report.required_missing:

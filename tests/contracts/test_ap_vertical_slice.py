@@ -34,11 +34,19 @@ from finance_platform.domain.integration_mappings import (
     LegalEntity,
 )
 from finance_platform.integrations.base import VerificationError
+from finance_platform.domain.idempotency import InMemoryIdempotencyStore
 from finance_platform.integrations.erpnext.client import ErpNextClient
 from finance_platform.storage import InMemoryObjectStore
 from finance_platform.temporal.activities.ap_invoice import APInvoiceActivities
 from tests.fakes import FakeErpNextSite, FakeEuron, FakeExtractor
-from tests.harness import claims, decide, posting_gateway, service
+from tests.harness import (
+    PREPARER_ASSERTION,
+    REVIEWER_ASSERTION,
+    claims,
+    decide,
+    posting_gateway,
+    service,
+)
 
 DOCUMENT = b"%PDF-1.4 fake supplier invoice INV-1"
 CORRELATION = "fin-slice-001"
@@ -92,6 +100,7 @@ def build(site: FakeErpNextSite | None = None, **overrides):
             api_secret="secret",
             client=site.client(),
             sleep=lambda _s: None,
+            idempotency=InMemoryIdempotencyStore(),
         ),
         approvals=service(),
         store=store,
@@ -125,6 +134,8 @@ def request(**overrides) -> APInvoiceRequest:
         tax_total=Decimal("14.00"),
         grand_total=Decimal("114.00"),
         prepared_by="client-finance-agent",
+        prepared_by_assertion=PREPARER_ASSERTION,
+        reviewed_by_assertion=REVIEWER_ASSERTION,
     )
     values.update(overrides)
     return APInvoiceRequest(**values)

@@ -46,11 +46,32 @@ class LegalEntity:
 
 @dataclass(frozen=True)
 class ErpNextSiteBinding:
+    """One customer's ERPNext Site, its own credential reference, and its legal entities.
+
+    A binding without a secret path is not a binding: the platform would have a Site it can address
+    and no credential it is allowed to use, and the tempting next step is a shared one. It is refused
+    at construction instead.
+    """
+
     site_name: str
     base_url: str
     secret_path: str
     legal_entities: tuple[LegalEntity, ...]
     company_currency: str
+
+    def __post_init__(self) -> None:
+        if not self.site_name or not self.site_name.strip():
+            raise MappingError("an ERPNext Site binding requires a Site name")
+        if not self.base_url or not self.base_url.strip():
+            raise MappingError(f"the Site binding for {self.site_name} requires a Site URL")
+        if not self.secret_path or not self.secret_path.strip():
+            raise MappingError(
+                f"the Site binding for {self.site_name} requires its own OpenBao secret path"
+            )
+        if not self.legal_entities:
+            raise MappingError(
+                f"the Site binding for {self.site_name} requires at least one legal entity"
+            )
 
     def resolve_entity(self, code: str) -> LegalEntity:
         for entity in self.legal_entities:

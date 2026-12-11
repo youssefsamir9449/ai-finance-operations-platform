@@ -1,3 +1,10 @@
+"""Configuration: two credential models, one of which has no global credentials at all.
+
+The agency Site is one Site with one section. A customer Site is reached through that customer's own
+binding and its own OpenBao reference, so there is no global customer URL, API key or API secret to
+require, to share, or to leave lying in an environment file.
+"""
+
 import pytest
 
 from finance_platform.config import (
@@ -5,6 +12,7 @@ from finance_platform.config import (
     Environment,
     IntegrationState,
     Settings,
+    TemporalSettings,
     load_settings,
 )
 
@@ -14,34 +22,56 @@ def test_local_settings_need_no_integrations():
     report = settings.readiness()
     assert report.ready is True
     assert report.required_missing == ()
-    for name in ("agency_frappe", "euron", "erpnext", "frappe_press", "docling", "openbao"):
+    for name in ("agency_frappe", "euron", "frappe_press", "docling", "openbao", "temporal"):
         assert report.states[name] == "unconfigured", name
+
+
+def test_customer_erpnext_is_not_a_global_dependency():
+    """There is no shared customer credential, so there is nothing global to be missing."""
+    settings = Settings(environment=Environment.PRODUCTION)
+    report = settings.readiness()
+    assert "erpnext" not in report.states
+    assert "erpnext" not in report.required_missing
+    assert "agency_frappe" in report.required_missing
 
 
 def test_production_requires_its_dependencies():
     settings = Settings(environment=Environment.PRODUCTION)
     report = settings.readiness()
     assert report.ready is False
-    assert "erpnext" in report.required_missing
+    assert "agency_frappe" in report.required_missing
+    assert "temporal" in report.required_missing
     with pytest.raises(ConfigurationError) as exc:
         settings.validate_for_environment()
     assert "required integrations are not configured" in str(exc.value)
 
 
-def test_partially_configured_section_is_invalid():
-    settings = Settings(erpnext={"base_url": "https://erp.example.test"})  # type: ignore[arg-type]
-    assert settings.integration_states()["erpnext"] is IntegrationState.INVALID
+def test_a_partially_configured_section_is_invalid():
+    settings = Settings(agency_frappe={"base_url": "https://agency.frappe.test"})  # type: ignore[arg-type]
+    assert settings.integration_states()["agency_frappe"] is IntegrationState.INVALID
     with pytest.raises(ConfigurationError):
         settings.validate_for_environment()
+
+
+def test_the_agency_company_is_part_of_the_agency_connection():
+    settings = Settings(
+        agency_frappe={
+            "base_url": "https://agency.frappe.test",
+            "api_key": "k",
+            "api_secret": "s",
+        }  # type: ignore[arg-type]
+    )
+    assert settings.integration_states()["agency_frappe"] is IntegrationState.INVALID
 
 
 def test_plain_http_is_refused_outside_local():
     settings = Settings(
         environment=Environment.STAGING,
-        erpnext={
-            "base_url": "http://erp.example.test",
+        agency_frappe={
+            "base_url": "http://agency.frappe.test",
             "api_key": "k",
             "api_secret": "s",
+            "company": "Agency Studio LLC",
         },  # type: ignore[arg-type]
     )
     with pytest.raises(ConfigurationError) as exc:
@@ -62,6 +92,7 @@ def test_secrets_are_not_in_repr():
             "base_url": "https://agency.frappe.test",
             "api_key": "integration-key",
             "api_secret": "super-secret-token",
+            "company": "Agency Studio LLC",
         }  # type: ignore[arg-type]
     )
     assert "super-secret-token" not in repr(settings)
@@ -70,11 +101,12 @@ def test_secrets_are_not_in_repr():
 
 
 def test_env_prefix_and_nesting(monkeypatch):
-    monkeypatch.setenv("FINPLAT_ERPNEXT__BASE_URL", "https://erp.example.test")
-    monkeypatch.setenv("FINPLAT_ERPNEXT__API_KEY", "key")
-    monkeypatch.setenv("FINPLAT_ERPNEXT__API_SECRET", "secret")
+    monkeypatch.setenv("FINPLAT_AGENCY_FRAPPE__BASE_URL", "https://agency.frappe.test")
+    monkeypatch.setenv("FINPLAT_AGENCY_FRAPPE__API_KEY", "key")
+    monkeypatch.setenv("FINPLAT_AGENCY_FRAPPE__API_SECRET", "secret")
+    monkeypatch.setenv("FINPLAT_AGENCY_FRAPPE__COMPANY", "Agency Studio LLC")
     settings = load_settings()
-    assert settings.integration_states()["erpnext"] is IntegrationState.CONFIGURED
+    assert settings.integration_states()["agency_frappe"] is IntegrationState.CONFIGURED
 
 
 def test_production_requires_the_agency_frappe_connection():
@@ -98,6 +130,7 @@ def test_the_agency_frappe_connection_comes_from_the_environment(monkeypatch):
     monkeypatch.setenv("FINPLAT_AGENCY_FRAPPE__BASE_URL", "https://agency.frappe.test")
     monkeypatch.setenv("FINPLAT_AGENCY_FRAPPE__API_KEY", "integration-key")
     monkeypatch.setenv("FINPLAT_AGENCY_FRAPPE__API_SECRET", "integration-secret")
+    monkeypatch.setenv("FINPLAT_AGENCY_FRAPPE__COMPANY", "Agency Studio LLC")
     settings = load_settings()
     assert settings.integration_states()["agency_frappe"] is IntegrationState.CONFIGURED
 
@@ -106,3 +139,68 @@ def test_a_fuorix_section_is_no_longer_accepted():
     """The retired integration's configuration is rejected outright, not ignored."""
     with pytest.raises(Exception):
         Settings(fuorix={"base_url": "https://fuorix.example.test"})  # type: ignore[arg-type]
+
+
+# -- the credential model ------------------------------------------------
+def test_a_global_customer_erpnext_credential_is_not_part_of_the_settings():
+    """A shared customer credential cannot be configured, so it cannot be shared by accident."""
+    with pytest.raises(Exception):
+        Settings(
+            erpnext={
+                "base_url": "https://erp.example.test",
+                "api_key": "k",
+                "api_secret": "s",
+            }  # type: ignore[arg-type]
+        )
+
+
+def test_a_global_customer_credential_in_the_environment_is_refused(monkeypatch):
+    monkeypatch.setenv("FINPLAT_ERPNEXT__BASE_URL", "https://erp.example.test")
+    monkeypatch.setenv("FINPLAT_ERPNEXT__API_KEY", "shared-key")
+    monkeypatch.setenv("FINPLAT_ERPNEXT__API_SECRET", "shared-secret")
+    with pytest.raises(ConfigurationError) as exc:
+        load_settings()
+    assert "per customer from OpenBao" in str(exc.value)
+
+
+def test_shared_client_settings_keep_the_protocol_defaults():
+    settings = Settings()
+    assert settings.frappe_client.api_version == "v2"
+    assert settings.frappe_client.timeout_seconds > 0
+
+
+def test_temporal_has_no_default_host():
+    """A default of localhost:7233 would let production look configured while pointing nowhere."""
+    assert TemporalSettings().host is None
+    assert TemporalSettings().state() is IntegrationState.UNCONFIGURED
+
+
+def test_production_requires_a_durable_idempotency_store():
+    settings = Settings(environment=Environment.PRODUCTION)
+    with pytest.raises(ConfigurationError) as exc:
+        settings.validate_for_environment()
+    assert "idempotency" in str(exc.value)
+
+
+def test_production_readiness_is_not_claimed_from_configuration_alone():
+    """Configuration readiness outside local development is never reported as readiness."""
+    settings = Settings(
+        environment=Environment.PRODUCTION,
+        idempotency_db_path="/var/lib/finance-platform/idempotency.db",
+        agency_frappe={
+            "base_url": "https://agency.frappe.test",
+            "api_key": "k",
+            "api_secret": "s",
+            "company": "Agency Studio LLC",
+        },  # type: ignore[arg-type]
+        euron={"base_url": "https://euron.test", "api_key": "k", "project_id": "p"},  # type: ignore[arg-type]
+        frappe_press={"base_url": "https://press.test", "api_key": "k", "api_secret": "s"},  # type: ignore[arg-type]
+        docling={"base_url": "https://docling.test"},  # type: ignore[arg-type]
+        openbao={"base_url": "https://bao.test", "token": "t"},  # type: ignore[arg-type]
+        temporal={"host": "temporal.internal:7233"},  # type: ignore[arg-type]
+    )
+    report = settings.readiness()
+    assert report.required_missing == ()
+    # Every dependency is configured, and nothing has been probed yet.
+    assert report.probe == "not_probed"
+    assert report.ready is False
