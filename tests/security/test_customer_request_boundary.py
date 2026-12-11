@@ -342,8 +342,9 @@ def test_individual_gl_entry_read_requires_gl_read_not_document_read():
     fake = site()
     original = fake.handle
     def handle(request_: httpx.Request) -> httpx.Response:
-        if request_.url.path == "/api/resource/GL%20Entry/GLE-1":
+        if request_.url.path in {"/api/resource/GL%20Entry/GLE-1", "/api/resource/GL Entry/GLE-1"}:
             fake.requests.append((request_.method, "/api/resource/GL Entry/GLE-1"))
+            fake.query_requests.append(dict(request_.url.params))
             return httpx.Response(200, json={"data": {
                 "name": "GLE-1", "doctype": "GL Entry", "company": "Acme Trading LLC",
             }})
