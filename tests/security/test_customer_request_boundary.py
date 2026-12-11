@@ -337,6 +337,21 @@ def test_gl_list_requires_gl_read_not_document_read():
     assert fake.requests == []
 
 
+
+def test_individual_gl_entry_read_requires_gl_read_not_document_read():
+    fake = site()
+    fake.gl_entries["PI-1"] = [{
+        "name": "GLE-1", "doctype": "GL Entry", "company": "Acme Trading LLC",
+    }]
+    with pytest.raises(OperationNotPermitted):
+        client(fake, ScopedAuthorizer((READ,))).request(
+            "GET", "/api/resource/GL Entry/GLE-1",
+        )
+    assert fake.requests == []
+
+    allowed = client(fake, ScopedAuthorizer((GL,)))
+    assert allowed.request("GET", "/api/resource/GL Entry/GLE-1").status_code == 200
+
 def test_company_scoped_create_rejects_an_invoice_payload_company_override():
     fake = site()
     bound = client(fake, ScopedAuthorizer((WRITE,)))
