@@ -67,7 +67,9 @@ class FakeFrappeSite:
             guard = self._guard(doctype)
             if guard is not None:
                 return guard
-            return httpx.Response(200, json={"data": len(self.rows.get(doctype, []))})
+            return httpx.Response(
+                200, json={"data": len(self._matching(doctype, params.get("filters")))}
+            )
 
         if path.startswith("/api/resource/"):
             parts = [unquote(part) for part in path[len("/api/resource/") :].split("/") if part]
@@ -102,9 +104,9 @@ class FakeFrappeSite:
             )
         return None
 
-    def _list(self, doctype: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+    def _matching(self, doctype: str, raw: Any) -> list[dict[str, Any]]:
+        """The rows the Site would answer with, with the filters it understands applied."""
         rows = list(self.rows.get(doctype, []))
-        raw = params.get("filters")
         if raw:
             filters = json.loads(raw) if isinstance(raw, str) else raw
             for condition in filters:
@@ -116,6 +118,10 @@ class FakeFrappeSite:
                     rows = [row for row in rows if needle in str(row.get(fieldname, ""))]
                 else:  # pragma: no cover - the adapters only use = and like
                     raise AssertionError(f"the fake does not implement {operator}")
+        return rows
+
+    def _list(self, doctype: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        rows = self._matching(doctype, params.get("filters"))
         limit = int(params.get("limit_page_length", 20) or 20)
         start = int(params.get("limit_start", 0) or 0)
         return rows[start : start + limit]

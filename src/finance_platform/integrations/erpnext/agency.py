@@ -29,6 +29,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
+from urllib.parse import unquote
 
 from finance_platform.domain.idempotency import (
     IdempotentWriter,
@@ -157,17 +158,115 @@ class AgencySiteTransport(FrappeClient):
                 f"Company {company!r}, not {supplied or 'no Company'!r}",
             )
 
+    # -- the raw HTTP path ------------------------------------------------
+    def _permitted_path(self, path: str) -> bool:
+        """Whether a raw path is one of the agency transport's own routes.
+
+        This is the lowest gate: whatever a caller does - a typed method, an inherited generic one,
+        or `request()` directly - the only URLs this transport will send are its own DocType routes
+        and the v2 count route. A path for another DocType, an arbitrary `/api/method/...` RPC or the
+        v1 submit RPC is refused here, before any request is built.
+        """
+        cleaned = unquote(path or "").strip()
+        segments = [segment for segment in cleaned.split("/") if segment]
+        if len(segments) >= 3 and segments[0] == "api" and segments[1] == "resource":
+            return segments[2] in self.ALLOWED_DOCTYPES and len(segments) <= 4
+        if (
+            len(segments) == 5
+            and segments[0] == "api"
+            and segments[1] == "v2"
+            and segments[2] == "doctype"
+            and segments[4] == "count"
+        ):
+            return segments[3] in self.ALLOWED_DOCTYPES
+        return False
+
+    def request(self, method, path, **kw):  # type: ignore[no-untyped-def]
+        if not self._permitted_path(path):
+            raise AgencyRequestRefused(
+                f"{method} {path}",
+                "this transport only reaches the agency DocTypes it is composed for",
+            )
+        return super().request(method, path, **kw)
+
+    # -- reads ------------------------------------------------------------
     def get_document(self, doctype: str, name: str) -> dict[str, Any]:
         self._check_doctype(doctype, f"get {doctype}")
-        return super().get_document(doctype, name)
+        document = super().get_document(doctype, name)
+        self._check_record_company(doctype, document, f"get {doctype}")
+        return document
 
-    def find_documents(self, doctype, filters, **kw):  # type: ignore[no-untyped-def]
+    def find_documents(self, doctype, filters, *, fields=None, **kw):  # type: ignore[no-untyped-def]
         self._check_doctype(doctype, f"list {doctype}")
-        return super().find_documents(doctype, filters, **kw)
+        scoped_filters = list(filters or [])
+        requested_fields = list(fields) if fields else None
+        if doctype in self.COMPANY_SCOPED_DOCTYPES:
+            scoped_filters = self._scoped_filters(scoped_filters, f"list {doctype}")
+            if requested_fields is not None and "company" not in requested_fields:
+                # The field is fetched so the answer can be attributed, and removed again below, so
+                # a caller that did not ask for it does not receive it.
+                requested_fields = [*requested_fields, "company"]
+        rows = super().find_documents(
+            doctype, scoped_filters, fields=requested_fields, **kw
+        )
+        if doctype in self.COMPANY_SCOPED_DOCTYPES:
+            for row in rows:
+                self._check_record_company(doctype, row, f"list {doctype}")
+            if fields is not None and "company" not in fields:
+                rows = [{k: v for k, v in row.items() if k != "company"} for row in rows]
+        return rows
 
     def count_documents(self, doctype: str, filters) -> int:  # type: ignore[no-untyped-def]
         self._check_doctype(doctype, f"count {doctype}")
-        return super().count_documents(doctype, filters)
+        scoped = list(filters or [])
+        if doctype in self.COMPANY_SCOPED_DOCTYPES:
+            scoped = self._scoped_filters(scoped, f"count {doctype}")
+        return super().count_documents(doctype, scoped)
+
+    def _scoped_filters(self, filters, operation: str):  # type: ignore[no-untyped-def]
+        """The caller's filters plus the agency Company, never a caller's Company.
+
+        A caller that already names a Company is checked rather than trusted: a filter for another
+        Company, or a filter that would loosen the result, is refused before the request is built.
+        """
+        company = self.company
+        if not company:
+            raise AgencyRequestRefused(
+                operation, "this transport has no agency Company bound to it"
+            )
+        for condition in filters:
+            if not isinstance(condition, (list, tuple)) or len(condition) < 3:
+                raise AgencyRequestRefused(operation, f"{condition!r} is not a filter condition")
+            fieldname, operator, value = condition[0], condition[1], condition[2]
+            if str(fieldname) != "company":
+                continue
+            if str(operator) != "=" or str(value) != company:
+                raise AgencyRequestRefused(
+                    operation,
+                    f"a Company filter of {value!r} ({operator}) would read beyond the agency's "
+                    f"Company {company!r}",
+                )
+        if any(str(condition[0]) == "company" for condition in filters):
+            return filters
+        return [*filters, ["company", "=", company]]
+
+    def _check_record_company(self, doctype: str, document, operation: str) -> None:  # type: ignore[no-untyped-def]
+        if doctype not in self.COMPANY_SCOPED_DOCTYPES:
+            return
+        company = self.company
+        if not company:
+            raise AgencyRequestRefused(
+                operation, "this transport has no agency Company bound to it"
+            )
+        supplied = str((document or {}).get("company") or "").strip()
+        if supplied != company:
+            raise AgencyRequestRefused(
+                operation,
+                f"a {doctype} read through the agency transport must belong to the agency's "
+                f"Company {company!r}, not {supplied or 'no Company'!r}",
+            )
+
+
 
     def create_document(self, doctype: str, document) -> dict[str, Any]:  # type: ignore[no-untyped-def]
         self._check_doctype(doctype, f"create {doctype}")
