@@ -68,7 +68,7 @@ signal, and the signal may be sent when the task is completed.
 1. Typed input and output (pydantic models; no untyped dicts across the boundary).
 2. An idempotency key derived from the business payload for every external write.
 3. Deterministic decimal validation of every monetary value before it can be approved.
-4. Approval bound to the exact payload hash, invalidated by a material change.
+4. Approval bound to a canonical snapshot of the exact payload, invalidated by a material change.
 5. Read-back verification of every ERPNext write; a stored external id is not proof.
 6. A correlation id propagated to Fuorix, Euron, ERPNext and the evidence chain.
 7. Non-retryable exception states for business failures (duplicate invoice, unknown supplier,

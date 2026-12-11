@@ -16,15 +16,16 @@ purchase-order-driven three-way matching against live receipts, and period close
 | --- | --- | --- | --- | --- |
 | 1 | Receive document | activity | platform | object key, SHA-256, MIME type, source channel |
 | 2 | Extract | activity | Docling | `ExtractedDocument` (text, tables, page count, version) |
-| 3 | Map to invoice fields | deterministic | platform | `SupplierInvoicePayload` candidate + per-field confidence |
+| 3 | Normalise to typed fields | deterministic | platform | `NormalizedInvoice`: typed fields, per-field evidence, `complete` flag |
+| 3b | Build the payload | deterministic | platform | `SupplierInvoicePayload` built from the normalised fields, never from untyped agent output |
 | 4 | Bounded agent analysis | activity | Euron | narrative findings, risk flags, questions. No amounts of record |
 | 5 | Deterministic validation | activity | platform | `ValidationReport` with per-rule outcomes |
 | 6 | Resolve supplier and Site | deterministic | platform | site binding, supplier reference in that Site |
 | 7 | Request approval | signal wait | platform | approval request bound to the payload hash |
-| 8 | Human decision | signal | human approver | approval record (approve/reject + payload hash) |
+| 8 | Human decision | signal | human approver | approval record (explicit approve or reject, + payload hash) |
 | 9 | Create draft | activity | ERPNext | Purchase Invoice in draft (`docstatus = 0`) |
-| 10 | Re-check approval | deterministic | platform | payload hash of the draft equals the approved hash |
-| 11 | Submit | activity | ERPNext | submitted document (`docstatus = 1`) |
+| 10 | Re-check approval and draft | deterministic | platform | approval is live for this process, customer, Site and legal entity, and the draft still matches the approved snapshot |
+| 11 | Submit | activity | ERPNext | submitted document (`docstatus = 1`), or a read-back outcome: `already_submitted`, `still_draft`, `ambiguous`, `cancelled` |
 | 12 | Verify | activity | platform + ERPNext | document read-back + balanced GL entries |
 | 13 | Record evidence | activity | platform | hash-linked evidence chain |
 
@@ -57,6 +58,37 @@ May not: produce an amount, a tax figure, a total, a posting decision, an approv
 bank detail that is used for payment. Its output is validated against a schema; anything outside
 that schema is dropped, and any numeric field it returns is recomputed.
 
+## Decision semantics
+
+A decision is explicit on the signal and recorded as evidence. The rules, all implemented in
+`domain/approvals.py` and `temporal/workflows/ap_invoice.py`:
+
+- **A rejection is terminal.** A rejected request never reaches a draft or a submit, and the workflow
+  returns `REJECTED`. Nothing in the flow infers approval from a signal's arrival, and a signal whose
+  decision disagrees with its name is refused.
+- **The first decision wins.** A second, conflicting decision on the same request is recorded as a
+  conflict, invalidates the approval and stops the flow at `APPROVAL_INVALIDATED`. It is never resolved
+  by taking the later one.
+- **An approval is bound, not global.** It names the customer, process, Site, legal entity and Company,
+  and its subject is a canonical snapshot of every accounting-relevant field. It cannot be reused for a
+  different document, a different Site or a different legal entity, and submission verifies that
+  binding rather than assuming it.
+- **An approval expires and can be superseded.** A superseded or expired approval cannot be used to
+  submit.
+
+## Submit recovery
+
+A submit that fails or times out is never retried blindly. The activity reads the document back and
+reports what the Site actually holds:
+
+| Read-back | Meaning | What the workflow does |
+| --- | --- | --- |
+| submitted | the document is submitted | proceeds to verification |
+| already submitted (response lost) | the submit landed, the response did not | records `already_submitted`; does **not** resubmit |
+| still draft, matching the approval | the submit did not land | exactly one controlled retry under the same business identity, then re-read |
+| unreadable | the Site cannot be reached | `SUBMISSION_AMBIGUOUS`; a human decides, and the evidence says the state is unknown |
+| cancelled | someone cancelled the document | `DISCREPANCY`; never resubmitted |
+
 ## Approval
 
 - The approval payload is the exact JSON that will be sent to ERPNext (supplier, dates, currency,
@@ -64,8 +96,11 @@ that schema is dropped, and any numeric field it returns is recomputed.
 - The approver sees the payload, the validation report and the agent's flags.
 - The approval records: approver identity, decision, timestamp, payload hash, acknowledged warnings.
 - The preparer cannot be the approver (separation of duties), enforced in `domain/approvals.py`.
-- Before submit, the platform recomputes the hash of the payload that ERPNext returned for the draft
-  and compares it to the approved hash. Any difference stops the submit.
+- The approval subject is a canonical snapshot (customer, process, Site, legal entity, Company,
+  document identity, supplier, dates, currency, totals, every accounting-relevant line field including
+  cost centre and expense account, tax rows and account heads, purchase-order reference). Before
+  submit, the platform recomputes that snapshot from the payload ERPNext returned for the draft and
+  compares it to the approved one. Any difference stops the submit at `DISCREPANCY`.
 
 ## Acceptance criteria (mock level, verifiable today)
 
@@ -80,7 +115,17 @@ that schema is dropped, and any numeric field it returns is recomputed.
 7. A second run for the same supplier invoice number does not create a second draft.
 
 Criteria 1, 2, 3, 5, 6 and 7 are covered by `tests/contracts/test_ap_vertical_slice.py` against
-mocked adapters. Criterion 4 is covered by `tests/contracts/test_erpnext_adapter.py`.
+mocked adapters, together with the decision and recovery cases: a rejection never drafts, a conflicting
+decision invalidates, a lost submit response is not resubmitted, an unreadable read-back is ambiguous,
+and a cancelled document is a discrepancy. Criterion 4 is covered by
+`tests/contracts/test_erpnext_adapter.py` and by the recovery cases above.
+
+**What is mocked.** Every adapter is a fake: ERPNext, Euron, Fuorix, OpenBao and Docling. The mock
+proves the control flow and the refusal paths, not that ERPNext, Euron or Docling behave as modelled.
+The document path in particular stops at a typed boundary: extraction produces
+`ExtractedDocument`, `normalise_invoice` produces `NormalizedInvoice` with per-field evidence, and a
+required field that cannot be corroborated in the document text raises `ExtractionIncomplete`, which
+the workflow turns into `NEEDS_REVIEW`. No real PDF has been through it.
 
 ## Acceptance criteria (live, not yet verifiable)
 

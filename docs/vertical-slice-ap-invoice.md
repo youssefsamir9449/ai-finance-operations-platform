@@ -15,11 +15,12 @@ of it exists today.
 | --- | --- | --- |
 | Document receipt | `APInvoiceActivities.receive_document` (storage contract) | in-memory fake |
 | Docling extraction | `DoclingAdapter` protocol + service/library adapters | fake extractor |
+| Normalisation | `domain/finance_processes/extraction.py`: typed fields with per-field evidence; an uncorroborated required field raises `ExtractionIncomplete` | unit tests |
 | Field mapping and validation | `domain/policies.py` (pure, deterministic) | unit tests, real `Decimal` arithmetic |
 | Bounded agent analysis | `EuronClient.start_agent_run` + schema validation of the result | mocked HTTP transport |
-| Approval | `domain/approvals.py` gate, payload-hash bound | unit + contract tests |
+| Approval | `domain/approvals.py`: explicit approve/reject, bound to a canonical snapshot and to the process, customer, Site and legal entity | unit + contract tests |
 | Draft creation | `ErpNextClient.create_draft` | mocked HTTP transport |
-| Submit after approval | `ErpNextClient.submit` with a pre-submit hash recheck | mocked HTTP transport |
+| Submit after approval | `ErpNextClient.submit` with a pre-submit snapshot recheck and a read-back after every outcome | mocked HTTP transport |
 | Read-back verification | `ErpNextClient.verify_posted` (docstatus + GL entries) | mocked HTTP transport |
 | Evidence | `domain/evidence.py` hash-linked chain | unit + contract tests |
 | Orchestration | `temporal/workflows/ap_invoice.py` | not executed against a Temporal server |
@@ -31,28 +32,40 @@ The workflow file encodes the orchestration; the contract test drives the same a
 ## The flow as implemented
 
 ```
-receive_document ──▶ extract_document ──▶ analyse_with_agent ──▶ validate_rules
-                                                                      │
-                                              fail ◀──────────────────┤
-                                              │                       │ pass
-                                              ▼                       ▼
-                                        terminal state        request_approval
-                                                                      │
-                                            reject ◀──────────────────┤ signal
-                                              │                       │ approve (hash bound)
-                                              ▼                       ▼
-                                        terminal state        create_draft
-                                                                      │
-                                                              recheck payload hash
-                                                                      │
-                                                                      ▼
-                                                                  submit
-                                                                      │
-                                                                      ▼
-                                                          verify_posting (read-back + GL)
-                                                                      │
-                                                                      ▼
-                                                            record_evidence
+receive_document ──▶ extract_document ──▶ normalise_invoice ──▶ analyse_with_agent ──▶ validate_rules
+                                              │  (uncorroborated                 │
+                                              │   field)                         │
+                                              ▼                                  │
+                                         NEEDS_REVIEW            fail ◀──────────┤
+                                                                  │               │ pass
+                                                                  ▼               ▼
+                                                            terminal       request_approval
+                                                                                  │ signal
+                                          reject / conflict ◀─────────────────────┤
+                                              │                                   │ approve
+                                              ▼                                   ▼ (snapshot bound)
+                                     REJECTED / APPROVAL_INVALIDATED          create_draft
+                                                                                  │
+                                                              verify_draft_matches_approval
+                                                                                  │
+                                                                                  ▼
+                                                                              submit
+                                                                                  │
+                                                                        read back the document
+                                                                                  │
+        ┌──────────────────────┬───────────────────────┬──────────────────────────┤
+        ▼                      ▼                       ▼                          ▼
+   submitted          already_submitted           still_draft            ambiguous / cancelled
+        │                      │             one controlled retry                 │
+        │                      │                       │                          ▼
+        │                      │                       │            SUBMISSION_AMBIGUOUS / DISCREPANCY
+        └──────────────────────┴───────────────────────┘
+                               │
+                               ▼
+                        verify_posting (GL entries)
+                               │
+                               ▼
+                        record_evidence
 ```
 
 ## Invariants the tests enforce
@@ -67,12 +80,25 @@ receive_document ──▶ extract_document ──▶ analyse_with_agent ──�
 6. The evidence chain verifies and every record shares one correlation id.
 7. A second process for the same supplier invoice number reuses the existing draft instead of
    creating another.
+8. A rejection is terminal: the workflow returns `REJECTED` and no draft or submit activity runs.
+9. A second, conflicting decision on the same request invalidates the approval and stops the flow.
+10. A submit whose response is lost is not resubmitted; the read-back reports `already_submitted`.
+11. A submit that leaves the document in draft gets exactly one controlled retry, then re-reads.
+12. An unreadable read-back reports `SUBMISSION_AMBIGUOUS`, not success and not failure.
+13. A cancelled document reports `DISCREPANCY` and is never resubmitted.
+14. An approval cannot be used for a different Site, legal entity, customer or process.
 
 ## What a reviewer should not conclude
 
 - That the platform can talk to ERPNext. It cannot, until a Site exists.
-- That extraction works on real invoices. It has not seen one.
+- That extraction works on real invoices. It has not seen one. The document path stops at a typed
+  boundary: extraction returns text and structure, normalisation corroborates declared fields against
+  that text, and nothing has been calibrated on a real PDF.
 - That the workflow runs. It has never been scheduled.
+- That the approver is authenticated. The approval records an actor id that the caller asserts; there
+  is no identity provider behind it yet (see `docs/security/authorization-model.md`).
+- That reconciliation exists. It does not, and nothing here would notice a posting made outside the
+  platform.
 
 ## Path to live
 

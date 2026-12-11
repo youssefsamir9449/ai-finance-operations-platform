@@ -89,10 +89,18 @@ deployment and data-residency policy.
 | B5 | No ability to post, cancel or change the ledger | design-only |
 | B6 | A test proves a Contributor cannot submit, through the UI and through the API | design-only |
 
-## Gate C — Posting Authority
+## Gate C — Human Posting Authority
 
-Cannot close until reconciliation (ADR-0011) is implemented and verified. **Posting authority never
-opens before reconciliation works**, and never merely because an ERPNext role exists.
+This gate governs **a person with ERPNext submit rights acting in the ERPNext interface**, outside the
+platform's approval chain. It does not govern the platform's own service account, which submits only
+documents this platform created and a human approved, with a read-back and an evidence record (Phase 1
+in `docs/roadmap.md`, and Gate A5/A6 for the credential boundary). The two are different capabilities:
+the platform's posting is constrained by its own code and approval record, so reconciliation would be
+checking it against itself. Human posting has no such constraint, which is exactly why it cannot open
+until reconciliation exists.
+
+Cannot close until reconciliation (ADR-0011) is implemented and verified. **Human posting authority
+never opens before reconciliation works**, and never merely because an ERPNext role exists.
 
 | # | Condition | State |
 | --- | --- | --- |
@@ -136,7 +144,9 @@ residency policy and legal position.
 ## Rules
 
 1. **No gate opens on a role, a permission, a provider or a document.** Each opens on evidence.
-2. **Posting Authority is last.** Reconciliation (Gate C) precedes it and is never treated as a
-   follow-up audit feature.
+2. **Human Posting Authority is last.** Reconciliation (Gate C) precedes it and is never treated as a
+   follow-up audit feature. Platform-controlled posting through the service account is a separate,
+   narrower capability and does not wait for reconciliation, because every document it can submit is
+   one the platform created and a named human approved against its exact payload.
 3. **Provider selection is never a prerequisite for portability.** The abstraction comes first.
 4. **A gate that cannot be evidenced stays open** and is reported as open, not as "in progress".

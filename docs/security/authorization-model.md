@@ -18,12 +18,25 @@ agent instructions and Euron project boundaries are defence in depth, never the 
 
 | Permission | human_approver | client_finance_agent | risk_quality_agent | company_agent | service_account |
 | --- | --- | --- | --- | --- | --- |
-| `read_customer_documents` | yes | yes (own customer) | yes | **no** (explicit grant only) | per binding |
-| `prepare_transaction` | yes | yes (own customer) | **no** | no | no |
-| `submit_to_erpnext` | yes | **no** | **no** | no | yes (gateway only) |
-| `approve_transaction` | yes | **no** | **no** | no | no |
-| `review_evidence` | yes | no | yes | no | no |
-| `manage_customer_config` | yes | no | no | no | no |
+| `read_customer_documents` | yes | yes (own customer) | yes (review scope) | **no** (explicit grant only) | per binding |
+| `prepare_transaction` | **no** | yes (own customer) | **no** | no | no |
+| `submit_to_erpnext` | **no** | **no** | **no** | no | yes (gateway only, only after a valid approval) |
+| `approve_transaction` | yes | **no** | **no** | no | **no** |
+| `review_evidence` | via grant | no | yes | no | no |
+| `customer_administration` | via grant | no | no | no | no |
+| `internal_operations` | no | no | no | via grant | no |
+
+The baseline table is `ROLE_PERMISSIONS` in `src/finance_platform/security/context.py`, and it is
+enforced, not illustrative. Three properties matter:
+
+1. **Nobody both prepares and approves.** The approver has no prepare permission at all, and
+   `domain/approvals.py` additionally refuses an approval whose approver equals its preparer.
+2. **Nobody both approves and submits.** The service account submits and cannot approve; the approver
+   approves and cannot submit. The submit path can only be reached through a recorded approval.
+3. **A grant cannot invent authority.** `GRANTABLE` caps what an explicit grant may add per role kind,
+   and `ActorContext` refuses any grant outside that cap at construction. A grant never widens customer
+   scope, never widens legal-entity scope, and never adds `prepare`, `approve` or `submit` to a role
+   kind that does not already hold it.
 
 `customer_user` is deliberately **not** in the platform's permission table. A customer user never
 calls the platform API: they authenticate against their own ERPNext Site and are authorized there.
@@ -39,6 +52,13 @@ Two separations are structural, not policy:
 
 Approval additionally requires `ActorKind.HUMAN` and requires the approver to differ from the
 preparer, enforced in `domain/approvals.py` rather than only in this table.
+
+**What is not built yet.** The approver is recorded as an actor identifier and a name. There is no
+platform identity provider behind it, no signed approval, no second factor and no session binding, so
+the approver field is *asserted* by whatever calls the approval API, not authenticated. Anyone who can
+reach the approval endpoint could record an approval as any actor id. This is a real gap, not a
+formality: it is Phase 3 item 1 in `docs/roadmap.md`, and until it closes the approval record proves
+*that a decision was recorded against a payload*, not *who recorded it*.
 
 ## Enforcement points
 

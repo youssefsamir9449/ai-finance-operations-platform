@@ -76,13 +76,19 @@ state of every piece. Anything not listed as implemented has no runtime behaviou
 | Structured JSON logging with correlation ids and secret redaction | implemented, unit tested |
 | `/healthz`, `/readyz`, `/version` endpoints | implemented, tested |
 | Decimal money type, deterministic AP validation rules | implemented, unit tested |
-| Approval gate with payload-hash binding and separation of duties | implemented, unit tested |
-| Actor/tenant authorization model | implemented, unit tested |
+| Approval gate: explicit approve/reject, canonical payload snapshot, Site/entity binding, separation of duties | implemented, tested against mocks |
+| Actor authorization: least-privilege role baselines, grant ceiling, customer and legal-entity scope | implemented, unit tested |
+| Integration gateway: actor/customer/Site/entity/operation/credential validation before any adapter call | implemented, unit tested |
 | Adapter contracts for Fuorix, Euron, ERPNext, Frappe Press, Docling, OpenBao | implemented as typed HTTP clients, tested against mocked transports only |
 | Temporal workflow and activities for the AP invoice process | implemented, exercised against a mocked activity layer; not run against a live Temporal cluster in CI |
+| Submit recovery: read-back after every outcome, one controlled retry, ambiguous state reported as ambiguous | implemented, tested against mocks |
+| Document normalisation with per-field evidence and a typed extraction boundary | implemented, unit tested; **not calibrated on a real PDF** |
 | Live connections to Fuorix, Euron, ERPNext, Press, Docling, OpenBao | **not configured, never executed** |
 | Postgres schema, row-level security, evidence persistence | designed in docs, **not implemented** |
 | HTTP approval interface for humans | domain service only; HTTP surface lands with the vertical slice |
+| Authenticated approver identity (SSO, signed approval) | **not implemented**; the approver is an asserted actor id |
+| Reconciliation of the ledger against platform approvals | **not implemented** (ADR-0011); required before any human holds Posting Authority |
+| Customer-facing ERPNext Site, roles, User Permissions | **not implemented** (ADR-0010); pre-launch gates only |
 
 No document in this repository claims a live integration works. Where a contract is a mock or an
 interface only, it says so in the same paragraph.

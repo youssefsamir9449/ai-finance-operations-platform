@@ -17,6 +17,13 @@ independent mechanism detects and reconciles accounting effects against our appr
 anyone is allowed to post directly. Reconciliation is therefore a precondition for direct posting,
 not an audit nicety bolted on afterwards.
 
+**"Direct posting" means a human acting outside the platform.** It does not mean the platform's own
+service account submitting a document that this platform created, that carries an approval against
+its exact payload snapshot, and that the platform reads back afterwards. That path is constrained by
+the platform's own code and approval record on every call, so it is a different capability with a
+different gate: it is Phase 1 in `docs/roadmap.md`, and it does not wait for reconciliation.
+Reconciliation remains the precondition for a person holding submit rights in a Site, which is Gate C.
+
 ## Decision
 
 ### 1. Access tiers
@@ -133,9 +140,10 @@ decision plus a contract for what must be built before Posting Authority opens. 
 
 ## Consequences
 
-- Direct posting cannot be enabled by granting an ERPNext role. It opens only when reconciliation is
-  implemented, verified against real Sites, and covered by tests including cancellations and
-  reversals.
+- Direct posting by a human cannot be enabled by granting an ERPNext role. It opens only when
+  reconciliation is implemented, verified against real Sites, and covered by tests including
+  cancellations and reversals. The platform's own service-account posting is not covered by this
+  constraint and is gated separately (Phase 1, Gate A5/A6).
 - The platform gains one more owned responsibility: expectations and reconciliation evidence. It still
   owns no ledger.
 - Every future write capability (Contributor drafts, customer-created documents) must enter the same

@@ -64,9 +64,18 @@ reach customer financial data and accounting systems.
 ## Threat-specific notes
 
 **T4, approval integrity.** The single most consequential control. An approval that names a document
-without binding its contents can be satisfied by a different amount. The platform therefore treats
-the canonical payload hash as the approval's subject: the approver approves a hash, and the submit
-path refuses any payload whose hash differs.
+without binding its contents can be satisfied by a different amount. The platform therefore treats a
+canonical snapshot of the payload as the approval's subject: the snapshot covers the customer,
+process, Site, legal entity, Company, document identity, supplier, dates, currency, totals, every
+accounting-relevant line field including cost centre and expense account, tax rows and account heads,
+and the purchase-order reference. The submit path recomputes that snapshot from the document ERPNext
+returned and refuses any difference. An approval also expires, can be superseded, cannot cross a
+Site, legal entity or customer boundary, and cannot be recorded by the actor who prepared the
+payload.
+
+What the snapshot does not prove is *who* approved it: the approver is an asserted actor id with no
+identity provider behind it yet. That gap is stated in `docs/security/authorization-model.md` and is
+Phase 3 item 1 in `docs/roadmap.md`.
 
 **T5, prompt injection.** A supplier invoice is attacker-controlled text. The agent reads it. The
 agent cannot post, cannot set amounts, and cannot change a supplier's bank details. Where a document
@@ -94,7 +103,9 @@ that manual postings are currently detected or controlled.
 **T23-T26, reconciliation.** The platform cannot currently distinguish an authorised posting from a
 manual one, and it has no engine that compares GL entries to approvals. Until that exists, the only
 prevention is the read-only customer role, and the only detection is a human noticing. This is why
-ADR-0011 makes reconciliation a precondition for Posting Authority rather than a later audit feature.
+ADR-0011 makes reconciliation a precondition for a human holding Posting Authority, rather than a
+later audit feature. It is not a precondition for the platform's own service account submitting a
+document the platform created and a human approved, which is gated separately (Phase 1).
 
 **T31-T32, residency.** A residency promise is only as strong as the weakest connected service. Backups,
 observability exports, LLM inference and support access are the usual leaks, which is why they are

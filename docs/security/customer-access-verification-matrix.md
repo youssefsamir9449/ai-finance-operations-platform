@@ -26,6 +26,9 @@ read; it does not mean it was exercised.
 1. **No distinction between workflow postings and manual postings.** Frappe's permission layer cannot
    tell them apart. The platform's approval authority is only authoritative for transactions that go
    through the platform; anything a human posts directly is outside it until reconciliation exists.
+   The platform's own service account is the only submit credential the platform controls, and it
+   submits only documents the platform created and a human approved (Phase 1). A human holding submit
+   rights is the case this row is about, and that is what Gate C withholds.
 2. **Company restriction is opt-in per doctype.** `User Permission` with `apply_to_all_doctypes` and
    strict mode must be configured deliberately; a new DocType added later can widen visibility
    silently.

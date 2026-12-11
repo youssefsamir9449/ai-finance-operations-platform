@@ -8,17 +8,37 @@ ends with something verifiable.
 Gates and their conditions live in `docs/architecture/release-gates.md`. The order below is by
 dependency, not by preference:
 
-1. **Reconciliation** (ADR-0011) — the precondition for any direct posting. Before anything else that
-   touches write access.
-2. **Privileged access and break-glass** (ADR-0012) — who may act, how it is attributed, how it is
-   revoked.
-3. **Deployment target abstraction** (ADR-0013) — one target per customer, references only.
-4. **Region and residency assessment** — service-by-service availability, whole-data-plane residency.
-5. **Site deployment and backup/restore verification** — Gate A's infrastructure half.
-6. **Contributor access** — Gate B, only after the permission and audit design.
-7. **Posting Authority** — Gate C, last, and only when reconciliation is implemented and verified.
+1. **Privileged access and break-glass** (ADR-0012) — who may act, how it is attributed, how it is
+   revoked. Before any write path exists, including the service account's.
+2. **Deployment target abstraction** (ADR-0013) — one target per customer, references only.
+3. **Region and residency assessment** — service-by-service availability, whole-data-plane residency.
+4. **Site deployment and backup/restore verification** — Gate A's infrastructure half.
+5. **Platform-controlled posting** — Phase 1. The platform's own service account submits a document
+   the platform created and a human approved, then reads it back and records evidence.
+6. **Reconciliation** (ADR-0011) — the precondition for **human Posting Authority**, not for the
+   platform's own posting. Until it exists, no customer user and no staff member holds submit rights
+   in a customer Site.
+7. **Contributor access** — Gate B, only after the permission and audit design.
+8. **Human Posting Authority** — Gate C, last, and only when reconciliation is implemented and
+   verified.
 
-Provider selection is never a prerequisite for portability, and posting never precedes reconciliation.
+### Platform-controlled posting is not direct posting
+
+These are two different capabilities and the roadmap previously ran them together:
+
+- **Platform-controlled posting.** The platform's service account holds the only submit credential
+  in a customer Site. It submits only a document that this platform created, that carries an approval
+  against its canonical payload snapshot, and whose stored draft still matches that snapshot. Every
+  submit is followed by a read-back and an evidence record. The actor is the platform, the authority
+  is a named human approval, and the audit trail is the platform's own.
+- **Human Posting Authority.** A person with ERPNext submit rights acting in the ERPNext interface,
+  outside the platform's approval chain. Nothing in the platform constrains what they post, so the
+  ledger can diverge from platform approvals without anything noticing. Reconciliation is what closes
+  that gap, and it is therefore a precondition for granting this authority — not for the platform's
+  own posting, which reconciliation would be checking against itself.
+
+Provider selection is never a prerequisite for portability. Human Posting Authority never precedes
+reconciliation. Platform-controlled posting is deliberately narrow so it does not need to wait for it.
 
 ## Phase 0 — Foundation (this pull request)
 
@@ -37,11 +57,13 @@ Goal: prove the ERPNext path against a real Site before any agent is involved.
 1. Provision one ERPNext Site through Press for a synthetic customer; record the Site mapping.
 2. Put that Site's credentials in OpenBao; wire `OpenBaoClient` to real paths.
 3. Create a Purchase Invoice draft through `ErpNextClient` from a fixed payload.
-4. Submit it after a manually recorded approval; read it back; verify `docstatus` and GL entries.
+4. Submit it through the platform service account after a manually recorded approval against the
+   canonical payload snapshot; read it back; verify `docstatus` and GL entries.
 5. Write the first real evidence chain to object storage.
 
-Exit criteria: a real submitted Purchase Invoice with balanced GL entries, verified by read-back,
-with an evidence chain that a second person can follow end to end.
+Exit criteria: a real submitted Purchase Invoice with balanced GL entries, submitted only after a
+recorded approval, verified by read-back, with an evidence chain that a second person can follow end
+to end. The service account holds the only submit credential in that Site; no human does.
 
 ## Phase 1b — Customer direct access (pre-launch requirements, not implementation)
 
