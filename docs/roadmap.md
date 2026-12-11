@@ -37,6 +37,9 @@ These are two different capabilities and the roadmap previously ran them togethe
   that gap, and it is therefore a precondition for granting this authority — not for the platform's
   own posting, which reconciliation would be checking against itself.
 
+Fuorix is provisional (ADR-0014): no phase may make it a prerequisite for the finance process, and the
+capabilities Frappe CRM and ERPNext already cover stay native.
+
 Provider selection is never a prerequisite for portability. Human Posting Authority never precedes
 reconciliation. Platform-controlled posting is deliberately narrow so it does not need to wait for it.
 

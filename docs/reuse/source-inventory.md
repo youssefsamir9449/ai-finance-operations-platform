@@ -23,7 +23,10 @@ the tip of the default branch at review time (2026-12-11).
 
 ## What was inspected, per repository
 
-### 1. Fuorix (`ahmadshahzadl/agency-ops`) — GPL-3.0
+### 1. Fuorix (`ahmadshahzadl/agency-ops`) — GPL-3.0 — **provisional**
+
+Provisional as a core dependency: see ADR-0014 for the capability comparison against Frappe CRM and
+ERPNext, the three genuine gaps, and why the finance path must not depend on it.
 
 - `backend/app/main.py`: FastAPI app, 36 routers mounted under `app.api.v1`.
 - `backend/app/api/v1/*.py`: `auth`, `clients`, `projects`, `tasks`, `quotes`, `agreements`,

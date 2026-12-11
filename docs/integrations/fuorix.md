@@ -1,5 +1,12 @@
 # Fuorix integration contract
 
+> **Provisional dependency.** Fuorix is not a mandatory core dependency: the finance process must run
+> with this adapter unconfigured. ADR-0014 compares its capabilities against Frappe CRM and ERPNext,
+> and records the three gaps that neither covers (agreement e-signature with a public signing surface,
+> a client portal, credential sharing). The adapter contract below is unchanged and remains tested
+> against a mocked transport only.
+
+
 Upstream: `ahmadshahzadl/agency-ops` ("Fuorix"), reviewed at commit
 `4237e223377564f1bc3fbbc4e944d259ea48608d` (default branch `main`), licence GPL-3.0.
 Consumed over its HTTP API. No source code copied.
