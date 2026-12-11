@@ -20,6 +20,7 @@ from finance_platform.domain.gl import (
 from finance_platform.domain.precision import CurrencyPrecision, PrecisionUnavailable
 from finance_platform.integrations.base import VerificationError
 from finance_platform.integrations.erpnext.client import (
+    ErpNextCompanyBinding,
     GLResponseMalformed,
     GLResultIncomplete,
     PostingUnverifiable,
@@ -41,6 +42,11 @@ def client(site: FakeErpNextSite) -> ErpNextClient:
         api_key="key",
         api_secret="secret",
         authorizer=PermissiveAuthorizer(),
+        company_binding=ErpNextCompanyBinding(
+            customer_id="cust-a", site="acme.frappe.test", site_base_url="https://erp.example.test",
+            secret_path="customers/cust-a/erpnext", legal_entity="ATL",
+            company=COMPANY, currency="USD",
+        ),
         idempotency=InMemoryIdempotencyStore(),
         client=site.client(),
         sleep=lambda _s: None,
