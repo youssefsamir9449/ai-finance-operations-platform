@@ -62,17 +62,6 @@ def _json(value: Any) -> str:
     return json.dumps(value)
 
 
-#: The query parameters each route may carry. A parameter a boundary does not understand is a
-#: parameter it cannot reason about, so the transports that enforce one refuse anything outside it.
-ROUTE_PARAMS: dict[str, frozenset[str]] = {
-    "list": frozenset({"filters", "fields", "limit_page_length", "limit_start", "order_by"}),
-    "count": frozenset({"filters"}),
-    "get": frozenset(),
-    "create": frozenset(),
-    "update": frozenset(),
-}
-
-
 @dataclass(frozen=True)
 class ResourceRoute:
     """What a Frappe resource path would do: the operation, the DocType, and the document it names."""

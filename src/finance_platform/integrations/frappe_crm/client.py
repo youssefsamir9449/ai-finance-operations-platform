@@ -34,7 +34,6 @@ from finance_platform.domain.idempotency import (
 )
 from finance_platform.integrations.base import PermanentError
 from finance_platform.integrations.frappe.client import (
-    ROUTE_PARAMS,
     FrappeClient,
     _normalise_url,
     resource_route,
@@ -114,6 +113,17 @@ DEAL_WRITABLE_FIELDS: frozenset[str] = frozenset(
         DEAL_IDENTITY_FIELD,
     }
 )
+
+#: The query parameters each CRM route may carry. Declared here rather than shared with the agency
+#: transport: a parameter one boundary needs must never silently widen the other.
+CRM_ROUTE_PARAMS: dict[str, frozenset[str]] = {
+    "list": frozenset({"filters", "fields", "limit_page_length", "limit_start", "order_by"}),
+    "count": frozenset({"filters"}),
+    "get": frozenset(),
+    "create": frozenset(),
+    "update": frozenset(),
+}
+
 
 #: The write policy, per DocType and per operation: the only fields that operation may carry.
 #:
@@ -267,7 +277,7 @@ class FrappeCrmClient(FrappeClient):
     CREATE_ONLY_FIELDS = CRM_CREATE_ONLY_FIELDS
     #: The query parameters each route may carry. A parameter the client cannot reason about - such
     #: as `or_filters`, which is a filter dialect no check here sees - is refused, not forwarded.
-    ALLOWED_PARAMS = ROUTE_PARAMS
+    ALLOWED_PARAMS = CRM_ROUTE_PARAMS
 
     def request(self, method, path, *, params=None, json=None, **kw):  # type: ignore[no-untyped-def]
         """Send one request for the agency's CRM, or refuse it.

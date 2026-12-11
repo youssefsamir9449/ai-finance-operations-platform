@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 from pydantic import SecretStr
 
@@ -40,6 +40,7 @@ from finance_platform.domain.idempotency import (
 )
 from finance_platform.integrations.base import (
     MalformedResponse,
+    PermanentError,
     VerificationError,
     json_body,
 )
@@ -54,6 +55,115 @@ GL_PAGE_SIZE = 100
 #: Beyond this many entries for one voucher the result is not one document's postings, and the
 #: platform refuses rather than verifying a partial view of an implausibly large set.
 GL_MAX_ENTRIES = 2000
+
+
+#: The query parameters each customer-Site route may carry. It is this client's own policy: a
+#: parameter added for the agency or CRM boundary must never widen what a customer Site will accept,
+#: and a new route needs its parameters declared here deliberately.
+ERP_ROUTE_PARAMS: dict[str, frozenset[str]] = {
+    "list": frozenset({"filters", "fields", "limit_page_length", "limit_start", "order_by"}),
+    "count": frozenset({"filters"}),
+    "get": frozenset(),
+    "create": frozenset(),
+    "update": frozenset(),
+    "submit": frozenset(),
+    "precision": frozenset({"company", "currency", "field"}),
+    "probe": frozenset({"fields", "limit_page_length"}),
+}
+
+#: The one metadata probe a customer Site answers: a single name column, one row. It is a route of its
+#: own so it cannot be used to read anything else, and it is authorized like a read.
+PROBE_PARAMS: frozenset[str] = frozenset({"fields", "limit_page_length"})
+PROBE_FIELDS: tuple[str, ...] = ("name",)
+
+
+class ErpRequestRefused(PermanentError):
+    """A request was refused before it was sent: this client does not send that."""
+
+    def __init__(self, operation: str, message: str) -> None:
+        super().__init__("erpnext", operation, message)
+
+
+@dataclass(frozen=True)
+class ErpRoute:
+    """One route a customer Site client may send: the operation, the DocType and the document."""
+
+    operation: str
+    doctype: str = ""
+    name: str = ""
+
+
+def erp_route(method: str, path: str, *, api_version: str) -> ErpRoute | None:
+    """Parse a customer-Site path, or None if it is not one of the routes below.
+
+    Everything a customer Site legitimately answers is named here and nothing else is: the resource
+    routes, the v2 count, the submit route for the configured API version, the one precision method,
+    and the metadata probe. A traversal, an absolute or protocol-relative URL, an arbitrary
+    `/api/method/...` RPC and the submit route of the other API version all return None.
+    """
+    verb = str(method or "").upper()
+    raw = str(path or "").strip()
+    if "://" in raw or raw.startswith("//"):
+        return None
+    segments = [segment for segment in unquote(raw).split("/") if segment]
+    if not segments or segments[0] != "api":
+        return None
+    if any(segment in {".", ".."} or "?" in segment or "#" in segment for segment in segments):
+        # A traversal or an embedded query in a segment is not a route this client builds, and a path
+        # it did not build is not one it will send.
+        return None
+    if len(segments) >= 2 and segments[1] == "resource":
+        if len(segments) == 3:
+            if verb == "GET":
+                return ErpRoute("list", segments[2])
+            if verb == "POST":
+                return ErpRoute("create", segments[2])
+        elif len(segments) == 4:
+            if verb == "GET":
+                return ErpRoute("get", segments[2], segments[3])
+            if verb == "PUT":
+                return ErpRoute("update", segments[2], segments[3])
+        return None
+    if len(segments) == 5 and segments[1] == "v2" and segments[2] == "doctype":
+        if segments[4] == "count" and verb == "GET":
+            return ErpRoute("count", segments[3])
+        return None
+    if (
+        len(segments) == 7
+        and segments[1] == "v2"
+        and segments[2] == "document"
+        and segments[5] == "method"
+        and segments[6] == "submit"
+        and verb == "POST"
+        and api_version == "v2"
+    ):
+        return ErpRoute("submit", segments[3], segments[4])
+    if len(segments) == 3 and segments[1] == "method":
+        method_name = segments[2]
+        if verb == "POST" and api_version == "v1" and method_name == "frappe.client.submit":
+            return ErpRoute("submit")
+        if verb == "GET" and method_name == PRECISION_METHOD:
+            return ErpRoute("precision")
+        return None
+    return None
+
+
+def _check_json_list(raw: Any, label: str, operation: str) -> None:
+    """A JSON-encoded list parameter, or a refusal: a shape the boundary cannot read is not sent."""
+    if raw is None:
+        return
+    value = raw
+    if isinstance(raw, str):
+        try:
+            value = json.loads(raw)
+        except ValueError as exc:
+            raise ErpRequestRefused(
+                operation, f"the {label} parameter is not valid JSON: {exc}"
+            ) from exc
+    if not isinstance(value, (list, tuple)):
+        raise ErpRequestRefused(
+            operation, f"the {label} parameter must be a list, not {type(value).__name__}"
+        )
 
 
 class GLResultIncomplete(VerificationError):
@@ -108,6 +218,97 @@ class ErpNextClient(FrappeClient):
             **kw,
         )
         self._writer = IdempotentWriter(store=idempotency) if idempotency is not None else None
+
+    # -- the request boundary --------------------------------------------
+    #: The query parameters each route may carry, declared in this module and nowhere else.
+    ROUTE_PARAMS = ERP_ROUTE_PARAMS
+
+    def _operation_for(self, route: ErpRoute) -> str | None:
+        """The platform operation a customer-Site route requires, or None for the metadata probe."""
+        return {
+            "list": self.READ_OPERATION,
+            "get": self.READ_OPERATION,
+            "create": self.WRITE_OPERATION,
+            "update": self.WRITE_OPERATION,
+            "count": self.GL_READ_OPERATION,
+            "submit": self.SUBMIT_OPERATION,
+            "precision": self.GL_READ_OPERATION,
+            "probe": self.READ_OPERATION,
+        }[route.operation]
+
+    def _check_probe_shape(self, params: Mapping[str, Any] | None, operation: str) -> None:
+        """The metadata probe is one name column and one row, or it is not the probe."""
+        supplied = dict(params or {})
+        if set(supplied) != PROBE_PARAMS:
+            raise ErpRequestRefused(
+                operation,
+                "the metadata probe carries exactly "
+                + ", ".join(sorted(PROBE_PARAMS))
+                + f", not {sorted(supplied)}",
+            )
+        try:
+            fields = json.loads(str(supplied.get("fields")))
+        except ValueError as exc:
+            raise ErpRequestRefused(operation, f"the probe field list is not JSON: {exc}") from exc
+        if list(fields) != list(PROBE_FIELDS):
+            raise ErpRequestRefused(
+                operation, f"the metadata probe asks for {PROBE_FIELDS}, not {fields!r}"
+            )
+        if str(supplied.get("limit_page_length")) != "1":
+            raise ErpRequestRefused(operation, "the metadata probe reads one row")
+
+    def request(self, method, path, *, params=None, json=None, **kw):  # type: ignore[no-untyped-def]
+        """Send one request for a customer Site, or refuse it.
+
+        The typed methods authorize before they build a request; this is the same authority checked
+        where the request is actually built, so a caller holding the client cannot send a route the
+        typed methods would never have allowed - and cannot submit without the submit operation, read
+        GL entries with a plain document read, or reach an arbitrary RPC path.
+        """
+        route = erp_route(method, path, api_version=self._api_version)
+        if route is None:
+            raise ErpRequestRefused(
+                f"{method} {path}",
+                "a customer Site client sends only the resource routes, the v2 count, the submit "
+                f"route of its configured API version ({self._api_version}), the precision method and "
+                "the metadata probe",
+            )
+        operation = f"{route.operation} {route.doctype}".strip()
+        supplied = dict(params or {})
+        if route.operation == "list" and set(supplied) == PROBE_PARAMS:
+            route = ErpRoute("probe", route.doctype)
+            operation = f"probe {route.doctype}"
+            self._check_probe_shape(supplied, operation)
+        else:
+            unknown = set(supplied) - self.ROUTE_PARAMS[route.operation]
+            if unknown:
+                raise ErpRequestRefused(
+                    operation,
+                    f"a customer Site request does not send {sorted(unknown)}: a parameter this "
+                    "client does not understand is one it cannot reason about",
+                )
+        if route.operation in {"list", "count"}:
+            _check_json_list(supplied.get("filters"), "filters", operation)
+        if route.operation == "list":
+            _check_json_list(supplied.get("fields"), "fields", operation)
+        if route.operation == "precision":
+            self._check_precision_parameters(supplied, operation)
+        self._authorize(self._operation_for(route))
+        return super().request(method, path, params=params, json=json, **kw)
+
+    def _check_precision_parameters(self, params: Mapping[str, Any], operation: str) -> None:
+        """The precision method takes a Company, a currency and one field name - nothing else."""
+        supplied = dict(params)
+        if set(supplied) != self.ROUTE_PARAMS["precision"]:
+            raise ErpRequestRefused(
+                operation,
+                "the precision method takes company, currency and field, not "
+                + str(sorted(supplied)),
+            )
+        if str(supplied.get("field")) not in {"debit", "credit"}:
+            raise ErpRequestRefused(
+                operation, f"{supplied.get('field')!r} is not a precision field this client reads"
+            )
 
     # -- the GL-specific error contract ----------------------------------
     def find_documents(
