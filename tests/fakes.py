@@ -127,6 +127,8 @@ class FakeErpNextSite:
     skip_gl_entries: bool = False
     lose_response_after_submit: bool = False
     read_fails: bool = False
+    omit_company_on_reads: bool = False
+    query_requests: list[dict[str, str]] = field(default_factory=list)
     submit_calls: int = 0
     #: The Site-side precision method's answer. `precision_overrides` patches the default message;
     #: `precision_response` replaces it entirely, for malformed-response cases.
@@ -156,6 +158,7 @@ class FakeErpNextSite:
         path = unquote(request.url.path)
         method = request.method
         self.requests.append((method, path))
+        self.query_requests.append(dict(request.url.params))
         body = json.loads(request.content or b"{}") if request.content else {}
 
         if path == "/api/resource/Purchase Invoice" and method == "POST":
@@ -166,14 +169,32 @@ class FakeErpNextSite:
             name = path.rsplit("/", 1)[-1]
             if name not in self.documents:
                 return httpx.Response(404, json={"exc_type": "DoesNotExistError"})
-            return httpx.Response(200, json={"data": self.documents[name]})
+            if method == "PUT":
+                self.documents[name].update(body)
+                document = dict(self.documents[name])
+                document.setdefault("name", name)
+                document.setdefault("doctype", "Purchase Invoice")
+                document.setdefault("company", self.company)
+                return httpx.Response(200, json={"data": document})
+            document = dict(self.documents[name])
+            document.setdefault("name", name)
+            document.setdefault("doctype", "Purchase Invoice")
+            document.setdefault("company", self.company)
+            if self.omit_company_on_reads:
+                document.pop("company", None)
+            return httpx.Response(200, json={"data": document})
         if path == "/api/resource/Purchase Invoice" and method == "GET":
             filters = json.loads(request.url.params.get("filters", "[]"))
-            rows = [
-                {"name": name, "docstatus": doc.get("docstatus", 0), **doc}
-                for name, doc in self.documents.items()
-                if self._matches(doc, filters)
-            ]
+            rows = []
+            for name, stored in self.documents.items():
+                document = dict(stored)
+                document.setdefault("name", name)
+                document.setdefault("doctype", "Purchase Invoice")
+                document.setdefault("company", self.company)
+                if self.omit_company_on_reads:
+                    document.pop("company", None)
+                if self._matches(document, filters):
+                    rows.append({"docstatus": document.get("docstatus", 0), **document})
             return httpx.Response(200, json={"data": rows})
         if path == "/api/method/finance_platform.api.get_company_gl_precision":
             self.precision_requests.append(dict(request.url.params))
@@ -265,6 +286,7 @@ class FakeErpNextSite:
         document = dict(body)
         document["name"] = name
         document["docstatus"] = 0
+        document.setdefault("doctype", "Purchase Invoice")
         document.setdefault("company", self.company)
         document.setdefault("currency", self.currency)
         document["grand_total"] = _total(document)
