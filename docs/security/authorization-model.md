@@ -1,0 +1,107 @@
+# Authorization model
+
+Authorization is decided in the platform backend and re-checked at the integration gateway. Prompts,
+agent instructions and Euron project boundaries are defence in depth, never the control.
+
+## Actors
+
+| Kind | Who | Bound to |
+| --- | --- | --- |
+| `human_approver` | Agency staff with approval authority | Platform identity; may span customers if granted |
+| `client_finance_agent` | Agent working for one customer | Exactly one customer and an explicit legal-entity list |
+| `risk_quality_agent` | Independent reviewer | Review scope across customers; no preparation, no posting |
+| `company_agent` | Agency operations agent | Agency scope; no raw customer financial data by default |
+| `service_account` | Platform-to-platform calls | One system, one customer where applicable |
+
+## Permissions
+
+| Permission | human_approver | client_finance_agent | risk_quality_agent | company_agent | service_account |
+| --- | --- | --- | --- | --- | --- |
+| `read_customer_documents` | yes | yes (own customer) | yes | **no** (explicit grant only) | per binding |
+| `prepare_transaction` | yes | yes (own customer) | **no** | no | no |
+| `submit_to_erpnext` | yes | **no** | **no** | no | yes (gateway only) |
+| `approve_transaction` | yes | **no** | **no** | no | no |
+| `review_evidence` | yes | no | yes | no | no |
+| `manage_customer_config` | yes | no | no | no | no |
+
+Two separations are structural, not policy:
+
+1. A Client Finance Agent can prepare and never submit. Submission is a platform capability that
+   requires an approval record.
+2. A Risk & Quality Agent can review and never prepare or post.
+
+Approval additionally requires `ActorKind.HUMAN` and requires the approver to differ from the
+preparer, enforced in `domain/approvals.py` rather than only in this table.
+
+## Enforcement points
+
+| Point | What is checked |
+| --- | --- |
+| API entry | Actor identity, permission for the operation, customer binding |
+| Workflow activity | The activity re-derives the `ActorContext` from the instance's stored scope; it does not trust a value passed in the payload |
+| Integration gateway | Customer → Site binding, legal entity, credential selection, operation allowlist for the actor kind |
+| ERPNext call | Only the per-customer credential for that Site; `company` always explicit |
+| Evidence read | Customer and process-instance scope |
+
+## Data model for row-level security (designed, not built)
+
+```sql
+create table customer_scope (
+  customer_id      text primary key,
+  display_name     text not null,
+  fuorix_client_id text not null,
+  euron_project_id text not null,
+  erpnext_site     text not null,
+  created_at       timestamptz not null default now()
+);
+
+create table legal_entity (
+  customer_id  text not null references customer_scope(customer_id),
+  entity_code  text not null,
+  country      char(2) not null,
+  currency     char(3) not null,
+  primary key (customer_id, entity_code)
+);
+
+create table approval (
+  approval_id       uuid primary key,
+  customer_id       text not null references customer_scope(customer_id),
+  process_id        text not null,
+  payload_hash      char(64) not null,
+  payload           jsonb not null,
+  decision          text not null check (decision in ('approved','rejected')),
+  decided_by        text not null,
+  decided_by_kind   text not null check (decided_by_kind = 'human_approver'),
+  superseded_by     uuid references approval(approval_id),
+  created_at        timestamptz not null default now()
+);
+
+alter table approval enable row level security;
+create policy approval_tenant on approval
+  using (customer_id = current_setting('app.current_customer', true));
+```
+
+The application sets `app.current_customer` per transaction from the verified `ActorContext`, and
+every customer-scoped table carries `customer_id`. A query without a tenant set returns nothing,
+which is the safe failure.
+
+## Approval interface
+
+The human approval path is a domain service in this bootstrap (`domain/approvals.py`). The HTTP
+surface is not built yet. When it is, it must:
+
+- authenticate the approver through the platform's identity provider (not a shared secret);
+- show the exact payload, the validation report and the agent's flags;
+- require an explicit decision, recording the payload hash the approver saw;
+- refuse an approver who prepared the payload;
+- write the approval record before returning, so an approval cannot be "in flight".
+
+## Rotation and offboarding
+
+| Event | Action |
+| --- | --- |
+| Scheduled rotation | New secret version in OpenBao, adapter reload, read-only verification against the target, revoke the old credential at the target |
+| Suspected compromise | Revoke at the target first, then rotate, then replay-safe retry of in-flight processes |
+| Customer offboarding | Revoke ERPNext API user and Euron project key, remove platform mappings, retain evidence per the contract, delete documents on the agreed schedule |
+
+None of this is automated yet.

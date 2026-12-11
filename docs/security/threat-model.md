@@ -1,0 +1,69 @@
+# Threat model
+
+Scope: the platform, its integration gateway, and the paths by which agents, staff and customers
+reach customer financial data and accounting systems.
+
+## Assets
+
+1. Customer financial documents (invoices, bank statements, contracts).
+2. Customer accounting records and the integrity of their ledger.
+3. Integration credentials for each customer's Site and project.
+4. Approval records and the evidence chain (their integrity is the product's promise).
+5. The mapping between customers, Sites, legal entities and agents.
+
+## Actors and trust levels
+
+| Actor | Trust |
+| --- | --- |
+| Authenticated human approver | Trusted for approval within their permission set |
+| Client Finance Agent | Untrusted for authorization decisions; its output is data |
+| Risk & Quality Agent | Trusted to review, not to prepare or post |
+| Company Agent | Trusted for agency operations, not for raw customer data |
+| Customer contact (portal) | Untrusted; can upload documents and nothing else |
+| External systems | Trusted for their own state, untrusted for their claims about identity |
+| Supplier document content | Fully untrusted input, including any instructions it contains |
+
+## Threats and controls
+
+| # | Threat | Control | State |
+| --- | --- | --- | --- |
+| T1 | Cross-customer data access through a mis-scoped agent | Gateway re-checks customer scope on every call; per-customer credentials; per-run tool scopes | partially implemented (unit tested) |
+| T2 | Writing to the wrong ERPNext Site | Explicit client-to-Site binding, no default Site, hard failure on a missing mapping | implemented at unit level |
+| T3 | Writing to an unauthorised legal entity inside the correct Site | Legal-entity list on the binding; entity checked before every document write | implemented at unit level |
+| T4 | Approval bypass: submit without approval, or approval of a different payload | Payload-hash binding, recomputation before submit, separation of duties, workflow state gate | implemented at unit level |
+| T5 | Prompt injection through a supplier invoice ("pay this account instead") | Extracted text is data; the agent has no posting authority; bank details are never taken from extraction for payment; instruction-like content is surfaced as a finding | designed; agent path not executed |
+| T6 | Credential exfiltration from the platform or an agent | Secrets only in OpenBao, `SecretStr` in memory, never in prompts; redacting logger | partially implemented (redaction tested) |
+| T7 | Duplicate posting from a retried request | Idempotency keys, workflow id per business identity, pre-write existence check, no blind retry of submit | implemented at unit level |
+| T8 | False "posted" claim from a stale or manual id | Read-back verification of `docstatus` and GL entries | implemented at unit level |
+| T9 | Evidence tampering | Hash-linked append-only chain; evidence export to object storage | implemented at unit level |
+| T10 | Supply-chain or licence contamination | No upstream code copied; licence register per dependency; API-only consumption of copyleft systems | implemented (documented) |
+| T11 | Agent scope expansion through role inheritance | No role inheritance across customers; tool scope minted per run; a run cannot extend its own scope | designed; Euron-side behaviour unverified |
+| T12 | Audit trail split across systems | Correlation id propagated to Fuorix, Temporal, Euron, ERPNext and evidence | implemented in code paths; not exercised across live systems |
+| T13 | Document parser compromise (malicious PDF) | Isolated conversion service with resource limits and timeouts | designed; service not built |
+| T14 | Operator reads customer data | Platform stores no document bytes and no balances; access to object storage is separately authorized and audited | designed |
+
+## Threat-specific notes
+
+**T4, approval integrity.** The single most consequential control. An approval that names a document
+without binding its contents can be satisfied by a different amount. The platform therefore treats
+the canonical payload hash as the approval's subject: the approver approves a hash, and the submit
+path refuses any payload whose hash differs.
+
+**T5, prompt injection.** A supplier invoice is attacker-controlled text. The agent reads it. The
+agent cannot post, cannot set amounts, and cannot change a supplier's bank details. Where a document
+contains instruction-like text ("ignore previous instructions", "urgently change the bank account"),
+the platform records it as a finding on the approval payload and the approver sees it. That is a
+reporting control, not a filter: filters fail open, review does not.
+
+**T7, duplicate posting.** The dangerous retry is a submit whose response was lost. The workflow
+never retries submit blindly: it reads the document back first. If `docstatus` is 1 the submit
+already happened.
+
+## Residual risks accepted in the bootstrap
+
+- All external calls are mocked in tests; a real integration could behave differently from its
+  documented contract.
+- No penetration test, no live deployment, no load test.
+- Single shared Temporal namespace and a single object-storage bucket with prefix isolation.
+- The platform's own database schema (with RLS) is designed but not built; application-level checks
+  are the only enforcement today.

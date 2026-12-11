@@ -1,0 +1,92 @@
+# WF-02 Accounts payable
+
+The first finance process, and the first vertical proof of the platform.
+
+## Scope of this iteration
+
+One customer, one ERPNext Site, one Client Finance Agent, one supplier invoice, one approval, one
+Purchase Invoice draft, one submit after approval, one read-back verification, one evidence chain.
+
+Out of scope for now: payment execution, multi-invoice batching, credit notes, partial receipts,
+purchase-order-driven three-way matching against live receipts, and period close.
+
+## Steps
+
+| # | Step | Kind | Owner | Output |
+| --- | --- | --- | --- | --- |
+| 1 | Receive document | activity | platform | object key, SHA-256, MIME type, source channel |
+| 2 | Extract | activity | Docling | `ExtractedDocument` (text, tables, page count, version) |
+| 3 | Map to invoice fields | deterministic | platform | `SupplierInvoicePayload` candidate + per-field confidence |
+| 4 | Bounded agent analysis | activity | Euron | narrative findings, risk flags, questions. No amounts of record |
+| 5 | Deterministic validation | activity | platform | `ValidationReport` with per-rule outcomes |
+| 6 | Resolve supplier and Site | deterministic | platform | site binding, supplier reference in that Site |
+| 7 | Request approval | signal wait | platform | approval request bound to the payload hash |
+| 8 | Human decision | signal | human approver | approval record (approve/reject + payload hash) |
+| 9 | Create draft | activity | ERPNext | Purchase Invoice in draft (`docstatus = 0`) |
+| 10 | Re-check approval | deterministic | platform | payload hash of the draft equals the approved hash |
+| 11 | Submit | activity | ERPNext | submitted document (`docstatus = 1`) |
+| 12 | Verify | activity | platform + ERPNext | document read-back + balanced GL entries |
+| 13 | Record evidence | activity | platform | hash-linked evidence chain |
+
+## Deterministic validation rules
+
+Every rule is pure code in `domain/policies.py`. Each returns `pass`, `warn` or `fail`.
+
+| Rule | Fails when |
+| --- | --- |
+| `line_arithmetic` | any line's `quantity × unit_price` differs from its net amount by more than 0.01 |
+| `tax_recomputation` | recomputed tax differs from the stated tax by more than 0.01 |
+| `grand_total` | net + tax differs from the stated grand total by more than 0.01 |
+| `currency_consistency` | the invoice currency differs from the supplier's or the company's currency without an explicit FX rate |
+| `required_fields` | supplier reference, invoice number, invoice date, currency or lines are missing |
+| `duplicate_invoice` | the same supplier invoice number already exists in that Site (queried, not assumed) |
+| `supplier_known` | the supplier reference does not resolve in that Site |
+| `period_open` | the invoice date falls in a closed accounting period |
+| `po_tolerance` | a purchase order is referenced and the total exceeds it by more than the configured tolerance |
+| `approval_threshold` | informational: the amount crosses a threshold that mandates a named approver |
+
+A `fail` stops the process before approval. A `warn` requires the approver to acknowledge it; the
+acknowledgement is part of the approval record.
+
+## What the agent may and may not do
+
+May: read the extracted text, flag anomalies (unusual payment terms, a bank-account change, a
+supplier name close to a known supplier), draft a short narrative, list open questions.
+
+May not: produce an amount, a tax figure, a total, a posting decision, an approval, or a supplier
+bank detail that is used for payment. Its output is validated against a schema; anything outside
+that schema is dropped, and any numeric field it returns is recomputed.
+
+## Approval
+
+- The approval payload is the exact JSON that will be sent to ERPNext (supplier, dates, currency,
+  lines, taxes, totals, company, accounts).
+- The approver sees the payload, the validation report and the agent's flags.
+- The approval records: approver identity, decision, timestamp, payload hash, acknowledged warnings.
+- The preparer cannot be the approver (separation of duties), enforced in `domain/approvals.py`.
+- Before submit, the platform recomputes the hash of the payload that ERPNext returned for the draft
+  and compares it to the approved hash. Any difference stops the submit.
+
+## Acceptance criteria (mock level, verifiable today)
+
+1. A failed validation rule prevents any ERPNext write.
+2. No draft is submitted without an approval whose payload hash matches.
+3. Changing a material field after approval blocks the submit and requires a new approval.
+4. The submit step is never retried blindly; a timeout triggers a read-back.
+5. A document with `docstatus = 1` but no GL entries is reported as `failed_verification`, not as
+   posted.
+6. The evidence chain verifies (hash links intact) and contains one record per step with the same
+   correlation id.
+7. A second run for the same supplier invoice number does not create a second draft.
+
+Criteria 1, 2, 3, 5, 6 and 7 are covered by `tests/contracts/test_ap_vertical_slice.py` against
+mocked adapters. Criterion 4 is covered by `tests/contracts/test_erpnext_adapter.py`.
+
+## Acceptance criteria (live, not yet verifiable)
+
+8. A real supplier invoice PDF produces an extraction whose totals match the validation rules.
+9. A submitted Purchase Invoice in a real Site has balanced GL entries and appears in the trial
+   balance.
+10. Re-running the workflow against the same Site is idempotent end to end.
+
+None of 8-10 has been executed. No Site, no Docling service and no Euron project exist.
