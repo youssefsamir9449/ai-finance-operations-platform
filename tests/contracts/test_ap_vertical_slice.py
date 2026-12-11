@@ -68,7 +68,7 @@ def registry() -> InMemoryClientRegistry:
                     site_name="acme.frappe.test",
                     base_url="https://erp.example.test",
                     secret_path="customers/cust-a/erpnext",
-                    legal_entities=(LegalEntity("ATL", "Acme Trading LLC", "AE", "USD", payable_account="Creditors - ATL", default_tax_account="VAT - ATL"),),
+                    legal_entities=(LegalEntity("ATL", "Acme Trading LLC", "AE", "USD", payable_account="Creditors - ATL", default_tax_account="VAT - ATL", default_expense_account="Expenses - ATL", default_cost_center="Main - ATL"),),
                     company_currency="USD",
                 ),
                 euron=EuronBinding(project_id="proj-a", agent_ids=("client-finance-agent",)),
@@ -147,9 +147,18 @@ def reference(acts, info) -> DecisionReference:
     )
 
 
+def normalise(acts, req: APInvoiceRequest):
+    """Extraction plus normalization: the record the payload is built from."""
+    return acts.normalise_invoice(req, acts.extract_document(req))
+
+
+def payload_for(acts, req: APInvoiceRequest):
+    return acts.build_payload(req, normalise(acts, req))
+
+
 def ready(acts, req: APInvoiceRequest):
     """Everything up to and including an authenticated approval."""
-    payload = acts.build_payload(req)
+    payload = payload_for(acts, req)
     info = acts.request_approval(req, payload, WORKFLOW)
     approve(acts, info)
     return payload, info
@@ -169,10 +178,10 @@ def test_full_slice_reaches_a_verified_posting():
     analysis = acts.analyse_with_agent(req)
     assert analysis.run_id == "run-1"
 
-    validation = acts.validate_rules(req)
+    validation = acts.validate_rules(req, normalise(acts, req))
     assert validation.passed, validation.failed_rules()
 
-    payload = acts.build_payload(req)
+    payload = payload_for(acts, req)
     info = acts.request_approval(req, payload, WORKFLOW)
     assert info.status == "pending"
 
@@ -203,9 +212,14 @@ def test_full_slice_reaches_a_verified_posting():
 
 
 def test_failed_validation_writes_nothing_to_erpnext():
+    from finance_platform.domain.policies import ValidationContext
+
     acts, site = build()
-    bad = request(grand_total=Decimal("999.00"))
-    assert acts.validate_rules(bad).passed is False
+    # The document is internally consistent, so extraction passes; the invoice is in a currency the
+    # Company does not keep its books in, which is a validation failure.
+    acts.validation_context = lambda _r: ValidationContext(company_currency="AED")
+    req = request()
+    assert acts.validate_rules(req, normalise(acts, req)).passed is False
     assert site.requests == []
 
 
@@ -213,7 +227,7 @@ def test_failed_validation_writes_nothing_to_erpnext():
 def test_submitting_without_an_approval_record_is_refused():
     acts, site = build()
     req = request()
-    payload = acts.build_payload(req)
+    payload = payload_for(acts, req)
     draft = acts.create_draft(req, payload)
 
     with pytest.raises(VerificationError):
@@ -225,7 +239,7 @@ def test_submitting_without_an_approval_record_is_refused():
 def test_a_decision_on_another_payload_cannot_be_recorded():
     acts, _site = build()
     req = request()
-    payload = acts.build_payload(req)
+    payload = payload_for(acts, req)
     info = acts.request_approval(req, payload, WORKFLOW)
     state = acts.approvals.get(info.approval_id)
     with pytest.raises(PayloadChanged):
@@ -238,11 +252,13 @@ def test_changing_the_payload_after_approval_blocks_submission():
     payload, info = ready(acts, req)
     draft = acts.create_draft(req, payload)
 
-    # A different supplier invoice number is a different business document.
-    changed = acts.build_payload(request(supplier_invoice_number="INV-2"))
-    draft2 = acts.create_draft(request(supplier_invoice_number="INV-2"), changed)
+    # A different supplier invoice number is a different business document. The normalized record
+    # is the only input, so a record carrying another invoice number is another transaction.
+    other = normalise(acts, req).model_copy(update={"supplier_invoice_number": "INV-2"})
+    changed = acts.build_payload(req, other)
+    draft2 = acts.create_draft(req, changed)
     with pytest.raises(ApplicationError) as exc:
-        acts.submit_document(request(supplier_invoice_number="INV-2"), info.approval_id, draft2.document_name, WORKFLOW)
+        acts.submit_document(req, info.approval_id, draft2.document_name, WORKFLOW)
     assert exc.value.type in ("ApprovalOwnershipMismatch", "PayloadChanged")
     assert site.submit_calls == 0
     assert draft.document_name != draft2.document_name
@@ -251,7 +267,7 @@ def test_changing_the_payload_after_approval_blocks_submission():
 def test_an_approval_from_another_workflow_cannot_submit_this_one():
     acts, site = build()
     req = request()
-    payload = acts.build_payload(req)
+    payload = payload_for(acts, req)
     info = acts.request_approval(req, payload, WORKFLOW)
     approve(acts, info)
     draft = acts.create_draft(req, payload)
@@ -302,7 +318,7 @@ def test_submitting_after_the_approval_expired_is_refused():
 def test_a_rejected_approval_cannot_submit():
     acts, site = build()
     req = request()
-    payload = acts.build_payload(req)
+    payload = payload_for(acts, req)
     info = acts.request_approval(req, payload, WORKFLOW)
     approve(acts, info, decision=ApprovalDecision.REJECTED)
     draft = acts.create_draft(req, payload)
@@ -444,7 +460,7 @@ def test_cancelled_document_is_reported_as_a_discrepancy():
 def test_a_rejection_never_creates_a_draft():
     acts, site = build()
     req = request()
-    payload = acts.build_payload(req)
+    payload = payload_for(acts, req)
     info = acts.request_approval(req, payload, WORKFLOW)
     approve(acts, info, decision=ApprovalDecision.REJECTED)
     check = acts.load_approval(req, reference(acts, info), WORKFLOW)
@@ -456,7 +472,7 @@ def test_a_rejection_never_creates_a_draft():
 def test_a_conflicting_second_decision_cannot_rewrite_the_record():
     acts, _site = build()
     req = request()
-    payload = acts.build_payload(req)
+    payload = payload_for(acts, req)
     info = acts.request_approval(req, payload, WORKFLOW)
     approve(acts, info, decision=ApprovalDecision.REJECTED)
     with pytest.raises(Exception):
@@ -466,7 +482,7 @@ def test_a_conflicting_second_decision_cannot_rewrite_the_record():
 def test_a_signal_that_does_not_match_the_record_is_invalid():
     acts, _site = build()
     req = request()
-    payload = acts.build_payload(req)
+    payload = payload_for(acts, req)
     info = acts.request_approval(req, payload, WORKFLOW)
     approve(acts, info)
     forged = DecisionReference(
@@ -478,7 +494,7 @@ def test_a_signal_that_does_not_match_the_record_is_invalid():
 def test_an_approval_from_another_customer_is_not_this_workflows():
     acts, _site = build()
     req = request()
-    payload = acts.build_payload(req)
+    payload = payload_for(acts, req)
     info = acts.request_approval(req, payload, WORKFLOW)
     approve(acts, info)
     other = acts.load_approval(req, reference(acts, info), "wf-other")
@@ -488,7 +504,7 @@ def test_an_approval_from_another_customer_is_not_this_workflows():
 def test_a_second_run_reuses_the_draft_instead_of_duplicating():
     acts, site = build()
     req = request()
-    payload = acts.build_payload(req)
+    payload = payload_for(acts, req)
     first = acts.create_draft(req, payload)
     second = acts.create_draft(req, payload)
     assert first.created is True
@@ -508,6 +524,25 @@ def test_a_document_that_contradicts_the_request_stops_for_review():
     assert site.requests == []
 
 
+def correcting_claims():
+    """A principal a trusted verifier authenticated, holding the correction permission."""
+    from finance_platform.security.context import ActorKind, Permission
+    from finance_platform.security.identity import PrincipalClaims
+    from tests.harness import NOW
+
+    return PrincipalClaims(
+        principal_id="youssef",
+        kind=ActorKind.HUMAN_APPROVER,
+        permissions=frozenset({Permission.CORRECT_EXTRACTION}),
+        customer_ids=frozenset({"cust-a"}),
+        legal_entities=frozenset({"ATL"}),
+        authenticated_at=NOW,
+        expires_at=NOW + __import__("datetime").timedelta(hours=1),
+        method="test-identity",
+        session_ref="session-1",
+    )
+
+
 def test_the_payload_is_built_from_the_normalised_document():
     from finance_platform.domain.finance_processes.extraction import apply_human_correction
 
@@ -519,11 +554,13 @@ def test_the_payload_is_built_from_the_normalised_document():
         normalised,
         field="grand_total",
         value="114.00",
-        principal="youssef",
+        claims=correcting_claims(),
         reason="confirmed against the supplier statement",
+        customer_id="cust-a",
+        site="acme.frappe.test",
+        process_id="proc-1",
     )
-    acts._normalised[req.process_id] = corrected
-    payload = acts.build_payload(req)
+    payload = acts.build_payload(req, corrected)
     assert payload.grand_total == Decimal("114.00")
     assert payload.supplier_invoice_number == "INV-1"
     assert "human:youssef" in {

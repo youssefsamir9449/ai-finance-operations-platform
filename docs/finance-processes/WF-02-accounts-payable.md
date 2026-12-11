@@ -16,10 +16,10 @@ purchase-order-driven three-way matching against live receipts, and period close
 | --- | --- | --- | --- | --- |
 | 1 | Receive document | activity | platform | object key, SHA-256, MIME type, source channel |
 | 2 | Extract | activity | Docling | `ExtractedDocument` (text, tables, page count, version) |
-| 3 | Normalise to typed fields | deterministic | platform | `NormalizedInvoice`: typed fields, per-field evidence, `complete` flag |
-| 3b | Build the payload | deterministic | platform | `SupplierInvoicePayload` built from the normalised fields, never from untyped agent output |
+| 3 | Normalise to typed fields | activity | platform | `NormalizedInvoice`: typed header fields, typed lines, per-field evidence and origin, `complete` flag |
+| 3b | Build the payload | activity | platform | `SupplierInvoicePayload` built from the `NormalizedInvoice` the workflow holds plus trusted Site configuration, never from the request and never from untyped agent output |
 | 4 | Bounded agent analysis | activity | Euron | narrative findings, risk flags, questions. No amounts of record |
-| 5 | Deterministic validation | activity | platform | `ValidationReport` with per-rule outcomes |
+| 5 | Deterministic validation | activity | platform | `ValidationReport` with per-rule outcomes, computed from `validate_rules(request, normalized)` |
 | 6 | Resolve supplier and Site | deterministic | platform | site binding, supplier reference in that Site |
 | 7 | Request approval | signal wait | platform | approval request bound to the payload hash |
 | 8 | Human decision | authenticated command | human approver | immutable approval record: principal, authorization context, decision, canonical snapshot hash, decision reference |
@@ -110,6 +110,39 @@ reports what the Site actually holds:
   submit, the platform recomputes that snapshot from the payload ERPNext returned for the draft and
   compares it to the approved one. Any difference stops the submit at `DISCREPANCY`.
 
+### Approval request idempotency and conflict semantics
+
+An approval is one attributable authorization of one exact transaction. Two things are kept apart,
+because conflating them is how a retry inherits a decision it was never granted:
+
+| Logical transaction identity | Authorization request context |
+| --- | --- |
+| customer, Site, legal entity, Company, process, workflow, doctype, subject reference, document reference, payload hash, canonical version | preparer (`requested_by`), requested amount, required approver role, policy, other immutable authorization metadata |
+
+The approval id is derived from the logical identity and the payload hash only, so the same
+transaction always maps to the same approval. On creation the authorization context is fingerprinted
+and stored with it.
+
+- **An exact retry** returns the same approval, the same id, the same creation time and the same
+expiry. A retry can never extend an approval's life or change its requirements; the TTL applies once,
+at creation.
+- **A retry that changes the authorization context** raises `ApprovalContextConflict`. The differing
+fields are named in the error. The earlier approval is left exactly as it was, and no second active
+approval is created.
+- **A deliberate new generation** (`generation=N`) is the only way to authorize the same transaction
+under a different context. It creates a new approval id, supersedes any earlier pending or approved
+generation, and is refused outright if an earlier generation is already claimed or posted.
+- **Creation is atomic.** The store offers `create_or_get`, so two concurrent identical requests
+produce one approval and two concurrent conflicting requests produce one approval and one explicit
+conflict. The in-memory store is not durable and is not described as such; a durable store must
+implement the same create-or-get on a uniqueness constraint, and Gate A12 stays open until it exists.
+- Timestamps generated once at creation (`created_at`, `expires_at`) are business facts of the
+approval, not retry inputs, and are never compared as identity.
+
+Rejection, expiry, supersession, posting-claim and single-use semantics are unchanged: a rejection is
+terminal, an expired approval is not revived by a retry, and one approval authorizes exactly one
+posting operation.
+
 ## Acceptance criteria (mock level, verifiable today)
 
 1. A failed validation rule prevents any ERPNext write.
@@ -131,6 +164,14 @@ and a cancelled document is a discrepancy. Criterion 4 is covered by
 `tests/security/test_posting_authorization.py` covers ownership, identity, payload integrity, the
 posting boundary and verification, and asserts zero ERPNext submit calls on every denied path.
 
+The four gaps closed in this round have their own suites:
+
+| Area | Suite |
+| --- | --- |
+| Real GL adapter field list, completeness, precision, cancelled entries | `tests/contracts/test_gl_adapter.py`, `tests/unit/test_gl.py`, `tests/unit/test_gl_precision.py` |
+| Normalized record travelling across the activity boundary, no request fallback, corrections | `tests/contracts/test_temporal_transfer.py`, `tests/unit/test_extraction.py` |
+| Approval request idempotency and conflict semantics | `tests/unit/test_approval_idempotency.py` |
+
 ## The accounting effect
 
 Submission verification compares the GL entries ERPNext created against the postings the approved
@@ -138,24 +179,77 @@ snapshot implies, derived from the pinned controller
 (`erpnext@58f9eef`, `purchase_invoice/services/gl_composer.py`): a creditor credit to the payable
 account with party type Supplier, one debit per item expense account with its cost centre and project,
 and one debit or credit per tax row by its add/deduct treatment. Rows are merged the way ERPNext
-merges them, cancelled entries are excluded, and a one-minor-unit difference per key is the documented
-FX rounding tolerance. Anything the platform cannot reconcile (returns, stock, withholding, discounts,
-valuation taxes, missing payable or tax accounts) fails closed. This verifies one document the platform
+merges them, the comparison is per accounting key, and a one-minor-unit difference per key is the
+documented FX rounding tolerance.
+
+The minor unit is resolved, not assumed: it comes from the Company's currency configuration on the
+Site (see `docs/integrations/erpnext.md`), so a zero-decimal or three-decimal Company is verified at
+its own precision and an unresolvable precision fails closed.
+
+A cancelled entry on a submitted voucher is refused rather than excluded, because in the pinned source
+cancelling a voucher cancels the document; a cancelled row on a submitted document does not describe
+one posting. Anything the platform cannot reconcile (returns, stock, withholding, discounts, valuation
+taxes, missing payable or tax accounts) fails closed. This verifies one document the platform
 submitted; it is not reconciliation, which stays a separate gate for human Posting Authority.
 
-## The document is the input
+## The document is the input, and it travels by value
 
-`normalise_invoice` reads the supported fields from the document and builds the payload from them. A
-claim in the request that the document contradicts is an `ExtractionConflict` and stops the flow for a
-human; a field the document does not state is usable only if the claim is literally present. A human
-correction is the only route for an unsupported value, and it records the person and the reason.
+`normalise_invoice` reads the supported fields from the document and returns a `NormalizedInvoice`.
+The workflow holds that value and passes it to `validate_rules(request, normalized)` and
+`build_payload(request, normalized)` as an argument. Nothing about it is stored on an activity
+instance: Temporal does not promise that every activity of a run executes on the same object, in the
+same process or on the same worker, so the record is an activity result and survives serialization
+with the configured data converter. There is no `_normalised` dictionary, no cache and no module
+global, and a fresh activity instance over the same dependencies builds the identical payload.
+
+What the request may and may not do:
+
+- The request is a **claim**, compared against the document. When the document states a different
+  value, that is an `ExtractionConflict` and the process stops for a human.
+- When the document states nothing for a field the request claims, the claim is **not** promoted: the
+  process stops for review. A value that merely appears somewhere in unlabelled text is not an
+  accounting fact, so the reader has no substring fallback.
+- `build_payload` reads only the normalized record and trusted Site configuration. There is no
+  fallback to the request, so a value the document did not establish cannot reach a payload, and a
+  missing normalized record is a refused activity (`NormalizedDocumentMissing`), not a request-shaped
+  payload.
+
+Every field in the final payload therefore has a recorded origin: `document` (read from a labelled
+field or line cell, with the source excerpt kept), `config:<entity>.<field>` (Company, Site, payable
+control account, tax account mapping, default expense account, cost centre, project) or
+`human:<principal>` (an attributable correction). The origins are written into the evidence chain
+when the payload is built.
+
+### Lines
+
+The reader supports one bounded layout: a header row naming `description`, `qty`, `unit price`,
+`net amount`, `tax rate` and `tax amount` in any order, and one row per line carrying all six. Each
+cell is evidence for that field on that line. The line's own arithmetic is checked
+(`quantity × unit_price = net_amount`, `net_amount × tax_rate = tax_amount`), and the stated totals
+must be the sums of the stated lines. A document without that layout, or with lines that do not add
+up, is refused and needs review. Expense-account allocation is never inferred from a matching total
+and never produced by an agent: it comes from the legal entity's configured default expense account,
+and an entity without one is refused.
+
+### Human corrections
+
+A correction binds a principal that a trusted verifier authenticated to the exact customer, Site,
+process, source-document SHA-256, field, previous value, new value, timestamp, reason and
+authorization context, and it is carried into the normalized record, the evidence and the payload.
+A caller-supplied name is not a principal: the correction requires the correction permission, an
+authentication method and an authentication time.
+
+There is no identity provider in this deployment, so **the correction operation is unavailable in
+production**. `UnavailableIdentityVerifier` refuses every assertion, and no activity exposes an
+unauthenticated correction endpoint. Gate A13 covers the identity provider.
 
 **What is mocked.** Every adapter is a fake: ERPNext, Euron, Fuorix, OpenBao and Docling. The mock
 proves the control flow and the refusal paths, not that ERPNext, Euron or Docling behave as modelled.
-The document path in particular stops at a typed boundary: extraction produces
-`ExtractedDocument`, `normalise_invoice` produces `NormalizedInvoice` with per-field evidence, and a
-required field that cannot be corroborated in the document text raises `ExtractionIncomplete`, which
-the workflow turns into `NEEDS_REVIEW`. No real PDF has been through it.
+The document path stops at a typed boundary: extraction produces `ExtractedDocument`,
+`normalise_invoice` produces `NormalizedInvoice` with per-field evidence, and a required field that
+cannot be established raises `ExtractionIncomplete`, which the workflow turns into `NEEDS_REVIEW`.
+No real PDF has been through it, and the reader is a labelled-field reader with one line layout, not
+an invoice-understanding model.
 
 ## Acceptance criteria (live, not yet verifiable)
 

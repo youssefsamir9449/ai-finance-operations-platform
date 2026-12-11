@@ -8,6 +8,8 @@ returned values, not inside the adapter.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import date
+from decimal import Decimal
 from typing import Any, Callable, Mapping, Protocol
 
 from temporalio import activity
@@ -35,6 +37,7 @@ from finance_platform.domain.finance_processes.ap_invoice import (
     DocumentReceipt,
     DraftInfo,
     ExtractedDocument,
+    InvoiceLine,
     PostingVerification,
     SiteBindingInfo,
     SubmitOutcome,
@@ -43,7 +46,7 @@ from finance_platform.domain.finance_processes.ap_invoice import (
     ValidationSummary,
     UnrepresentableDocument,
     approval_subject,
-    draft_matches_approval,
+    draft_matches_snapshot,
     financial_projection_of_document,
     first_projection_difference,
     money_str,
@@ -57,7 +60,7 @@ from finance_platform.domain.policies import (
     validate_supplier_invoice,
 )
 from finance_platform.integrations.base import ExternalServiceError, VerificationError
-from finance_platform.integrations.erpnext.client import ErpNextClient
+from finance_platform.integrations.erpnext.client import ErpNextClient, GLResultIncomplete
 from finance_platform.integrations.euron.client import AgentRun, EuronClient
 from finance_platform.logging import get_logger
 from finance_platform.security.context import ActorContext, AuthorizationError
@@ -91,8 +94,6 @@ class APInvoiceActivities:
     validation_context: Callable[[APInvoiceRequest], ValidationContext] = lambda _r: ValidationContext()
     policy: ValidationPolicy = field(default_factory=ValidationPolicy)
     _evidence: dict[str, EvidenceLog] = field(default_factory=dict)
-    #: The normalised document per process: the authoritative typed input for the payload.
-    _normalised: dict[str, NormalizedInvoice] = field(default_factory=dict)
 
     # -- helpers ---------------------------------------------------------
     def _evidence_log(self, request: APInvoiceRequest) -> EvidenceLog:
@@ -170,10 +171,17 @@ class APInvoiceActivities:
             "net_total": format(request.net_total, "f"),
             "tax_total": format(request.tax_total, "f"),
             "grand_total": format(request.grand_total, "f"),
+            # A purchase order the request claims is a claim like any other: the document has to
+            # establish it, or a human has to correct it.
+            "purchase_order_ref": request.purchase_order_ref or "",
         }
         try:
             normalised = normalise_extraction(
-                extraction, declared=declared, expected_sha256=request.document.sha256
+                extraction,
+                declared=declared,
+                expected_sha256=request.document.sha256,
+                process_id=request.process_id,
+                customer_id=request.customer_id,
             )
         except (ExtractionIncomplete, ExtractionConflict) as exc:
             self._evidence_log(request).append(
@@ -186,13 +194,23 @@ class APInvoiceActivities:
             raise ApplicationError(
                 str(exc), type=type(exc).__name__, non_retryable=True
             ) from exc
-        self._normalised[request.process_id] = normalised
         self._evidence_log(request).append(
             "extraction_normalised",
             source_system=extraction.engine,
             source_ref=extraction.source_sha256,
-            payload_hash=payload_hash(normalised.__dict__ | {"fields": [f.field for f in normalised.fields]}),
-            detail={"engine_version": extraction.engine_version, "fields": len(normalised.fields)},
+            payload_hash=payload_hash(
+                {
+                    "fields": [f.field for f in normalised.fields],
+                    "lines": len(normalised.lines),
+                    "grand_total": str(normalised.grand_total),
+                }
+            ),
+            detail={
+                "engine_version": extraction.engine_version,
+                "fields": len(normalised.fields),
+                "lines": len(normalised.lines),
+                "origins": normalised.origins(),
+            },
         )
         return normalised
 
@@ -244,8 +262,10 @@ class APInvoiceActivities:
         return analysis
 
     @activity.defn
-    def validate_rules(self, request: APInvoiceRequest) -> ValidationSummary:
-        payload = self.build_payload(request)
+    def validate_rules(
+        self, request: APInvoiceRequest, normalized: NormalizedInvoice
+    ) -> ValidationSummary:
+        payload = self.build_payload(request, normalized)
         report = validate_supplier_invoice(
             payload, self.validation_context(request), self.policy
         )
@@ -267,45 +287,178 @@ class APInvoiceActivities:
         return summary
 
     @activity.defn
-    def build_payload(self, request: APInvoiceRequest) -> SupplierInvoicePayload:
+    def build_payload(
+        self, request: APInvoiceRequest, normalized: NormalizedInvoice
+    ) -> SupplierInvoicePayload:
+        """Build the approvable payload from the normalized record and trusted configuration.
+
+        The normalized record is the only source of financial values. There is no fallback to the
+        request: a request is a claim that was already compared against the document, and using it
+        again here would silently revert to a value the document did not establish.
+        """
+        self._require_normalized(request, normalized)
         binding = self._binding(request)
         entity = resolve_site(self.registry, request.customer_id, request.legal_entity)[1]
-        # The normalised document is the authoritative typed input where it exists: the payload is
-        # built from what the document states, never from a claim the document contradicted.
-        normalised = self._normalised.get(request.process_id)
-        supplier_ref = normalised.supplier_ref if normalised else request.supplier_ref
-        invoice_number = (
-            normalised.supplier_invoice_number
-            if normalised
-            else request.supplier_invoice_number
-        )
-        invoice_date = request.invoice_date
-        if normalised and normalised.invoice_date:
-            from datetime import date as _date
 
-            invoice_date = _date.fromisoformat(normalised.invoice_date)
-        currency = normalised.currency if normalised else request.currency
-        net_total = normalised.net_total if normalised else request.net_total
-        tax_total = normalised.tax_total if normalised else request.tax_total
-        grand_total = normalised.grand_total if normalised else request.grand_total
-        return SupplierInvoicePayload(
+        missing = [
+            name
+            for name in (
+                "supplier_ref",
+                "supplier_invoice_number",
+                "invoice_date",
+                "currency",
+            )
+            if not getattr(normalized, name)
+        ]
+        if not normalized.lines:
+            missing.append("lines")
+        if missing:
+            raise ApplicationError(
+                "the normalized document does not establish " + ", ".join(missing),
+                type="ExtractionIncomplete",
+                non_retryable=True,
+            )
+        if not entity.payable_account:
+            raise ApplicationError(
+                f"legal entity {entity.code} has no payable control account configured, so the "
+                "creditor posting is not part of any approval",
+                type="UnrepresentableDocument",
+                non_retryable=True,
+            )
+        if not entity.default_expense_account:
+            raise ApplicationError(
+                f"legal entity {entity.code} has no default expense account configured, so the "
+                "expense side of the invoice cannot be allocated without guessing",
+                type="UnrepresentableDocument",
+                non_retryable=True,
+            )
+
+        lines = tuple(
+            InvoiceLine(
+                description=line.description,
+                quantity=line.quantity,
+                unit_price=line.unit_price,
+                net_amount=line.net_amount,
+                tax_rate=line.tax_rate,
+                tax_amount=line.tax_amount,
+                expense_account=entity.default_expense_account,
+                cost_center=entity.default_cost_center or None,
+                project=entity.default_project or None,
+            )
+            for line in normalized.lines
+        )
+        self._require_representable(normalized, lines)
+        payload = SupplierInvoicePayload(
             customer_id=request.customer_id,
             legal_entity=request.legal_entity,
             company=binding.company,
             site=binding.site,
-            supplier_ref=supplier_ref,
-            supplier_invoice_number=invoice_number,
-            invoice_date=invoice_date,
-            currency=currency,
-            lines=request.lines,
-            net_total=net_total,
-            tax_total=tax_total,
-            grand_total=grand_total,
-            purchase_order_ref=request.purchase_order_ref,
+            supplier_ref=normalized.supplier_ref,
+            supplier_invoice_number=normalized.supplier_invoice_number,
+            invoice_date=date.fromisoformat(normalized.invoice_date),
+            due_date=date.fromisoformat(normalized.due_date) if normalized.due_date else None,
+            currency=normalized.currency,
+            lines=lines,
+            net_total=normalized.net_total,
+            tax_total=normalized.tax_total,
+            grand_total=normalized.grand_total,
+            purchase_order_ref=normalized.purchase_order_ref or None,
             document_sha256=request.document.sha256,
             payable_account=entity.payable_account or None,
             tax_account=entity.default_tax_account or None,
         )
+        self._evidence_log(request).append(
+            "payload_built",
+            source_system="platform",
+            source_ref=request.process_id,
+            payload_hash=payload_hash(approval_subject(payload, process_id=request.process_id)),
+            detail={
+                "origins": self._payload_origins(normalized, entity),
+                "lines": len(lines),
+            },
+        )
+        return payload
+
+    @staticmethod
+    def _payload_origins(normalized: NormalizedInvoice, entity: Any) -> dict[str, str]:
+        """Where every field in the payload came from: the document, configuration, or a human."""
+        origins = normalized.origins()
+        origins.update(
+            {
+                "company": f"config:entity/{entity.code}.name",
+                "site": "config:site-binding",
+                "payable_account": f"config:entity/{entity.code}.payable_account",
+                "tax_account": f"config:entity/{entity.code}.default_tax_account",
+                "lines[].expense_account": f"config:entity/{entity.code}.default_expense_account",
+                "lines[].cost_center": f"config:entity/{entity.code}.default_cost_center",
+            }
+        )
+        return origins
+
+    @staticmethod
+    def _require_representable(
+        normalized: NormalizedInvoice, lines: tuple[InvoiceLine, ...]
+    ) -> None:
+        """The canonical projection expresses money at two decimals.
+
+        An amount the projection cannot express would be rounded on its way into the approved
+        snapshot, so the approval would cover a number the document never stated. That is refused
+        here rather than rounded: a transaction currency with more than two decimals is outside the
+        supported contract until the projection carries a per-currency precision.
+        """
+        quantum = Decimal("0.01")
+        values = {
+            "net_total": normalized.net_total,
+            "tax_total": normalized.tax_total,
+            "grand_total": normalized.grand_total,
+        }
+        for index, line in enumerate(lines):
+            values[f"lines[{index}].unit_price"] = line.unit_price
+            values[f"lines[{index}].net_amount"] = line.net_amount
+            values[f"lines[{index}].tax_amount"] = line.tax_amount
+        finer = [name for name, value in values.items() if value != value.quantize(quantum)]
+        if finer:
+            raise ApplicationError(
+                "the approved payload cannot express "
+                + ", ".join(finer)
+                + " at the projection's two decimals, so it is refused rather than rounded",
+                type="UnrepresentableDocument",
+                non_retryable=True,
+            )
+
+    @staticmethod
+    def _require_normalized(
+        request: APInvoiceRequest, normalized: NormalizedInvoice | None
+    ) -> None:
+        """The record must be the one this request's document produced.
+
+        An activity can be reached another way, so the binding is checked at the boundary rather
+        than trusted from the workflow's order of calls.
+        """
+        if normalized is None:
+            raise ApplicationError(
+                "no normalized document was supplied; the payload cannot fall back to the request",
+                type="NormalizedDocumentMissing",
+                non_retryable=True,
+            )
+        if not isinstance(normalized, NormalizedInvoice):
+            raise ApplicationError(
+                "the normalized document is not the expected record",
+                type="NormalizedDocumentMissing",
+                non_retryable=True,
+            )
+        if normalized.process_id != request.process_id:
+            raise ApplicationError(
+                "the normalized document belongs to a different process",
+                type="NormalizedDocumentMismatch",
+                non_retryable=True,
+            )
+        if normalized.source_sha256 != request.document.sha256:
+            raise ApplicationError(
+                "the normalized document belongs to a different source document",
+                type="NormalizedDocumentMismatch",
+                non_retryable=True,
+            )
 
     def _identity(
         self, request: APInvoiceRequest, *, workflow_id: str, document_ref: str = ""
@@ -604,8 +757,11 @@ class APInvoiceActivities:
             status = "already_submitted" if transport_error else "submitted"
             detail = "response lost; document is submitted" if transport_error else "submitted"
         elif docstatus == 0:
-            ok, why = draft_matches_approval(
-                self.build_payload(request), document, process_id=request.process_id
+            ok, why = draft_matches_snapshot(
+                state.request.snapshot.get("financial", {}),
+                document,
+                identity=identity,
+                payload_hash=state.request.payload_hash,
             )
             status = "still_draft" if ok else "ambiguous"
             detail = (
@@ -753,6 +909,7 @@ class APInvoiceActivities:
             expected_gl,
             verify_gl,
         )
+        from finance_platform.domain.precision import PrecisionUnavailable
 
         client = self._erpnext(request)
         document = client.get_document(PURCHASE_INVOICE, document_name)
@@ -773,20 +930,48 @@ class APInvoiceActivities:
             )
         financial = state.request.snapshot.get("financial", {})
         company = str(financial.get("header", {}).get("company", ""))
+        currency = str(financial.get("header", {}).get("currency", ""))
+        company_currency = str(document.get("company_currency") or "") or self._binding(
+            request
+        ).company_currency
+        # Precision is resolved from the Site that stores the amounts, and a Site whose precision
+        # cannot be established is a Site whose postings cannot be verified.
         try:
-            expected = expected_gl(financial)
-        except UnsupportedTreatment as exc:
-            return PostingVerification(
-                verified=False,
-                doctype=PURCHASE_INVOICE,
-                document_name=document_name,
-                docstatus=docstatus,
-                gl_entry_count=0,
-                detail=f"the approved document implies postings this platform cannot reconcile: {exc}",
+            precision = client.currency_precision(company_currency)
+        except PrecisionUnavailable as exc:
+            return self._unverifiable(
+                request,
+                document_name,
+                docstatus,
+                f"the Company's accounting precision could not be resolved: {exc}",
+                approval_id,
             )
-        entries = client.gl_entries(document_name)
+        try:
+            expected = expected_gl(financial, precision=precision)
+        except UnsupportedTreatment as exc:
+            return self._unverifiable(
+                request,
+                document_name,
+                docstatus,
+                f"the approved document implies postings this platform cannot reconcile: {exc}",
+                approval_id,
+            )
+        try:
+            entries = client.gl_entries(document_name)
+        except GLResultIncomplete as exc:
+            return self._unverifiable(
+                request,
+                document_name,
+                docstatus,
+                f"the GL result for this voucher could not be established completely: {exc}",
+                approval_id,
+            )
         result = verify_gl(
-            entries, expected, company=company, voucher_no=document_name
+            entries,
+            expected,
+            company=company,
+            voucher_no=document_name,
+            precision=precision,
         )
         verification = PostingVerification(
             verified=result.verified,
@@ -806,8 +991,37 @@ class APInvoiceActivities:
                 "gl_entries": verification.gl_entry_count,
                 "expected_entries": result.expected_count,
                 "approval_id": approval_id,
+                "precision": precision.as_evidence(),
+                "tolerance": result.tolerance,
+                "invoice_currency": currency,
                 "reasons": list(result.reasons)[:5],
             },
+        )
+        return verification
+
+    def _unverifiable(
+        self,
+        request: APInvoiceRequest,
+        document_name: str,
+        docstatus: int,
+        reason: str,
+        approval_id: str,
+    ) -> PostingVerification:
+        """A posting the platform cannot check is not a verified posting."""
+        verification = PostingVerification(
+            verified=False,
+            doctype=PURCHASE_INVOICE,
+            document_name=document_name,
+            docstatus=docstatus,
+            gl_entry_count=0,
+            detail=reason,
+        )
+        self._evidence_log(request).append(
+            "posting_unverified",
+            source_system="erpnext",
+            source_ref=document_name,
+            payload_hash=payload_hash(verification.model_dump()),
+            detail={"approval_id": approval_id, "reasons": [reason]},
         )
         return verification
 

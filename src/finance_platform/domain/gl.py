@@ -16,6 +16,16 @@ The rules are taken from the pinned source, not from memory:
                                  when add_deduct_tax is "Add", credit it otherwise, at tax cost centre
       merge_similar_entries   -> similar rows are merged, so comparison is per account/dimension key
 
+    erpnext/accounts/general_ledger.py::merge_similar_entries
+      the merged amounts are rounded at `get_field_precision(GL Entry.debit, company_currency)`,
+      which is the Company's default-currency precision, not a hardcoded two decimals
+
+    erpnext/accounts/general_ledger.py::make_reverse_gl_entries / set_as_cancel
+      cancelling a voucher sets `is_cancelled = 1` on the voucher's original entries (and creates
+      reversal rows that also carry `is_cancelled = 1`), while the document's docstatus becomes 2.
+      A cancelled row therefore cannot belong to a submitted document: if one appears on the
+      voucher being verified, the GL set does not describe a single submitted posting.
+
 Anything outside that supported set is refused rather than approximated: a treatment the platform
 cannot reconcile is a posting it cannot verify, and an unverified posting is not an authorized one.
 
@@ -26,52 +36,69 @@ made outside the platform is Gate C and remains unimplemented.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from typing import Any, Mapping
+
+from finance_platform.domain.precision import CurrencyPrecision
 
 SOURCE = (
     "erpnext@58f9eef4af9a05a9a37e20d095716f0da49e7edf:"
     "erpnext/accounts/doctype/purchase_invoice/services/gl_composer.py"
 )
+CANCELLATION_SOURCE = (
+    "erpnext@58f9eef4af9a05a9a37e20d095716f0da49e7edf:"
+    "erpnext/accounts/general_ledger.py::make_reverse_gl_entries"
+)
+PRECISION_SOURCE = (
+    "frappe@fcf94125c523f1eecbd84f5fa4d59233a096b2b9:frappe/model/meta.py::get_field_precision"
+)
 
 VOUCHER_TYPE = "Purchase Invoice"
-#: ERPNext posts company-currency amounts at Currency precision, which is 2 decimals by default.
-MONEY = Decimal("0.01")
-#: A per-key tolerance for currency conversion rounding. ERPNext rounds base amounts independently
-#: per row, so a converted invoice can differ from an exact product by one minor unit per row.
-FX_TOLERANCE = Decimal("0.01")
 
-#: GL Entry fields that carry accounting meaning for this voucher type.
-SUPPORTED_ENTRY_FIELDS = frozenset(
-    {
-        "name",
-        "account",
-        "account_currency",
-        "debit",
-        "credit",
-        "debit_in_account_currency",
-        "credit_in_account_currency",
-        "debit_in_transaction_currency",
-        "credit_in_transaction_currency",
-        "party_type",
-        "party",
-        "cost_center",
-        "project",
-        "voucher_type",
-        "voucher_no",
-        "against",
-        "against_voucher",
-        "against_voucher_type",
-        "due_date",
-        "is_cancelled",
-        "is_opening",
-        "remarks",
-        "company",
-        "posting_date",
-        "transaction_currency",
-        "transaction_exchange_rate",
-    }
+#: Every GL Entry field this platform requests, verifies with, or keeps as evidence.
+#:
+#: Each one exists on the pinned GL Entry doctype (erpnext/accounts/doctype/gl_entry/gl_entry.json).
+#: `name` is the document's own autoname (naming series "hash"), so it is a column of the doctype
+#: rather than a row of its `fields` table. A field that did not exist on the pinned version would
+#: have to be dropped from this list and the contract narrowed explicitly; nothing here is optional
+#: decoration, and nothing is substituted with an empty value to look complete.
+GL_ENTRY_FIELDS: tuple[str, ...] = (
+    "name",
+    "voucher_type",
+    "voucher_no",
+    "company",
+    "posting_date",
+    "account",
+    "account_currency",
+    "debit",
+    "credit",
+    "debit_in_account_currency",
+    "credit_in_account_currency",
+    "debit_in_transaction_currency",
+    "credit_in_transaction_currency",
+    "transaction_currency",
+    "transaction_exchange_rate",
+    "party_type",
+    "party",
+    "cost_center",
+    "project",
+    "against",
+    "against_voucher",
+    "against_voucher_type",
+    "due_date",
+    "is_cancelled",
+    "is_opening",
 )
+
+#: Fields every row must carry for the row to be verifiable at all. A row that does not state which
+#: voucher it belongs to, which Company, which account, or which direction it moves money in cannot
+#: be matched, and matching it on a wildcard is exactly how a wrong posting passes.
+REQUIRED_ENTRY_FIELDS: frozenset[str] = frozenset(
+    {"voucher_type", "voucher_no", "company", "account", "debit", "credit", "is_cancelled"}
+)
+
+#: A row may only carry fields this contract asked for and models.
+SUPPORTED_ENTRY_FIELDS: frozenset[str] = frozenset(GL_ENTRY_FIELDS)
 
 #: Document settings that would change the postings in a way this module does not model.
 UNSUPPORTED_DOCUMENT_SETTINGS = {
@@ -120,6 +147,7 @@ class GLVerification:
     reasons: tuple[str, ...] = ()
     expected_count: int = 0
     actual_count: int = 0
+    tolerance: str = ""
 
     @property
     def detail(self) -> str:
@@ -128,10 +156,10 @@ class GLVerification:
 
 def _money(value: Any) -> Decimal:
     if value in (None, ""):
-        return Decimal("0.00")
+        return Decimal("0")
     try:
-        return Decimal(str(value)).quantize(MONEY)
-    except (InvalidOperation, ValueError) as exc:  # pragma: no cover - defensive
+        return Decimal(str(value))
+    except Exception as exc:  # noqa: BLE001 - every parse failure is the same refusal
         raise UnsupportedTreatment(f"{value!r} is not a monetary amount") from exc
 
 
@@ -139,27 +167,36 @@ def _text(value: Any) -> str:
     return "" if value is None else str(value)
 
 
-def _is_set(value: Any) -> bool:
-    if value is None:
-        return False
-    if isinstance(value, str):
-        return value.strip() not in ("", "0")
-    if isinstance(value, bool):
-        return value
-    try:
+_TRUTHY = frozenset({"1", "yes", "true", "y"})
+
+
+def _flag(value: Any) -> bool:
+    """Read a Frappe Check/Select flag. "No" is not set; neither is 0, "" or None."""
+    if value is None or isinstance(value, bool):
+        return bool(value)
+    if isinstance(value, (int, float, Decimal)):
         return Decimal(str(value)) != 0
-    except (InvalidOperation, ValueError):
-        return True
+    return str(value).strip().lower() in _TRUTHY
 
 
-def expected_gl(financial: Mapping[str, Any]) -> tuple[ExpectedEntry, ...]:
-    """The postings the approved snapshot implies, aggregated the way ERPNext merges them."""
+def expected_gl(
+    financial: Mapping[str, Any], *, precision: CurrencyPrecision
+) -> tuple[ExpectedEntry, ...]:
+    """The postings the approved snapshot implies, aggregated the way ERPNext merges them.
+
+    ``precision`` is required: the Company's monetary precision decides what an amount even is, and
+    a default here would let a two-decimal assumption verify a three-decimal ledger.
+    """
+    if not isinstance(precision, CurrencyPrecision):  # pragma: no cover - defensive
+        raise UnsupportedTreatment(
+            "the accounting precision must be resolved before an expected effect can be computed"
+        )
     header = financial.get("header") or {}
     for field_name, reason in UNSUPPORTED_DOCUMENT_SETTINGS.items():
-        if _is_set(header.get(field_name)):
+        if _flag(header.get(field_name)):
             raise UnsupportedTreatment(f"header.{field_name}: {reason}")
 
-    rate = Decimal(str(header.get("conversion_rate") or "1"))
+    rate = _money(header.get("conversion_rate") or "1")
     if rate <= 0:
         raise UnsupportedTreatment("the conversion rate must be positive")
 
@@ -183,7 +220,7 @@ def expected_gl(financial: Mapping[str, Any]) -> tuple[ExpectedEntry, ...]:
         ExpectedEntry(
             account=payable,
             side="credit",
-            amount=(grand_total * rate).quantize(MONEY),
+            amount=precision.quantize(grand_total * rate),
             party_type="Supplier",
             party=supplier,
             cost_center="",
@@ -191,7 +228,7 @@ def expected_gl(financial: Mapping[str, Any]) -> tuple[ExpectedEntry, ...]:
         )
     ]
 
-    net_total = Decimal("0.00")
+    net_total = Decimal("0")
     for index, item in enumerate(financial.get("items") or []):
         account = _text(item.get("expense_account"))
         amount = _money(item.get("amount"))
@@ -202,19 +239,19 @@ def expected_gl(financial: Mapping[str, Any]) -> tuple[ExpectedEntry, ...]:
             ExpectedEntry(
                 account=account,
                 side="debit",
-                amount=(amount * rate).quantize(MONEY),
+                amount=precision.quantize(amount * rate),
                 cost_center=_text(item.get("cost_center")),
                 project=_text(item.get("project")) or company_project,
             )
         )
 
     declared_net = _money(totals.get("net_total"))
-    if declared_net != net_total:
+    if precision.quantize(declared_net) != precision.quantize(net_total):
         raise UnsupportedTreatment(
             f"the approved net total {declared_net} does not equal its item amounts {net_total}"
         )
 
-    tax_total = Decimal("0.00")
+    tax_total = Decimal("0")
     for index, tax in enumerate(financial.get("taxes") or []):
         account = _text(tax.get("account_head"))
         amount = _money(tax.get("tax_amount"))
@@ -237,26 +274,28 @@ def expected_gl(financial: Mapping[str, Any]) -> tuple[ExpectedEntry, ...]:
             ExpectedEntry(
                 account=account,
                 side="debit" if treatment in ("", "Add") else "credit",
-                amount=(amount * rate).quantize(MONEY),
+                amount=precision.quantize(amount * rate),
                 cost_center=_text(tax.get("cost_center")),
                 project=company_project,
             )
         )
 
     declared_tax = _money(totals.get("tax_total"))
-    if declared_tax != tax_total:
+    if precision.quantize(declared_tax) != precision.quantize(tax_total):
         raise UnsupportedTreatment(
             f"the approved tax total {declared_tax} does not equal its tax rows {tax_total}"
         )
-    if (net_total + tax_total).quantize(MONEY) != grand_total:
+    if precision.quantize(net_total + tax_total) != precision.quantize(grand_total):
         raise UnsupportedTreatment(
             "the approved totals are internally inconsistent, so the expected effect is unknown"
         )
 
-    return tuple(_merge(entries))
+    return tuple(_merge(entries, precision))
 
 
-def _merge(entries: list[ExpectedEntry]) -> list[ExpectedEntry]:
+def _merge(
+    entries: list[ExpectedEntry], precision: CurrencyPrecision
+) -> list[ExpectedEntry]:
     merged: dict[tuple[str, str, str, str, str, str], ExpectedEntry] = {}
     for entry in entries:
         existing = merged.get(entry.key())
@@ -266,7 +305,7 @@ def _merge(entries: list[ExpectedEntry]) -> list[ExpectedEntry]:
             merged[entry.key()] = ExpectedEntry(
                 account=existing.account,
                 side=existing.side,
-                amount=(existing.amount + entry.amount).quantize(MONEY),
+                amount=precision.quantize(existing.amount + entry.amount),
                 party_type=existing.party_type,
                 party=existing.party,
                 cost_center=existing.cost_center,
@@ -292,10 +331,21 @@ def verify_gl(
     *,
     company: str,
     voucher_no: str,
+    precision: CurrencyPrecision,
     voucher_type: str = VOUCHER_TYPE,
 ) -> GLVerification:
-    """Compare the GL ERPNext created against the effect the approval implies."""
+    """Compare the GL ERPNext created against the effect the approval implies.
+
+    Identity is mandatory on every row: the voucher type, the exact voucher number, the exact
+    Company, the account and the direction. A row that leaves one of those blank is not "close
+    enough", it is a row this platform cannot attribute, and it fails verification.
+    """
     reasons: list[str] = []
+    if not voucher_no:
+        reasons.append("no voucher number was supplied, so no entry can be attributed")
+    if not company:
+        reasons.append("no Company was supplied, so no entry can be attributed")
+
     active: list[Mapping[str, Any]] = []
     for index, row in enumerate(entries):
         unknown = set(row) - SUPPORTED_ENTRY_FIELDS
@@ -304,20 +354,43 @@ def verify_gl(
                 f"entry {index} carries fields this contract does not model: "
                 + ", ".join(sorted(unknown))
             )
-        if _is_set(row.get("is_cancelled")):
+        missing = sorted(field for field in REQUIRED_ENTRY_FIELDS if field not in row)
+        if missing:
+            reasons.append(
+                f"entry {index} does not carry " + ", ".join(missing) + ", so it cannot be attributed"
+            )
             continue
-        if _text(row.get("voucher_type")) not in ("", voucher_type):
+        blank = [
+            field
+            for field in ("voucher_type", "voucher_no", "company", "account")
+            if not _text(row.get(field)).strip()
+        ]
+        if blank:
+            reasons.append(
+                f"entry {index} leaves " + ", ".join(blank) + " blank, so it cannot be attributed"
+            )
+            continue
+        if _flag(row.get("is_cancelled")):
+            # A cancelled row on the voucher being verified is not an expected posting and not
+            # something to filter away: cancelling a voucher also cancels the document, so its
+            # presence on a submitted voucher means the GL set does not describe one posting.
+            reasons.append(
+                f"entry {index} is cancelled, and a cancelled entry on a submitted {voucher_type} "
+                f"{voucher_no} is an integrity anomaly"
+            )
+            continue
+        if _text(row.get("voucher_type")) != voucher_type:
             reasons.append(
                 f"entry {index} belongs to {row.get('voucher_type')}, not {voucher_type}"
             )
             continue
-        if _text(row.get("voucher_no")) not in ("", voucher_no):
+        if _text(row.get("voucher_no")) != voucher_no:
             reasons.append(f"entry {index} belongs to voucher {row.get('voucher_no')}")
             continue
-        if _text(row.get("company")) not in ("", company):
+        if _text(row.get("company")) != company:
             reasons.append(f"entry {index} belongs to company {row.get('company')}")
             continue
-        if _is_set(row.get("is_opening")):
+        if _flag(row.get("is_opening")):
             reasons.append(f"entry {index} is an opening entry")
             continue
         party_type = _text(row.get("party_type"))
@@ -329,7 +402,7 @@ def verify_gl(
         active.append(row)
 
     actual: dict[tuple[str, str, str, str, str, str], Decimal] = {}
-    seen_rows: set[tuple[str, str, str, str, str, str, Decimal]] = set()
+    seen_rows: set[tuple[tuple[str, str, str, str, str, str], Decimal]] = set()
     for index, row in enumerate(active):
         debit = _money(row.get("debit"))
         credit = _money(row.get("credit"))
@@ -343,16 +416,20 @@ def verify_gl(
             continue
         side = "debit" if debit else "credit"
         amount = debit or credit
-        if Decimal(str(row.get("debit") if debit else row.get("credit"))).as_tuple().exponent < -2:
-            reasons.append(f"entry {index} carries more precision than the company currency allows")
+        if not precision.is_representable(amount):
+            reasons.append(
+                f"entry {index} carries more precision than {precision.currency} allows "
+                f"({precision.decimals} decimals)"
+            )
         key = _actual_key(row, side)
-        signature = (*key, amount)
+        signature = (key, precision.quantize(amount))
         if signature in seen_rows:
             reasons.append(
-                f"entry {index} duplicates another entry for {key[0]} ({side} {amount})"
+                f"entry {index} duplicates another entry for {key[0]} "
+                f"({side} {precision.quantize(amount)})"
             )
         seen_rows.add(signature)
-        actual[key] = (actual.get(key, Decimal("0.00")) + amount).quantize(MONEY)
+        actual[key] = precision.quantize(actual.get(key, Decimal("0")) + amount)
 
     expected_map = {entry.key(): entry for entry in expected}
     for key, entry in expected_map.items():
@@ -371,7 +448,9 @@ def verify_gl(
                 + (f" at cost centre {key[4]}" if key[4] else "")
             )
             continue
-        if abs(amount - entry.amount) > FX_TOLERANCE:
+        # One minor unit per accounting key, for the documented currency-conversion difference.
+        # The tolerance never widens with the number of rows, and never becomes a percentage.
+        if abs(amount - entry.amount) > precision.minor_unit:
             reasons.append(
                 f"amount differs for {entry.side} {entry.account}: expected {entry.amount}, "
                 f"posted {amount}"
@@ -387,12 +466,17 @@ def verify_gl(
         reasons=tuple(reasons),
         expected_count=len(expected),
         actual_count=len(active),
+        tolerance=format(precision.minor_unit, "f"),
     )
 
 
 __all__ = [
+    "CANCELLATION_SOURCE",
     "ExpectedEntry",
     "GLVerification",
+    "GL_ENTRY_FIELDS",
+    "PRECISION_SOURCE",
+    "REQUIRED_ENTRY_FIELDS",
     "SOURCE",
     "SUPPORTED_ENTRY_FIELDS",
     "UnsupportedTreatment",

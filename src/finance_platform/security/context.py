@@ -24,6 +24,7 @@ class Permission(str, Enum):
     PREPARE_TRANSACTION = "prepare_transaction"
     SUBMIT_TO_ERPNEXT = "submit_to_erpnext"
     APPROVE_TRANSACTION = "approve_transaction"
+    CORRECT_EXTRACTION = "correct_extraction"
     REVIEW_EVIDENCE = "review_evidence"
     CUSTOMER_ADMINISTRATION = "customer_administration"
     INTERNAL_OPERATIONS = "internal_operations"
@@ -67,7 +68,7 @@ ROLE_PERMISSIONS: dict[ActorKind, frozenset[Permission]] = {
 #: What an explicit grant may add, per role kind. Anything else is refused at construction.
 GRANTABLE: dict[ActorKind, frozenset[Permission]] = {
     ActorKind.HUMAN_APPROVER: frozenset(
-        {Permission.REVIEW_EVIDENCE, Permission.CUSTOMER_ADMINISTRATION}
+        {Permission.REVIEW_EVIDENCE, Permission.CUSTOMER_ADMINISTRATION, Permission.CORRECT_EXTRACTION}
     ),
     ActorKind.CLIENT_FINANCE_AGENT: frozenset(),
     ActorKind.RISK_QUALITY_AGENT: frozenset(),

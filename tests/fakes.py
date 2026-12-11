@@ -21,8 +21,23 @@ from finance_platform.domain.finance_processes.ap_invoice import (
 from finance_platform.integrations.euron.client import AgentRun
 
 
+#: A document in the one labelled layout the extraction reader supports: header fields, a line
+#: table with every column labelled, and totals that its own lines produce.
+SUPPLIER_INVOICE_TEXT = (
+    "Supplier: SUP-1\n"
+    "Invoice Number: INV-1\n"
+    "Invoice Date: 2026-12-01\n"
+    "Currency: USD\n"
+    "Description | Qty | Unit price | Net amount | Tax rate | Tax amount\n"
+    "Consulting hours | 10 | 10.00 | 100.00 | 14 | 14.00\n"
+    "Net total 100.00\n"
+    "Tax 14.00\n"
+    "Total 114.00\n"
+)
+
+
 class FakeExtractor:
-    def __init__(self, text: str = "Invoice INV-1 total 114.00 USD") -> None:
+    def __init__(self, text: str = SUPPLIER_INVOICE_TEXT) -> None:
         self.text = text
         self.calls: list[str] = []
 
@@ -86,6 +101,13 @@ class FakeErpNextSite:
     lose_response_after_submit: bool = False
     read_fails: bool = False
     submit_calls: int = 0
+    #: Currency metadata this Site reports. The adapter resolves precision from it.
+    number_format: str = "#,###.##"
+    smallest_currency_fraction_value: str = "0.01"
+    use_currency_number_format: bool = True
+    #: A server-side cap on how many rows one page may return, like a Site that limits the page.
+    gl_page_cap: int | None = None
+    gl_requests: list[dict[str, Any]] = field(default_factory=list)
     _counter: int = 0
 
     def client(self) -> httpx.Client:
@@ -119,13 +141,62 @@ class FakeErpNextSite:
                 if self._matches(doc, filters)
             ]
             return httpx.Response(200, json={"data": rows})
+        if path == "/api/method/frappe.client.get_count":
+            doctype = request.url.params.get("doctype", "")
+            filters = json.loads(request.url.params.get("filters", "[]"))
+            if doctype != "GL Entry":
+                return httpx.Response(404, json={"exc_type": "NotFound"})
+            voucher = ""
+            for _field_, _op, value in filters:
+                if _field_ == "voucher_no":
+                    voucher = value
+            return httpx.Response(200, json={"message": len(self.gl_entries.get(voucher, []))})
         if path == "/api/resource/GL Entry":
             filters = json.loads(request.url.params.get("filters", "[]"))
             voucher = ""
             for _field_, _op, value in filters:
                 if _field_ == "voucher_no":
                     voucher = value
-            return httpx.Response(200, json={"data": self.gl_entries.get(voucher, [])})
+            fields = json.loads(request.url.params.get("fields") or "[]")
+            limit = int(request.url.params.get("limit_page_length", 20))
+            start = int(request.url.params.get("limit_start", 0))
+            if self.gl_page_cap is not None:
+                limit = min(limit, self.gl_page_cap)
+            self.gl_requests.append(
+                {"voucher": voucher, "fields": fields, "limit": limit, "start": start}
+            )
+            rows = self.gl_entries.get(voucher, [])
+            page = rows[start : start + limit]
+            if fields:
+                # A real Site returns exactly the columns that were asked for, and nothing else.
+                page = [{name: row.get(name) for name in fields} for row in page]
+            return httpx.Response(200, json={"data": page})
+        if path == "/api/resource/System Settings/System Settings":
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "name": "System Settings",
+                        "use_number_format_from_currency": 1
+                        if self.use_currency_number_format
+                        else 0,
+                    }
+                },
+            )
+        if path.startswith("/api/resource/Currency/"):
+            code = path.rsplit("/", 1)[-1]
+            if code != self.currency:
+                return httpx.Response(404, json={"exc_type": "DoesNotExistError"})
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "name": code,
+                        "number_format": self.number_format,
+                        "smallest_currency_fraction_value": self.smallest_currency_fraction_value,
+                    }
+                },
+            )
         if path.startswith("/api/v2/document/") and path.endswith("/method/submit"):
             parts = path.split("/")
             name = parts[5] if len(parts) > 5 else ""
@@ -180,25 +251,50 @@ class FakeErpNextSite:
 
 
 def _gl_entries(document: dict[str, Any]) -> list[dict[str, Any]]:
-    """ERPNext-shaped GL entries: payable credit, item debits, tax debits."""
+    """ERPNext-shaped GL entries: payable credit, item debits, tax debits.
+
+    Every field the platform's GL contract requests is present, because a real Site returns the
+    columns it was asked for and the platform refuses a row that arrives without them.
+    """
     rate = Decimal(str(document.get("conversion_rate") or 1))
     name = document.get("name", "")
     company = document.get("company", "")
+    currency = document.get("currency", "")
+    posting_date = document.get("posting_date", "")
+    counter = {"n": 0}
 
     def money(value: Any) -> float:
         return float(Decimal(str(value)).quantize(Decimal("0.01")))
 
     def row(account: str, side: str, amount: Any, **extra: Any) -> dict[str, Any]:
+        counter["n"] += 1
+        base = Decimal(str(amount)) * rate
         entry = {
-            "account": account,
-            "debit": money(Decimal(str(amount)) * rate) if side == "debit" else 0.0,
-            "credit": money(Decimal(str(amount)) * rate) if side == "credit" else 0.0,
+            "name": f"gle-{name}-{counter['n']:04d}",
             "voucher_type": "Purchase Invoice",
             "voucher_no": name,
             "company": company,
+            "posting_date": posting_date,
+            "account": account,
+            "account_currency": currency,
+            "debit": money(base) if side == "debit" else 0.0,
+            "credit": money(base) if side == "credit" else 0.0,
+            "debit_in_account_currency": money(amount) if side == "debit" else 0.0,
+            "credit_in_account_currency": money(amount) if side == "credit" else 0.0,
+            "debit_in_transaction_currency": money(amount) if side == "debit" else 0.0,
+            "credit_in_transaction_currency": money(amount) if side == "credit" else 0.0,
+            "transaction_currency": currency,
+            "transaction_exchange_rate": float(rate),
+            "party_type": "",
+            "party": "",
+            "cost_center": "",
+            "project": "",
+            "against": "",
+            "against_voucher": name,
+            "against_voucher_type": "Purchase Invoice",
+            "due_date": document.get("due_date", ""),
             "is_cancelled": 0,
-            "account_currency": document.get("currency", ""),
-            "posting_date": document.get("posting_date", ""),
+            "is_opening": "No",
         }
         entry.update(extra)
         return entry

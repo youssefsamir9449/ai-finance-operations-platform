@@ -69,7 +69,7 @@ def registry() -> InMemoryClientRegistry:
                     site_name="acme.frappe.test",
                     base_url="https://erp.example.test",
                     secret_path="customers/cust-a/erpnext",
-                    legal_entities=(LegalEntity("ATL", "Acme Trading LLC", "AE", "USD", payable_account="Creditors - ATL", default_tax_account="VAT - ATL"),),
+                    legal_entities=(LegalEntity("ATL", "Acme Trading LLC", "AE", "USD", payable_account="Creditors - ATL", default_tax_account="VAT - ATL", default_expense_account="Expenses - ATL", default_cost_center="Main - ATL"),),
                     company_currency="USD",
                 ),
                 euron=EuronBinding(project_id="proj-a", agent_ids=("client-finance-agent",)),
@@ -81,7 +81,7 @@ def registry() -> InMemoryClientRegistry:
                     site_name="btl.frappe.test",
                     base_url="https://erp.example.test",
                     secret_path="customers/cust-b/erpnext",
-                    legal_entities=(LegalEntity("BTL", "Beta Trading LLC", "AE", "USD", payable_account="Creditors - BTL", default_tax_account="VAT - BTL"),),
+                    legal_entities=(LegalEntity("BTL", "Beta Trading LLC", "AE", "USD", payable_account="Creditors - BTL", default_tax_account="VAT - BTL", default_expense_account="Expenses - BTL", default_cost_center="Main - BTL"),),
                     company_currency="USD",
                 ),
                 euron=EuronBinding(project_id="proj-b", agent_ids=("client-finance-agent",)),
@@ -113,6 +113,15 @@ def build(site: FakeErpNextSite | None = None):
         service_account=actor,
     )
     return acts, site
+
+
+def normalise(acts, req: APInvoiceRequest):
+    """Extraction plus normalization: the record the payload is built from."""
+    return acts.normalise_invoice(req, acts.extract_document(req))
+
+
+def payload_for(acts, req: APInvoiceRequest):
+    return acts.build_payload(req, normalise(acts, req))
 
 
 def request(**overrides) -> APInvoiceRequest:
@@ -147,7 +156,7 @@ def request(**overrides) -> APInvoiceRequest:
 def approved(acts, req=None):
     """An approval for this request, with no draft created yet."""
     req = req or request()
-    payload = acts.build_payload(req)
+    payload = payload_for(acts, req)
     info = acts.request_approval(req, payload, WORKFLOW)
     decide(acts.approvals, acts.approvals.get(info.approval_id))
     return req, payload, info
@@ -172,7 +181,7 @@ def refuses(acts, site, call):
 def test_an_unknown_approval_id_cannot_submit():
     acts, site = build()
     req = request()
-    payload = acts.build_payload(req)
+    payload = payload_for(acts, req)
     draft = acts.create_draft(req, payload)
     refuses(acts, site, lambda: acts.submit_document(req, "apr-unknown", draft.document_name, WORKFLOW))
 
@@ -185,7 +194,12 @@ def test_an_unknown_approval_id_cannot_submit():
         ("process_id", "proc-2", {"ScopeViolation", "ApprovalOwnershipMismatch"}),
         # A legal entity that is not part of that Site's binding cannot even be resolved.
         ("legal_entity", "BTL", {"UnknownLegalEntity", "ApprovalOwnershipMismatch"}),
-        ("supplier_invoice_number", "INV-9", {"ApprovalOwnershipMismatch", "PayloadChanged"}),
+        # A request that contradicts the document stops before any approval is involved.
+        (
+            "supplier_invoice_number",
+            "INV-9",
+            {"ApprovalOwnershipMismatch", "PayloadChanged", "ExtractionConflict"},
+        ),
     ],
 )
 def test_an_approval_cannot_cross_its_own_identity(field, value, acceptable):
@@ -194,7 +208,7 @@ def test_an_approval_cannot_cross_its_own_identity(field, value, acceptable):
     other = request(**{field: value})
 
     def attempt() -> None:
-        payload = acts.build_payload(other)
+        payload = payload_for(acts, other)
         draft = acts.create_draft(other, payload)
         acts.submit_document(other, info.approval_id, draft.document_name, WORKFLOW)
 
@@ -241,7 +255,7 @@ def test_two_customers_with_identical_invoices_never_share_authorization():
 def test_a_rejected_approval_is_never_usable():
     acts, site = build()
     req = request()
-    payload = acts.build_payload(req)
+    payload = payload_for(acts, req)
     info = acts.request_approval(req, payload, WORKFLOW)
     decide(acts.approvals, acts.approvals.get(info.approval_id), decision=ApprovalDecision.REJECTED)
     draft = acts.create_draft(req, payload)
@@ -325,7 +339,7 @@ def test_an_unauthenticated_approval_cannot_be_recorded():
 def test_a_signal_with_no_authoritative_record_authorizes_nothing():
     acts, site = build()
     req = request()
-    payload = acts.build_payload(req)
+    payload = payload_for(acts, req)
     info = acts.request_approval(req, payload, WORKFLOW)
     draft = acts.create_draft(req, payload)
     # No decision was ever recorded, so even the correct approval id cannot submit.
@@ -334,26 +348,43 @@ def test_a_signal_with_no_authoritative_record_authorizes_nothing():
 
 
 # -- 3. payload integrity -----------------------------------------------------------------------
+def _changed_line(normalised, **changes):
+    return (normalised.lines[0].model_copy(update=changes),)
+
+
 @pytest.mark.parametrize(
     "change",
     [
         {"supplier_ref": "SUP-2"},
         {"currency": "EUR"},
         {"purchase_order_ref": "PO-1"},
-        {"lines": (line(net_amount=Decimal("90.00"), unit_price=Decimal("9.00")),)},
-        {"lines": (line(cost_center="Other - ATL"),)},
-        {"lines": (line(expense_account="Other Expenses - ATL"),)},
-        {"lines": (line(project="PRJ-1"),)},
-        {"lines": (line(tax_rate=Decimal("15"), tax_amount=Decimal("15.00")),)},
+        {"lines": {"net_amount": Decimal("90.00"), "unit_price": Decimal("9.00")}},
+        {"lines": {"tax_rate": Decimal("15"), "tax_amount": Decimal("15.00")}},
+        {"lines": {"description": "Different work"}},
     ],
 )
 def test_a_material_change_invalidates_the_approval(change):
+    """A material change to the record the payload is built from cannot reuse the approval.
+
+    The normalized record is the only input, so this is where a change now has to be expressed: the
+    request is no longer able to alter the payload, and a request that disagrees with the document
+    stops before an approval exists.
+    """
     acts, site = build()
-    _req, _payload, info = approved(acts)
-    changed = request(**change)
-    payload = acts.build_payload(changed)
-    draft = acts.create_draft(changed, payload)
-    failure = refuses(acts, site, lambda: acts.submit_document(changed, info.approval_id, draft.document_name, WORKFLOW))
+    req = request()
+    normalised = normalise(acts, req)
+    _req, _payload, info = approved(acts, req)
+    if "lines" in change:
+        other = normalised.model_copy(
+            update={"lines": _changed_line(normalised, **change["lines"])}
+        )
+    else:
+        other = normalised.model_copy(update=change)
+    payload = acts.build_payload(req, other)
+    draft = acts.create_draft(req, payload)
+    failure = refuses(
+        acts, site, lambda: acts.submit_document(req, info.approval_id, draft.document_name, WORKFLOW)
+    )
     assert getattr(failure, "type", "") in ("ApprovalOwnershipMismatch", "PayloadChanged")
 
 
@@ -369,7 +400,7 @@ def test_a_draft_modified_after_approval_cannot_submit():
 def test_a_direct_submit_without_an_approval_cannot_happen_through_the_activity():
     acts, site = build()
     req = request()
-    payload = acts.build_payload(req)
+    payload = payload_for(acts, req)
     draft = acts.create_draft(req, payload)
     failure = refuses(acts, site, lambda: acts.submit_document(req, "", draft.document_name, WORKFLOW))
     assert getattr(failure, "type", "") in ("ApprovalNotFound", "")
@@ -459,7 +490,7 @@ def test_missing_gl_entries_are_not_a_verified_posting():
 def test_a_legitimate_pre_approval_draft_stays_unsubmitted():
     acts, site = build()
     req = request()
-    payload = acts.build_payload(req)
+    payload = payload_for(acts, req)
     info = acts.request_approval(req, payload, WORKFLOW)
     draft = acts.create_draft(req, payload)
     assert draft.created is True
@@ -473,7 +504,7 @@ def test_a_document_already_submitted_is_never_resubmitted_or_claimed_as_success
     site = FakeErpNextSite()
     acts, _ = build(site)
     req, _payload, info = approved(acts)
-    payload = acts.build_payload(req)
+    payload = payload_for(acts, req)
     draft = acts.create_draft(req, payload)
     site.documents[draft.document_name]["docstatus"] = 1  # submitted outside the platform
 
@@ -487,7 +518,7 @@ def test_a_cancelled_document_is_never_resubmitted():
     site = FakeErpNextSite()
     acts, _ = build(site)
     req, _payload, info = approved(acts)
-    payload = acts.build_payload(req)
+    payload = payload_for(acts, req)
     draft = acts.create_draft(req, payload)
     site.documents[draft.document_name]["docstatus"] = 2
     outcome = acts.submit_document(req, info.approval_id, draft.document_name, WORKFLOW)
@@ -499,7 +530,7 @@ def test_a_read_back_failure_records_no_post_submit_figures():
     site = FakeErpNextSite()
     acts, _ = build(site)
     req, _payload, info = approved(acts)
-    payload = acts.build_payload(req)
+    payload = payload_for(acts, req)
     draft = acts.create_draft(req, payload)
     original = site.handle
 
@@ -534,7 +565,7 @@ def test_a_failed_finalization_is_not_reported_as_a_posting():
 def test_requesting_the_same_approval_twice_returns_one_record():
     acts, _site = build()
     req = request()
-    payload = acts.build_payload(req)
+    payload = payload_for(acts, req)
     first = acts.request_approval(req, payload, WORKFLOW)
     second = acts.request_approval(req, payload, WORKFLOW)
     assert first.approval_id == second.approval_id

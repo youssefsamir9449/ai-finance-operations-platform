@@ -14,6 +14,10 @@ from finance_platform.domain.gl import (
     expected_gl,
     verify_gl,
 )
+from finance_platform.domain.precision import CurrencyPrecision
+
+#: The precision ERPNext stores this Company's amounts at, resolved the way the adapter resolves it.
+PRECISION = CurrencyPrecision.from_number_format("USD", "#,###.##", source="test:Currency/USD")
 
 COMPANY = "Acme Trading LLC"
 VOUCHER = "PI-0001"
@@ -98,12 +102,18 @@ def correct_entries():
 
 
 def verify(entries, **overrides):
-    return verify_gl(entries, expected_gl(financial(**overrides)), company=COMPANY, voucher_no=VOUCHER)
+    return verify_gl(
+        entries,
+        expected_gl(financial(**overrides), precision=PRECISION),
+        company=COMPANY,
+        voucher_no=VOUCHER,
+        precision=PRECISION,
+    )
 
 
 # -- the expected effect -------------------------------------------------------------------------
 def test_the_expected_effect_is_payable_credit_items_and_tax():
-    expected = {item.key(): item for item in expected_gl(financial())}
+    expected = {item.key(): item for item in expected_gl(financial(), precision=PRECISION)}
     creditor = expected[("Creditors - ATL", "credit", "Supplier", "SUP-1", "", "")]
     assert creditor.amount == Decimal("114.00")
     expense = expected[("Expenses - ATL", "debit", "", "", "Main - ATL", "")]
@@ -117,14 +127,16 @@ def test_similar_rows_are_merged_the_way_erpnext_merges_them():
         {"expense_account": "Expenses - ATL", "amount": "60.00", "cost_center": "Main - ATL"},
         {"expense_account": "Expenses - ATL", "amount": "40.00", "cost_center": "Main - ATL"},
     ]
-    expected = expected_gl(financial(items=two_lines))
+    expected = expected_gl(financial(items=two_lines), precision=PRECISION)
     debits = [item for item in expected if item.side == "debit" and item.account == "Expenses - ATL"]
     assert len(debits) == 1
     assert debits[0].amount == Decimal("100.00")
 
 
 def test_the_conversion_rate_scales_the_base_amounts():
-    expected = expected_gl(financial(header={**financial()["header"], "conversion_rate": "2.000000"}))
+    expected = expected_gl(
+        financial(header={**financial()["header"], "conversion_rate": "2.000000"}), precision=PRECISION
+    )
     creditor = [item for item in expected if item.account == "Creditors - ATL"][0]
     assert creditor.amount == Decimal("228.00")
 
@@ -143,11 +155,23 @@ def test_a_documented_rounding_difference_within_tolerance_passes():
     assert result.verified is True, result.reasons
 
 
-def test_cancelled_entries_do_not_count():
+def test_an_unexpected_cancelled_entry_on_a_submitted_voucher_is_refused():
+    """Cancelling a voucher cancels the document, so a cancelled row cannot belong to a submitted one.
+
+    Source: erpnext@58f9eef4.../erpnext/accounts/general_ledger.py::make_reverse_gl_entries, which
+    sets is_cancelled on the voucher's own entries as the document is cancelled. Dropping such a row
+    would hide an integrity anomaly, so it is refused instead of filtered.
+    """
     entries = correct_entries() + [
         entry("Expenses - ATL", debit="100.00", cost_center="Main - ATL", is_cancelled=1)
     ]
-    assert verify(entries).verified is True
+    result = verify(entries)
+    assert result.verified is False
+    assert any("cancelled" in reason for reason in result.reasons)
+
+
+def test_a_valid_submitted_invoice_with_no_cancelled_entries_passes():
+    assert verify(correct_entries()).verified is True
 
 
 # -- balanced but wrong --------------------------------------------------------------------------
@@ -304,7 +328,7 @@ def test_an_unmodelled_field_on_an_entry_fails_closed():
 )
 def test_an_unsupported_treatment_is_refused(overrides):
     with pytest.raises(UnsupportedTreatment):
-        expected_gl(financial(**overrides))
+        expected_gl(financial(**overrides), precision=PRECISION)
 
 
 def test_a_tax_row_whose_total_does_not_match_the_declared_tax_is_refused():
@@ -312,5 +336,6 @@ def test_a_tax_row_whose_total_does_not_match_the_declared_tax_is_refused():
         expected_gl(
             financial(
                 taxes=[{**financial()["taxes"][0], "tax_amount": "10.00"}],
-            )
+            ),
+            precision=PRECISION,
         )

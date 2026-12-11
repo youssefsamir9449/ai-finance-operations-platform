@@ -33,6 +33,15 @@ class LegalEntity:
     payable_account: str = ""
     #: The default tax account for this Company. Also part of the approved payload.
     default_tax_account: str = ""
+    #: Where the expense side of a line posts. Resolved from the exact customer and entity binding,
+    #: never from the document and never from an agent: an invoice may state a tax rate, but it
+    #: cannot grant itself an account.
+    default_expense_account: str = ""
+    #: The cost centre a line posts at when the document does not name one. Configuration, not a
+    #: document value, so it is recorded with a configuration origin.
+    default_cost_center: str = ""
+    #: The project a line posts against, when the entity posts to one by default.
+    default_project: str = ""
 
 
 @dataclass(frozen=True)

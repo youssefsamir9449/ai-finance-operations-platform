@@ -127,7 +127,7 @@ class SupplierInvoiceWorkflow:
 
         self._state = ProcessState.EXTRACTED
         try:
-            await workflow.execute_activity(
+            normalised = await workflow.execute_activity(
                 APInvoiceActivities.normalise_invoice,
                 args=[request, extraction],
                 start_to_close_timeout=timedelta(seconds=60),
@@ -153,7 +153,7 @@ class SupplierInvoiceWorkflow:
         self._state = ProcessState.VALIDATED
         validation: ValidationSummary = await workflow.execute_activity(
             APInvoiceActivities.validate_rules,
-            request,
+            args=[request, normalised],
             start_to_close_timeout=timedelta(seconds=30),
             retry_policy=_FAST,
         )
@@ -173,7 +173,7 @@ class SupplierInvoiceWorkflow:
 
         payload: SupplierInvoicePayload = await workflow.execute_activity(
             APInvoiceActivities.build_payload,
-            request,
+            args=[request, normalised],
             start_to_close_timeout=timedelta(seconds=30),
             retry_policy=_FAST,
         )

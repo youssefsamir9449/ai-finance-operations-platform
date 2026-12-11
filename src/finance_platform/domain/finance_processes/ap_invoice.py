@@ -634,6 +634,34 @@ def approval_subject(
     )
 
 
+def draft_matches_snapshot(
+    approved_financial: Mapping[str, Any],
+    draft: Mapping[str, Any],
+    *,
+    identity: ApprovalIdentity,
+    payload_hash: str,
+) -> tuple[bool, str]:
+    """Compare a stored document against the approved snapshot, both directions.
+
+    The approved snapshot is the authority, so nothing is rebuilt from a payload or a request here:
+    the document either reproduces the approved financial content under the same identity, or it
+    does not.
+    """
+    unsupported = unsupported_material_settings(draft)
+    if unsupported:
+        return False, (
+            "the document carries an accounting setting the platform cannot verify: "
+            + unsupported[0]
+        )
+    actual = financial_projection_of_document(draft)
+    difference = first_projection_difference(approved_financial, actual)
+    if difference:
+        return False, difference
+    if snapshot_hash(build_snapshot(identity, actual)) != payload_hash:
+        return False, "the document does not reproduce the approved snapshot"
+    return True, "matches"
+
+
 def draft_matches_approval(
     payload: "SupplierInvoicePayload",
     draft: Mapping[str, Any],
