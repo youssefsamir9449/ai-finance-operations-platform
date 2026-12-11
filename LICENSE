@@ -1,0 +1,9 @@
+Copyright (c) 2026 Youssef Samir. All rights reserved.
+
+This repository is proprietary and private. No licence is granted to copy, modify, distribute or
+use this software outside the owner's organisation without written permission.
+
+This repository contains no third-party source code. The external systems this platform integrates
+with are consumed over their published APIs and remain under their own licences; every reviewed
+upstream project, its pinned commit and its licence is recorded in
+docs/reuse/license-register.md.
