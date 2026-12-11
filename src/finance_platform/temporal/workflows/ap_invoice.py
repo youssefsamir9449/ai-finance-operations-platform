@@ -342,7 +342,7 @@ class SupplierInvoiceWorkflow:
 
         verification = await workflow.execute_activity(
             APInvoiceActivities.verify_posting,
-            args=[request, payload, draft.document_name],
+            args=[request, payload, draft.document_name, self._approval_id],
             start_to_close_timeout=timedelta(minutes=2),
             retry_policy=RetryPolicy(maximum_attempts=5),
         )

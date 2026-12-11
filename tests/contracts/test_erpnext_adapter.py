@@ -108,7 +108,7 @@ def test_submit_then_verify_posting():
     verification = erp.verify_posted("Purchase Invoice", draft.document["name"], payload())
     assert verification.verified is True
     assert verification.docstatus == 1
-    assert verification.gl_entry_count == 2
+    assert verification.gl_entry_count == 3
 
 
 def test_submitted_document_without_gl_entries_is_not_posted():

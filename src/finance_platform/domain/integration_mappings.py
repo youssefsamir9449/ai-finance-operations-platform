@@ -28,6 +28,11 @@ class LegalEntity:
     name: str
     country: str
     currency: str
+    #: The payable control account for this Company. Part of the approved payload, because it decides
+    #: where the creditor posting lands.
+    payable_account: str = ""
+    #: The default tax account for this Company. Also part of the approved payload.
+    default_tax_account: str = ""
 
 
 @dataclass(frozen=True)

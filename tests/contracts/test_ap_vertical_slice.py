@@ -68,7 +68,7 @@ def registry() -> InMemoryClientRegistry:
                     site_name="acme.frappe.test",
                     base_url="https://erp.example.test",
                     secret_path="customers/cust-a/erpnext",
-                    legal_entities=(LegalEntity("ATL", "Acme Trading LLC", "AE", "USD"),),
+                    legal_entities=(LegalEntity("ATL", "Acme Trading LLC", "AE", "USD", payable_account="Creditors - ATL", default_tax_account="VAT - ATL"),),
                     company_currency="USD",
                 ),
                 euron=EuronBinding(project_id="proj-a", agent_ids=("client-finance-agent",)),
@@ -189,7 +189,7 @@ def test_full_slice_reaches_a_verified_posting():
     assert submitted.status == "submitted"
     assert acts.approvals.get(info.approval_id).status is ApprovalStatus.POSTED
 
-    verification = acts.verify_posting(req, payload, draft.document_name)
+    verification = acts.verify_posting(req, payload, draft.document_name, info.approval_id)
     assert verification.verified is True
 
     root = acts.record_posting_evidence(req, payload, verification)
@@ -351,9 +351,9 @@ def test_submitted_without_gl_entries_is_a_failed_verification():
     payload, info = ready(acts, req)
     draft = acts.create_draft(req, payload)
     acts.submit_document(req, info.approval_id, draft.document_name, WORKFLOW)
-    verification = acts.verify_posting(req, payload, draft.document_name)
+    verification = acts.verify_posting(req, payload, draft.document_name, info.approval_id)
     assert verification.verified is False
-    assert "no GL entries" in verification.detail
+    assert "missing posting" in verification.detail
 
 
 def test_submit_transport_failure_reads_back_and_reports_a_draft():
@@ -377,7 +377,7 @@ def test_submit_transport_failure_reads_back_and_reports_a_draft():
     assert retried.docstatus == 1
     assert site.submit_calls == 2
     assert acts.approvals.get(info.approval_id).status is ApprovalStatus.POSTED
-    assert acts.verify_posting(req, payload, draft.document_name).verified is True
+    assert acts.verify_posting(req, payload, draft.document_name, info.approval_id).verified is True
 
 
 def test_submit_that_succeeded_but_lost_its_response_is_not_resubmitted():
@@ -393,7 +393,7 @@ def test_submit_that_succeeded_but_lost_its_response_is_not_resubmitted():
     assert outcome.docstatus == 1
     assert site.submit_calls == 1, "the document must not be submitted twice"
     assert acts.approvals.get(info.approval_id).status is ApprovalStatus.POSTED
-    assert acts.verify_posting(req, payload, draft.document_name).verified is True
+    assert acts.verify_posting(req, payload, draft.document_name, info.approval_id).verified is True
 
 
 def test_read_back_failure_after_submit_is_ambiguous_not_success():

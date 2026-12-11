@@ -69,7 +69,7 @@ def registry() -> InMemoryClientRegistry:
                     site_name="acme.frappe.test",
                     base_url="https://erp.example.test",
                     secret_path="customers/cust-a/erpnext",
-                    legal_entities=(LegalEntity("ATL", "Acme Trading LLC", "AE", "USD"),),
+                    legal_entities=(LegalEntity("ATL", "Acme Trading LLC", "AE", "USD", payable_account="Creditors - ATL", default_tax_account="VAT - ATL"),),
                     company_currency="USD",
                 ),
                 euron=EuronBinding(project_id="proj-a", agent_ids=("client-finance-agent",)),
@@ -81,7 +81,7 @@ def registry() -> InMemoryClientRegistry:
                     site_name="btl.frappe.test",
                     base_url="https://erp.example.test",
                     secret_path="customers/cust-b/erpnext",
-                    legal_entities=(LegalEntity("BTL", "Beta Trading LLC", "AE", "USD"),),
+                    legal_entities=(LegalEntity("BTL", "Beta Trading LLC", "AE", "USD", payable_account="Creditors - BTL", default_tax_account="VAT - BTL"),),
                     company_currency="USD",
                 ),
                 euron=EuronBinding(project_id="proj-b", agent_ids=("client-finance-agent",)),
@@ -443,7 +443,7 @@ def test_unbalanced_gl_entries_are_not_a_verified_posting():
     site.gl_entries[draft.document_name] = [
         {"name": "GLE-1", "account": "Creditors - ATL", "credit": 114.0, "debit": 0.0, "is_cancelled": 0}
     ]
-    verification = acts.verify_posting(req, payload, draft.document_name)
+    verification = acts.verify_posting(req, payload, draft.document_name, info.approval_id)
     assert verification.verified is False
 
 
@@ -452,7 +452,7 @@ def test_missing_gl_entries_are_not_a_verified_posting():
     acts, _ = build(site)
     req, payload, info, draft = ready(acts)
     acts.submit_document(req, info.approval_id, draft.document_name, WORKFLOW)
-    verification = acts.verify_posting(req, payload, draft.document_name)
+    verification = acts.verify_posting(req, payload, draft.document_name, info.approval_id)
     assert verification.verified is False
 
 

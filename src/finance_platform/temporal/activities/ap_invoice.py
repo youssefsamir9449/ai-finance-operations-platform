@@ -263,6 +263,7 @@ class APInvoiceActivities:
     @activity.defn
     def build_payload(self, request: APInvoiceRequest) -> SupplierInvoicePayload:
         binding = self._binding(request)
+        entity = resolve_site(self.registry, request.customer_id, request.legal_entity)[1]
         return SupplierInvoicePayload(
             customer_id=request.customer_id,
             legal_entity=request.legal_entity,
@@ -278,6 +279,8 @@ class APInvoiceActivities:
             grand_total=request.grand_total,
             purchase_order_ref=request.purchase_order_ref,
             document_sha256=request.document.sha256,
+            payable_account=entity.payable_account or None,
+            tax_account=entity.default_tax_account or None,
         )
 
     def _identity(
@@ -710,10 +713,64 @@ class APInvoiceActivities:
 
     @activity.defn
     def verify_posting(
-        self, request: APInvoiceRequest, payload: SupplierInvoicePayload, document_name: str
+        self,
+        request: APInvoiceRequest,
+        payload: SupplierInvoicePayload,
+        document_name: str,
+        approval_id: str = "",
     ) -> PostingVerification:
-        verification = self._erpnext(request).verify_posted(
-            PURCHASE_INVOICE, document_name, payload
+        """Verify the accounting effect against the approved snapshot, not just the docstatus.
+
+        A balanced journal can still be wrong, so the expected postings are computed from the approved
+        payload and compared entry by entry: account, side, amount, party, cost centre and project.
+        """
+        from finance_platform.domain.gl import (
+            UnsupportedTreatment,
+            expected_gl,
+            verify_gl,
+        )
+
+        client = self._erpnext(request)
+        document = client.get_document(PURCHASE_INVOICE, document_name)
+        docstatus = int(document.get("docstatus", 0))
+        if docstatus != 1:
+            return PostingVerification(
+                verified=False,
+                doctype=PURCHASE_INVOICE,
+                document_name=document_name,
+                docstatus=docstatus,
+                gl_entry_count=0,
+                detail="document is not submitted",
+            )
+        state = self.approvals.get(approval_id) if approval_id else None
+        if state is None:
+            raise VerificationError(
+                "no approval record for this posting, so its accounting effect cannot be verified"
+            )
+        financial = state.request.snapshot.get("financial", {})
+        company = str(financial.get("header", {}).get("company", ""))
+        try:
+            expected = expected_gl(financial)
+        except UnsupportedTreatment as exc:
+            return PostingVerification(
+                verified=False,
+                doctype=PURCHASE_INVOICE,
+                document_name=document_name,
+                docstatus=docstatus,
+                gl_entry_count=0,
+                detail=f"the approved document implies postings this platform cannot reconcile: {exc}",
+            )
+        entries = client.gl_entries(document_name)
+        result = verify_gl(
+            entries, expected, company=company, voucher_no=document_name
+        )
+        verification = PostingVerification(
+            verified=result.verified,
+            doctype=PURCHASE_INVOICE,
+            document_name=document_name,
+            docstatus=docstatus,
+            gl_entry_count=result.actual_count,
+            detail=result.detail,
         )
         self._evidence_log(request).append(
             "posting_verified" if verification.verified else "posting_unverified",
@@ -723,6 +780,9 @@ class APInvoiceActivities:
             detail={
                 "docstatus": verification.docstatus,
                 "gl_entries": verification.gl_entry_count,
+                "expected_entries": result.expected_count,
+                "approval_id": approval_id,
+                "reasons": list(result.reasons)[:5],
             },
         )
         return verification

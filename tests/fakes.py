@@ -153,23 +153,7 @@ class FakeErpNextSite:
             )
         self.documents[name]["docstatus"] = 1
         if not self.skip_gl_entries:
-            total = Decimal(str(self.documents[name].get("grand_total", "0")))
-            self.gl_entries[name] = [
-                {
-                    "name": f"GLE-{name}-1",
-                    "account": "Creditors - ATL",
-                    "credit": float(total),
-                    "debit": 0.0,
-                    "is_cancelled": 0,
-                },
-                {
-                    "name": f"GLE-{name}-2",
-                    "account": "Expenses - ATL",
-                    "credit": 0.0,
-                    "debit": float(total),
-                    "is_cancelled": 0,
-                },
-            ]
+            self.gl_entries[name] = _gl_entries(self.documents[name])
         if self.lose_response_after_submit:
             # the document was submitted, but the client never sees the response
             raise httpx.ReadTimeout("response lost", request=None)  # type: ignore[arg-type]
@@ -193,6 +177,63 @@ class FakeErpNextSite:
             if str(document.get(_field_)) != str(value):
                 return False
         return True
+
+
+def _gl_entries(document: dict[str, Any]) -> list[dict[str, Any]]:
+    """ERPNext-shaped GL entries: payable credit, item debits, tax debits."""
+    rate = Decimal(str(document.get("conversion_rate") or 1))
+    name = document.get("name", "")
+    company = document.get("company", "")
+
+    def money(value: Any) -> float:
+        return float(Decimal(str(value)).quantize(Decimal("0.01")))
+
+    def row(account: str, side: str, amount: Any, **extra: Any) -> dict[str, Any]:
+        entry = {
+            "account": account,
+            "debit": money(Decimal(str(amount)) * rate) if side == "debit" else 0.0,
+            "credit": money(Decimal(str(amount)) * rate) if side == "credit" else 0.0,
+            "voucher_type": "Purchase Invoice",
+            "voucher_no": name,
+            "company": company,
+            "is_cancelled": 0,
+            "account_currency": document.get("currency", ""),
+            "posting_date": document.get("posting_date", ""),
+        }
+        entry.update(extra)
+        return entry
+
+    entries = [
+        row(
+            document.get("credit_to") or "Creditors - ATL",
+            "credit",
+            document.get("grand_total", 0),
+            party_type="Supplier",
+            party=document.get("supplier", ""),
+            cost_center=document.get("cost_center", ""),
+            project=document.get("project", ""),
+        )
+    ]
+    for item in document.get("items", []) or []:
+        entries.append(
+            row(
+                item.get("expense_account", ""),
+                "debit",
+                item.get("amount", 0),
+                cost_center=item.get("cost_center", ""),
+                project=item.get("project") or document.get("project", ""),
+            )
+        )
+    for tax in document.get("taxes", []) or []:
+        entries.append(
+            row(
+                tax.get("account_head", ""),
+                "debit" if str(tax.get("add_deduct_tax", "Add")) == "Add" else "credit",
+                tax.get("tax_amount", 0),
+                cost_center=tax.get("cost_center", ""),
+            )
+        )
+    return entries
 
 
 def _total(document: dict[str, Any]) -> float:
