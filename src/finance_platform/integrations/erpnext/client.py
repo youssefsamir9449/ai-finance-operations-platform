@@ -60,11 +60,15 @@ class ErpNextClient(HttpAdapter):
         api_key: SecretStr | str,
         api_secret: SecretStr | str,
         timeout: float = 20.0,
+        api_version: str = "v2",
         **kw: Any,
     ) -> None:
         super().__init__(base_url, timeout=timeout, **kw)
         self._api_key = _secret(api_key)
         self._api_secret = _secret(api_secret)
+        if api_version not in ("v1", "v2"):
+            raise ValueError("api_version must be 'v1' or 'v2'")
+        self._api_version = api_version
 
     def _default_headers(self) -> dict[str, str]:
         return {
@@ -114,16 +118,33 @@ class ErpNextClient(HttpAdapter):
         return json_body(response, service=self.service, operation="update_document")["data"]
 
     def submit_document(self, doctype: str, name: str) -> dict[str, Any]:
-        """Submit by posting the document the server already has."""
-        document = self.get_document(doctype, name)
-        response = self.request(
-            "POST",
-            "/api/method/frappe.client.submit",
-            json={"doc": document},
-            operation=f"submit {doctype}",
-        )
+        """Submit the document the Site already holds.
+
+        Two paths, chosen by configuration, because they are not equivalent upstream:
+
+        * ``api_version="v2"`` (default): ``POST /api/v2/document/<doctype>/<name>/method/submit``.
+          This is the route the framework's own deprecation notice points at.
+        * ``api_version="v1"``: ``POST /api/method/frappe.client.submit`` with the document body.
+          Frappe marks this RPC deprecated from 2026-12-03 and removes it in v18, so it is a
+          compatibility path for Sites that do not expose v2, not the default.
+
+        Neither path is trusted for the posting claim: the caller verifies by read-back.
+        """
+        if self._api_version == "v2":
+            path = f"/api/v2/document/{quote(doctype)}/{quote(name, safe='')}/method/submit"
+            response = self.request("POST", path, json={}, operation=f"submit {doctype}")
+        else:
+            document = self.get_document(doctype, name)
+            response = self.request(
+                "POST",
+                "/api/method/frappe.client.submit",
+                json={"doc": document},
+                operation=f"submit {doctype}",
+            )
         body = json_body(response, service=self.service, operation="submit_document")
-        return body.get("message", body) if isinstance(body, dict) else {}
+        if isinstance(body, dict):
+            return body.get("message") or body.get("data") or {}
+        return {}
 
     def gl_entries(self, voucher_no: str) -> list[dict[str, Any]]:
         return self.find_documents(

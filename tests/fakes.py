@@ -121,34 +121,42 @@ class FakeErpNextSite:
                 if _field_ == "voucher_no":
                     voucher = value
             return httpx.Response(200, json={"data": self.gl_entries.get(voucher, [])})
+        if path.startswith("/api/v2/document/") and path.endswith("/method/submit"):
+            parts = path.split("/")
+            name = parts[5] if len(parts) > 5 else ""
+            return self._submit(name)
         if path == "/api/method/frappe.client.submit":
             if self.submit_fails:
                 return httpx.Response(500, json={"exc_type": "TimeoutError"})
             doc = body.get("doc", {})
-            name = doc.get("name")
-            if name not in self.documents:
-                return httpx.Response(404, json={"exc_type": "DoesNotExistError"})
-            self.documents[name]["docstatus"] = 1
-            if not self.skip_gl_entries:
-                total = Decimal(str(self.documents[name].get("grand_total", "0")))
-                self.gl_entries[name] = [
-                    {
-                        "name": f"GLE-{name}-1",
-                        "account": "Creditors - ATL",
-                        "credit": float(total),
-                        "debit": 0.0,
-                        "is_cancelled": 0,
-                    },
-                    {
-                        "name": f"GLE-{name}-2",
-                        "account": "Expenses - ATL",
-                        "credit": 0.0,
-                        "debit": float(total),
-                        "is_cancelled": 0,
-                    },
-                ]
-            return httpx.Response(200, json={"message": self.documents[name]})
+            return self._submit(doc.get("name", ""))
         return httpx.Response(404, json={"exc_type": "NotFound", "path": path})
+
+    def _submit(self, name: str) -> httpx.Response:
+        if self.submit_fails:
+            return httpx.Response(500, json={"exc_type": "TimeoutError"})
+        if name not in self.documents:
+            return httpx.Response(404, json={"exc_type": "DoesNotExistError"})
+        self.documents[name]["docstatus"] = 1
+        if not self.skip_gl_entries:
+            total = Decimal(str(self.documents[name].get("grand_total", "0")))
+            self.gl_entries[name] = [
+                {
+                    "name": f"GLE-{name}-1",
+                    "account": "Creditors - ATL",
+                    "credit": float(total),
+                    "debit": 0.0,
+                    "is_cancelled": 0,
+                },
+                {
+                    "name": f"GLE-{name}-2",
+                    "account": "Expenses - ATL",
+                    "credit": 0.0,
+                    "debit": float(total),
+                    "is_cancelled": 0,
+                },
+            ]
+        return httpx.Response(200, json={"message": self.documents[name]})
 
     def _create(self, body: dict[str, Any]) -> httpx.Response:
         self._counter += 1

@@ -80,6 +80,7 @@ def build_activities(
             binding.site_base_url,
             api_key=secret.get("api_key"),
             api_secret=secret.get("api_secret"),
+            api_version=settings.erpnext.api_version,
             timeout=settings.erpnext.timeout_seconds,
         )
 

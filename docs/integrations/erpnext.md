@@ -1,7 +1,11 @@
 # ERPNext integration contract
 
 Upstream: `frappe/erpnext`, reviewed at commit `58f9eef4af9a05a9a37e20d095716f0da49e7edf`
-(default branch `develop`), licence GPL-3.0. Consumed over its REST API. No source code copied.
+(default branch `develop`), licence GPL-3.0. Consumed over its HTTP API. No source code copied.
+
+The HTTP API itself belongs to the **Frappe framework**, a separate project. Its surface is
+reviewed and pinned in the next section, because the submit path this adapter uses is defined there,
+not in ERPNext.
 
 ## Role in the platform
 
@@ -27,17 +31,57 @@ The REST surface itself is provided by the Frappe framework (`/api/resource/<Doc
 `/api/method/<dotted.path>`), not by this repository. That behaviour is documented by Frappe but
 was **not** verified against a running Site in this bootstrap, because no Site exists yet.
 
+## The Frappe framework: version, API versions, submit path
+
+| Fact | Value |
+| --- | --- |
+| Repository | `frappe/frappe` |
+| Pinned commit | `fcf94125c523f1eecbd84f5fa4d59233a096b2b9` (tip of `develop` on 2026-12-11) |
+| Version at that commit | `17.0.0-dev` (`frappe/__init__.py`) |
+| Licence | MIT (`LICENSE`) |
+| Compatibility with the pinned ERPNext | ERPNext's `pyproject.toml` declares `[tool.bench.frappe-dependencies] frappe = ">=17.0.0-dev,<18.0.0"`, which is the 17 development line this commit is on |
+
+### Two API versions exist at the same time
+
+| | API v1 | API v2 |
+| --- | --- | --- |
+| Base | `/api/resource/<DocType>[/<name>]`, `/api/method/<dotted.path>` | `/api/v2/document/<DocType>[/<name>]`, mounted as a submount in `frappe/api/__init__.py` |
+| Read a document | `GET /api/resource/<DocType>/<name>` | `GET /api/v2/document/<DocType>/<name>` |
+| Create | `POST /api/resource/<DocType>` | `POST /api/v2/document/<DocType>` |
+| Update | `PUT /api/resource/<DocType>/<name>` | `PUT /api/v2/document/<DocType>/<name>` |
+| Run a document method (submit, cancel) | `POST /api/method/frappe.client.submit` | `POST /api/v2/document/<DocType>/<name>/method/<method>` (`frappe/api/v2.py::execute_doc_method`) |
+| Authentication | `Authorization: token <api_key>:<api_secret>` (or a session cookie) | same |
+| Permissions | the calling user's role permissions and document-level rules | same, plus `doc.check_permission(...)` before the method runs (`frappe/api/v2.py:453`) |
+| Error shape | HTTP status with a JSON body carrying `exc_type`, `exception`, and `_server_messages` for validation failures | same family |
+
+### `frappe.client.submit` is deprecated
+
+At the pinned commit, `frappe/client.py:392` defines `submit(doc)` and calls:
+
+```
+deprecation_warning("2026-12-03", "v18",
+    "frappe.client.submit is deprecated, use POST /api/v2/document/<doctype>/<name>/method/submit.")
+```
+
+So the RPC still works today and is scheduled for removal in v18. Pinning a new integration on it
+would be pinning on a deprecated call. The adapter therefore uses the **v2 document method by
+default** and keeps the v1 RPC only as an explicit compatibility path.
+
 ## Contract implemented by this platform
 
 Base URL `FINPLAT_ERPNEXT__BASE_URL` (one per customer Site). Auth:
-`Authorization: token <api_key>:<api_secret>`, read from OpenBao per customer.
+`Authorization: token <api_key>:<api_secret>`, read from OpenBao per customer. Which API the
+adapter speaks is `FINPLAT_ERPNEXT__API_VERSION` (`v2` by default, `v1` only for a Site that does
+not expose v2). Reads use `/api/resource` in both modes: it is not deprecated and it is the shape
+the verification step depends on.
 
 | Operation | Method and path | Used for |
 | --- | --- | --- |
 | Read a document | `GET /api/resource/{doctype}/{name}` | Read-back verification, existence checks |
 | Create a draft | `POST /api/resource/{doctype}` | Create the Purchase Invoice draft from the approved payload |
 | Update a draft | `PUT /api/resource/{doctype}/{name}` | Correct a draft before approval |
-| Submit | `POST /api/method/frappe.client.submit` with `{"doc": {...}}` | Submit after approval |
+| Submit (default) | `POST /api/v2/document/<DocType>/<name>/method/submit` | Submit after approval, on a Site that exposes v2 |
+| Submit (v1 compatibility) | `POST /api/method/frappe.client.submit` with `{"doc": {...}}` | Submit on a Site without v2; deprecated upstream, removed in v18 |
 | List with filters | `GET /api/resource/{doctype}?filters=[...]` | Duplicate detection (existing supplier invoice number) |
 | GL entries for a document | `GET /api/resource/GL Entry?filters=[["voucher_no","=",name]]` | Verify the accounting effect, not just the document |
 
@@ -73,12 +117,31 @@ ERPNext has no idempotency header. The platform therefore:
 - Never reads or stores a ledger balance as its own record.
 - Never uses an ERPNext credential shared between customers.
 
+## Mock-tested vs needing a real Site
+
+| Behaviour | State |
+| --- | --- |
+| v2 submit route selection and request shape | mock-tested (`tests/contracts/test_erpnext_adapter.py`) |
+| v1 compatibility submit | mock-tested |
+| Draft creation and duplicate reuse by business identity | mock-tested |
+| Read-back verification: `docstatus`, totals, currency, supplier, balanced GL entries | mock-tested |
+| `_server_messages` surfaced as a readable error | mock-tested |
+| Authentication with a real API key/secret pair | **needs a real Site** |
+| Whether the v2 route exists and behaves as read in the source | **needs a real Site** |
+| Actual `Purchase Invoice` field acceptance (`bill_no`, `bill_date`, `credit_to`, `expense_account`, `taxes[].account_head`) | **needs a real Site** |
+| GL entry shape and the trial-balance effect | **needs a real Site** |
+| Multi-company Sites (the platform sends `company` explicitly) | **needs a real Site** |
+
 ## Gaps and unverified areas
 
 - No ERPNext Site exists in this bootstrap. Every ERPNext call in tests is served by a mocked
   transport.
 - The exact JSON shape of `Purchase Invoice` fields (`bill_no`, `bill_date`, `credit_to`,
   `items[].expense_account`, tax rows) was read from the schema file, not validated against a live
-  Site. Field mapping is provisional and must be confirmed on the first real Site.
-- Multi-company Sites: the platform passes `company` explicitly on every document; behaviour when a
-  Site has several companies was not exercised.
+  Site. **Field mapping is provisional** and stays provisional until it is confirmed against a real
+  Site (tracked in `docs/roadmap.md`, phase 1).
+- The v2 response envelope was not exercised against a live Site. The adapter therefore does not
+  trust the submit response for anything: it reads the document back.
+- Frappe's permission model was reviewed at the call site (`doc.check_permission`), not exercised.
+  Which role the platform's API user needs for `submit` on a Purchase Invoice is a question for the
+  first real Site.

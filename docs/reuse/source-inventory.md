@@ -19,6 +19,7 @@ the tip of the default branch at review time (2026-12-11).
 | 10 | `seaweedfs/seaweedfs` | Optional object storage | `master` | `cce38ad8752f127a54bd5b98ec7c98b25ee87be1` | Apache-2.0 | Go |
 | 11 | `langfuse/langfuse` | Optional LLM traces | `main` | `7960405b5ccea0da2dd41272f317ee71d3143502` | MIT + separate `ee/` terms | TypeScript |
 | 12 | `youssefsamir9449/ai-finance-operations-company` | Previous implementation, reference only | `main` | `412d7e89e177bb4bb3d100a177e68a8e80dc6` | none declared | Python / TypeScript |
+| 13 | `frappe/frappe` | The HTTP API and permission layer under ERPNext | `develop` | `fcf94125c523f1eecbd84f5fa4d59233a096b2b9` | MIT | Python |
 
 ## What was inspected, per repository
 
@@ -58,8 +59,8 @@ the tip of the default branch at review time (2026-12-11).
 - `erpnext/controllers/accounts_controller.py`: shared GL entry and period logic.
 - `erpnext/accounts/doctype/purchase_invoice/test_purchase_invoice.py`: upstream tests exist.
 - `license.txt`: GPL-3.0.
-- The REST surface is provided by the Frappe framework, which is a separate repository not reviewed
-  here. That is an open gap: `/api/resource` behaviour is documented by Frappe, not verified by us.
+- The HTTP surface is provided by the Frappe framework, a separate repository reviewed and pinned
+  separately (see item 13 below). Nothing about it was executed against a running Site.
 
 ### 4. Frappe Press (`frappe/press`) — AGPL-3.0
 
@@ -129,6 +130,24 @@ the tip of the default branch at review time (2026-12-11).
   treated as reusable by anyone else.
 - This repository is a historical implementation and a code-reuse reference. Nothing in it is
   copied into the new platform in this bootstrap.
+
+### 13. Frappe framework (`frappe/frappe`) — MIT
+
+Added because ERPNext's HTTP API is the framework's, not ERPNext's: the submit path, the two API
+versions and the permission checks all live here.
+
+- Pinned `fcf94125c523f1eecbd84f5fa4d59233a096b2b9`, the tip of `develop` on 2026-12-11;
+  `frappe/__init__.py` reports `__version__ = "17.0.0-dev"`; `LICENSE` is MIT.
+- Compatibility: the pinned ERPNext declares `[tool.bench.frappe-dependencies] frappe =
+  ">=17.0.0-dev,<18.0.0"` in its `pyproject.toml`, which this commit satisfies.
+- `frappe/client.py:392`: `submit(doc)` carries `deprecation_warning("2026-12-03", "v18",
+  "frappe.client.submit is deprecated, use POST /api/v2/document/<doctype>/<name>/method/submit.")`.
+- `frappe/api/v2.py:436`: `execute_doc_method(doctype, name, method)`, which loads the document,
+  checks `doc.is_whitelisted(method)`, then `doc.check_permission(PERMISSION_MAP[request.method])`
+  before running the method.
+- `frappe/api/__init__.py`: `/api/method/*` and `/api/resource/*` (v1) and a submount at `/api/v2`.
+- Not inspected: the ORM, the background job system, the UI, the site layer. Only the HTTP surface
+  and the permission call site were read.
 
 ## Review limitations
 

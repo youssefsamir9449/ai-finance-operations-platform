@@ -188,6 +188,7 @@ class HttpAdapter:
                     body.get("exception")
                     or body.get("message")
                     or body.get("error_description")
+                    or _first_server_message(body)
                     or message
                 )[:300]
         except ValueError:
@@ -219,6 +220,26 @@ class HttpAdapter:
 
     def __exit__(self, *exc: object) -> None:
         self.close()
+
+
+def _first_server_message(body: Mapping[str, Any]) -> str | None:
+    """Frappe reports validation failures in `_server_messages` as a JSON string of objects."""
+    raw = body.get("_server_messages")
+    if not raw:
+        return None
+    try:
+        import json
+
+        messages = json.loads(raw) if isinstance(raw, str) else raw
+        first = messages[0] if isinstance(messages, list) and messages else None
+        if isinstance(first, str):
+            parsed = json.loads(first)
+            return str(parsed.get("message") or first)
+        if isinstance(first, dict):
+            return str(first.get("message") or "")
+    except (ValueError, TypeError, IndexError):
+        return None
+    return None
 
 
 def json_body(response: httpx.Response, *, service: str, operation: str) -> Any:

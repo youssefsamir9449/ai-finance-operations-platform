@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -80,6 +81,8 @@ class ErpNextSettings(_Section):
     base_url: str | None = None
     api_key: SecretStr | None = None
     api_secret: SecretStr | None = None
+    #: Which Frappe HTTP API the Site exposes. v2 is the framework's current surface.
+    api_version: Literal["v1", "v2"] = "v2"
     timeout_seconds: float = Field(default=20.0, gt=0)
 
     def state(self) -> IntegrationState:

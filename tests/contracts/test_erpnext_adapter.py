@@ -1,3 +1,4 @@
+import json
 from decimal import Decimal
 
 import httpx
@@ -145,7 +146,7 @@ def test_submit_is_not_retried_on_server_error():
     )
     with pytest.raises(TransientError):
         erp.submit_document("Purchase Invoice", draft.document["name"])
-    submits = [r for r in site.requests if r[0] == "POST" and "frappe.client.submit" in r[1]]
+    submits = [r for r in site.requests if r[0] == "POST" and r[1].endswith("/method/submit")]
     assert len(submits) == 1
 
 
@@ -207,3 +208,73 @@ def test_timeout_is_reported_as_transient():
     )
     with pytest.raises(TransientError):
         erp.get_document("Purchase Invoice", "PI-1")
+
+
+# -- submit path selection (Frappe API v1 vs v2) ----------------------------
+
+
+def test_default_submit_uses_the_v2_document_method():
+    site = FakeErpNextSite()
+    erp = client(site)
+    draft = erp.ensure_draft(
+        "Purchase Invoice", payload().to_erpnext_document(), match_filters=[]
+    )
+    erp.submit_document("Purchase Invoice", draft.document["name"])
+    submits = [path for method, path in site.requests if path.endswith("/method/submit")]
+    assert submits == [
+        f"/api/v2/document/Purchase Invoice/{draft.document['name']}/method/submit"
+    ]
+    assert erp.verify_posted("Purchase Invoice", draft.document["name"], payload()).verified
+
+
+def test_v1_sites_still_submit_through_frappe_client_submit():
+    site = FakeErpNextSite()
+    erp = ErpNextClient(
+        "https://erp.example.test",
+        api_key="key",
+        api_secret="secret",
+        api_version="v1",
+        client=site.client(),
+        sleep=lambda _s: None,
+    )
+    draft = erp.ensure_draft(
+        "Purchase Invoice", payload().to_erpnext_document(), match_filters=[]
+    )
+    erp.submit_document("Purchase Invoice", draft.document["name"])
+    assert ("POST", "/api/method/frappe.client.submit") in site.requests
+    assert erp.verify_posted("Purchase Invoice", draft.document["name"], payload()).verified
+
+
+def test_unknown_api_version_is_refused():
+    with pytest.raises(ValueError):
+        ErpNextClient(
+            "https://erp.example.test", api_key="k", api_secret="s", api_version="v3"
+        )
+
+
+def test_frappe_server_messages_are_surfaced_in_the_error():
+    from finance_platform.integrations.base import PermanentError
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            417,
+            json={
+                "exc_type": "ValidationError",
+                "_server_messages": json.dumps(
+                    [json.dumps({"message": "Supplier invoice number is mandatory"})]
+                ),
+            },
+        )
+
+    erp = ErpNextClient(
+        "https://erp.example.test",
+        api_key="key",
+        api_secret="secret",
+        client=httpx.Client(
+            base_url="https://erp.example.test", transport=httpx.MockTransport(handler)
+        ),
+        sleep=lambda _s: None,
+    )
+    with pytest.raises(PermanentError) as exc:
+        erp.get_document("Purchase Invoice", "PI-1")
+    assert "Supplier invoice number is mandatory" in str(exc.value)
