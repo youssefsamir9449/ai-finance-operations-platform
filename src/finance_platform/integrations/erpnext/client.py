@@ -408,17 +408,50 @@ class ErpNextClient(FrappeClient):
         if doctype in COMPANY_SCOPED_DOCTYPES and document.get("company") != self._require_company(doctype, operation):
             raise ErpRequestRefused(operation, "the response Company does not match the immutable binding")
 
+    def _check_probe_shape(self, params: dict[str, Any], operation: str) -> None:
+        """Constrain the metadata probe to one name column and exactly one requested row."""
+        if set(params) != PROBE_PARAMS:
+            raise ErpRequestRefused(operation, "the metadata probe requires exactly fields and limit_page_length")
+
+        raw_fields = params.get("fields")
+        try:
+            fields = json.loads(raw_fields) if isinstance(raw_fields, str) else raw_fields
+        except ValueError as exc:
+            raise ErpRequestRefused(operation, f"the probe fields parameter is not valid JSON: {exc}") from exc
+        if fields != list(PROBE_FIELDS):
+            raise ErpRequestRefused(operation, 'the metadata probe may request only fields=["name"]')
+
+        raw_limit = params.get("limit_page_length")
+        valid_limit = (isinstance(raw_limit, int) and not isinstance(raw_limit, bool) and raw_limit == 1)
+        valid_limit = valid_limit or (isinstance(raw_limit, str) and raw_limit.strip() == "1")
+        if not valid_limit:
+            raise ErpRequestRefused(operation, "the metadata probe must request exactly one row")
+
+        params["fields"] = json.dumps(list(PROBE_FIELDS))
+        params["limit_page_length"] = 1
+
     def _check_company_list(self, response: Any, *, doctype: str, operation: str) -> None:
+        """Reject readable foreign rows, but leave malformed envelopes to the response contract.
+
+        The generic document-list parser and GL adapter own malformed-response classification.
+        This boundary owns the separate isolation decision: a well-formed row must identify the
+        immutable Company before any typed caller can consume it.
+        """
         try:
             body = response.json()
-        except (ValueError, AttributeError) as exc:
-            raise ErpRequestRefused(operation, "the Site returned a non-JSON list") from exc
+        except (ValueError, AttributeError):
+            return
         if not isinstance(body, Mapping) or not isinstance(body.get("data"), list):
-            raise ErpRequestRefused(operation, "the Site list response did not contain a data list")
+            return
         company = self._require_company(doctype, operation)
         for index, row in enumerate(body["data"]):
-            if not isinstance(row, Mapping) or row.get("company") != company:
-                raise ErpRequestRefused(operation, f"row {index} is missing Company attribution or belongs to another Company")
+            if not isinstance(row, Mapping):
+                return
+            if row.get("company") != company:
+                raise ErpRequestRefused(
+                    operation,
+                    f"row {index} is missing Company attribution or belongs to another Company",
+                )
 
     def _check_precision_parameters(self, params: Mapping[str, Any], operation: str) -> None:
         if set(params) != self.ROUTE_PARAMS["precision"]:
@@ -483,9 +516,6 @@ class ErpNextClient(FrappeClient):
             _check_json_list(supplied.get("fields"), "fields", label)
         if route.operation in {"list", "get", "count", "precision", "probe"} and json is not None:
             raise ErpRequestRefused(label, "read routes do not accept JSON request bodies")
-        if route.operation == "precision":
-            self._check_precision_parameters(supplied, label)
-
         # v1 is a reference-only compatibility contract. Caller document values are discarded.
         if route.operation == "submit" and self._api_version == "v1":
             if not isinstance(json, Mapping) or set(json) != {"doc"} or not isinstance(json.get("doc"), Mapping):
@@ -510,13 +540,15 @@ class ErpNextClient(FrappeClient):
         if required is None:
             raise ErpRequestRefused(label, "this client has SUBMIT_OPERATION=None; direct submit is disabled")
         self._authorize(required)
+        if route.operation == "precision":
+            self._check_precision_parameters(supplied, label)
 
         scoped = route.doctype in COMPANY_SCOPED_DOCTYPES
         if scoped and route.operation in {"list", "count", "probe", "get", "create", "update", "submit"}:
             self._require_company(route.doctype, label)
         if scoped and route.operation in {"list", "count", "probe"}:
             self._company_filters(supplied, doctype=route.doctype, operation=label)
-            if route.operation in {"list", "probe"}:
+            if route.operation == "list":
                 self._include_company_field(supplied, label)
 
         outbound_json = json
@@ -547,7 +579,7 @@ class ErpNextClient(FrappeClient):
                 self._check_document_company(document, doctype=route.doctype, operation=label)
                 if route.operation in {"get", "update"}:
                     self._check_document_identity(document, doctype=route.doctype, name=route.name, operation=label)
-            elif route.operation in {"list", "probe"}:
+            elif route.operation == "list":
                 self._check_company_list(response, doctype=route.doctype, operation=label)
         return response
 
@@ -575,6 +607,12 @@ class ErpNextClient(FrappeClient):
             if doctype in COMPANY_SCOPED_DOCTYPES and fields is not None and "company" not in fields:
                 rows = [{key: value for key, value in row.items() if key != "company"} for row in rows]
             return rows
+        except ErpRequestRefused as exc:
+            if doctype == "GL Entry":
+                raise GLResultIncomplete(
+                    f"the GL Entry Company isolation check failed: {exc.message}"
+                ) from exc
+            raise
         except MalformedResponse as exc:
             raise GLResponseMalformed(
                 f"the {doctype} list response was malformed: {exc.message}"
