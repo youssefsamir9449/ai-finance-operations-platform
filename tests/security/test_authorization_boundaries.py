@@ -112,6 +112,7 @@ def customer_scope(
             legal_entity=legal_entity,
             credential_ref=record.site.secret_path,
             run_id=run_id,
+            site_base_url=record.site.base_url,
         )
     )
     return gateway, authorizer
@@ -251,19 +252,18 @@ def test_one_customers_scope_cannot_reach_another_customers_site():
 def test_a_scope_for_one_site_cannot_be_used_against_another_site():
     gateway, _authorizer = customer_scope(site="acme.frappe.test")
     actor = _authorizer.context.actor
-    other_site_authorizer = CustomerAuthorizer(
-        CustomerContext(
-            gateway=gateway,
-            actor=actor,
-            customer_id="cust-a",
-            site="beta.frappe.test",
-            legal_entity="ATL",
-            credential_ref="customers/cust-a/erpnext",
-            run_id="run-tests",
-        )
-    )
     with pytest.raises(AuthorizationError):
-        other_site_authorizer.authorize(READ)
+        CustomerAuthorizer(
+            CustomerContext(
+                gateway=gateway,
+                actor=actor,
+                customer_id="cust-a",
+                site="beta.frappe.test",
+                legal_entity="ATL",
+                credential_ref="customers/cust-a/erpnext",
+                run_id="run-tests",
+            )
+        )
 
 
 # -- 4-5: identity comes from the verifier, never from the payload -------
