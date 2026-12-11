@@ -570,12 +570,16 @@ class ErpNextClient(FrappeClient):
         try:
             body = response.json()
         except (ValueError, AttributeError) as exc:
-            raise ErpRequestRefused(
-                operation, "the Site returned a non-JSON Company-scoped list response"
+            raise MalformedResponse(
+                self.service,
+                operation,
+                "the Site returned a non-JSON Company-scoped list response",
             ) from exc
         if not isinstance(body, Mapping) or not isinstance(body.get("data"), list):
-            raise ErpRequestRefused(
-                operation, "the Site returned a malformed Company-scoped list envelope"
+            raise MalformedResponse(
+                self.service,
+                operation,
+                "the Site returned a malformed Company-scoped list envelope",
             )
         policy = CUSTOMER_DOCTYPE_POLICY.get(doctype)
         if policy is None or not policy.company_scoped:
@@ -583,8 +587,10 @@ class ErpNextClient(FrappeClient):
         company = self._require_company(doctype, operation)
         for index, row in enumerate(body["data"]):
             if not isinstance(row, Mapping):
-                raise ErpRequestRefused(
-                    operation, f"row {index} is not an object with Company attribution"
+                raise MalformedResponse(
+                    self.service,
+                    operation,
+                    f"row {index} is not an object with Company attribution",
                 )
             if row.get("company") != company:
                 raise ErpRequestRefused(
