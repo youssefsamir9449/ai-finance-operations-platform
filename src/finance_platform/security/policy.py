@@ -37,7 +37,12 @@ OPERATIONS: dict[str, Permission] = {
     "agency_erpnext.create_draft": Permission.INTERNAL_OPERATIONS,
     # Approval and evidence
     "approval.record_decision": Permission.APPROVE_TRANSACTION,
+    #: Requesting the approval envelope is the preparer's act, not an approver's.
+    "approval.request": Permission.PREPARE_TRANSACTION,
     "evidence.read": Permission.REVIEW_EVIDENCE,
+    #: Reading the customer's own document or evidence object needs the same permission as reading a
+    #: customer document; the stricter `evidence.read` is for the review chain.
+    "evidence.read_document": Permission.READ_CUSTOMER_DOCUMENTS,
 }
 
 #: Operations that act on a customer's systems. They always require a customer scope.
@@ -48,6 +53,8 @@ CUSTOMER_OPERATIONS: frozenset[str] = frozenset(
         "erpnext.submit_document",
         "erpnext.read_gl",
         "euron.start_agent_run",
+        "approval.request",
+        "evidence.read_document",
     }
 )
 

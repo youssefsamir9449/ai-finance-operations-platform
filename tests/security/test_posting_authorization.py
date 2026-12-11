@@ -34,11 +34,19 @@ from finance_platform.domain.integration_mappings import (
     InMemoryClientRegistry,
     LegalEntity,
 )
+from finance_platform.domain.idempotency import InMemoryIdempotencyStore
 from finance_platform.integrations.erpnext.client import ErpNextClient
 from finance_platform.storage import InMemoryObjectStore
 from finance_platform.temporal.activities.ap_invoice import APInvoiceActivities
 from tests.fakes import FakeErpNextSite, FakeEuron, FakeExtractor
-from tests.harness import claims, decide, posting_gateway, service
+from tests.harness import (
+    PREPARER_ASSERTION,
+    REVIEWER_ASSERTION,
+    claims,
+    decide,
+    posting_gateway,
+    service,
+)
 
 DOCUMENT = b"%PDF-1.4 supplier invoice"
 WORKFLOW = "wf-sec-1"
@@ -104,6 +112,7 @@ def build(site: FakeErpNextSite | None = None):
             api_secret="secret",
             client=site.client(),
             sleep=lambda _s: None,
+            idempotency=InMemoryIdempotencyStore(),
         ),
         approvals=service(),
         store=store,
@@ -146,6 +155,8 @@ def request(**overrides) -> APInvoiceRequest:
         tax_total=Decimal("14.00"),
         grand_total=Decimal("114.00"),
         prepared_by="client-finance-agent",
+        prepared_by_assertion=PREPARER_ASSERTION,
+        reviewed_by_assertion=REVIEWER_ASSERTION,
     )
     values.update(overrides)
     return APInvoiceRequest(**values)
@@ -188,10 +199,23 @@ def test_an_unknown_approval_id_cannot_submit():
     "field,value,acceptable",
     [
         # A different customer is stopped by the service account's scope before the approval is read.
-        ("customer_id", "cust-b", {"ScopeViolation", "ApprovalOwnershipMismatch", "UnknownLegalEntity"}),
+        (
+            "customer_id",
+            "cust-b",
+            {
+                "ScopeViolation",
+                "ApprovalOwnershipMismatch",
+                "UnknownLegalEntity",
+                "CrossCustomerAccess",
+            },
+        ),
         ("process_id", "proc-2", {"ScopeViolation", "ApprovalOwnershipMismatch"}),
         # A legal entity that is not part of that Site's binding cannot even be resolved.
-        ("legal_entity", "BTL", {"UnknownLegalEntity", "ApprovalOwnershipMismatch"}),
+        (
+            "legal_entity",
+            "BTL",
+            {"UnknownLegalEntity", "ApprovalOwnershipMismatch", "AuthorizationError"},
+        ),
         # A request that contradicts the document stops before any approval is involved.
         (
             "supplier_invoice_number",

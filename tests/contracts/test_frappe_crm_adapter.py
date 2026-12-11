@@ -28,13 +28,21 @@ from finance_platform.integrations.frappe_crm.client import (
 from tests.frappe_fake import FakeFrappeSite
 
 STATUS = "New"
+AGENCY = "Agency Studio LLC"
 
 
 def crm(site: FakeFrappeSite) -> FrappeCrmClient:
+    from finance_platform.domain.idempotency import InMemoryIdempotencyStore
+    from tests.harness import agency_actor
+
     return FrappeCrmClient(
         "https://agency.frappe.test",
         api_key="integration-key",
         api_secret="integration-secret",
+        site="https://agency.frappe.test",
+        company=AGENCY,
+        actor=agency_actor(),
+        idempotency=InMemoryIdempotencyStore(),
         client=site.client(),
         sleep=lambda _s: None,
     )
@@ -188,12 +196,19 @@ def test_a_lead_that_does_not_exist_is_a_not_found_error():
 
 
 # -- deals ---------------------------------------------------------------
-def test_an_open_deal_for_the_organization_is_reused_instead_of_duplicated():
+def test_the_same_opportunity_identifier_resolves_to_the_existing_deal():
     site = site_with_doctypes()
     site.rows[CRM_DEAL].append(
-        {"name": "CRM-DEAL-0001", "organization": "Acme Trading LLC", "status": STATUS}
+        {
+            "name": "CRM-DEAL-0001",
+            "organization": "Acme Trading LLC",
+            "status": STATUS,
+            "platform_opportunity_id": "opp-1",
+        }
     )
-    deal = crm(site).ensure_deal(organization="Acme Trading LLC", status=STATUS)
+    deal = crm(site).ensure_deal(
+        external_opportunity_id="opp-1", organization="Acme Trading LLC", status=STATUS
+    )
 
     assert deal.name == "CRM-DEAL-0001"
     assert site.created(CRM_DEAL) == []
@@ -202,7 +217,10 @@ def test_an_open_deal_for_the_organization_is_reused_instead_of_duplicated():
 def test_a_deal_is_created_with_the_organization_and_status_it_was_given():
     site = site_with_doctypes()
     deal = crm(site).ensure_deal(
-        organization="Acme Trading LLC", status="Qualification", expected_deal_value="12000"
+        external_opportunity_id="opp-2",
+        organization="Acme Trading LLC",
+        status="Qualification",
+        expected_deal_value="12000",
     )
     assert deal.status == "Qualification"
     assert deal.deal_value == "12000"
@@ -210,12 +228,20 @@ def test_a_deal_is_created_with_the_organization_and_status_it_was_given():
     assert payload["organization"] == "Acme Trading LLC"
 
 
-def test_a_deal_needs_an_organization_and_a_status():
+def test_a_deal_needs_an_organization_a_status_and_an_opportunity_identity():
     site = site_with_doctypes()
     with pytest.raises(CrmRequestRefused):
-        crm(site).ensure_deal(organization="", status=STATUS)
+        crm(site).ensure_deal(
+            external_opportunity_id="opp-3", organization="", status=STATUS
+        )
     with pytest.raises(CrmRequestRefused):
-        crm(site).ensure_deal(organization="Acme Trading LLC", status="")
+        crm(site).ensure_deal(
+            external_opportunity_id="opp-3", organization="Acme Trading LLC", status=""
+        )
+    with pytest.raises(CrmRequestRefused):
+        crm(site).ensure_deal(
+            external_opportunity_id="", organization="Acme Trading LLC", status=STATUS
+        )
     assert site.requests == []
 
 

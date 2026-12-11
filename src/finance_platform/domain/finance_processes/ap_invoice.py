@@ -302,7 +302,16 @@ class APInvoiceRequest(BaseModel):
     tax_total: Decimal
     grand_total: Decimal
     purchase_order_ref: str | None = None
+    #: A human-readable label for who the workflow says prepared this work. It is not an identity and
+    #: it authorizes nothing: any caller can write it. Authorization comes from the authenticated
+    #: principal behind `prepared_by_assertion`, verified by the trusted verifier.
     prepared_by: str = "client-finance-agent"
+    #: The authentication assertion of the principal that prepared the work, verified by the
+    #: platform's identity verifier before any privileged operation. Absent means refused.
+    prepared_by_assertion: str | None = None
+    #: The authentication assertion of the principal that reviews the posting and its GL entries.
+    #: Reviewing is a different permission from preparing, so it is a different principal.
+    reviewed_by_assertion: str | None = None
     required_approver_role: str | None = None
 
 

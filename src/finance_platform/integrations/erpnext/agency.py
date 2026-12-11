@@ -4,9 +4,23 @@ This is the agency as a business, not a customer's books. It talks to the **agen
 through the same shared client as CRM, because they are the same Site, and it holds the agency's
 legal Company so a caller cannot silently post into the wrong one.
 
-Everything here creates drafts. Nothing submits: an agency document becomes official through the
-same approval path as any other financial document, and this module deliberately has no submit
-method to bypass it. Field requirements come from the pinned DocTypes, and a value the platform
+Three boundaries are enforced here rather than documented and hoped for:
+
+* **Company.** The Company on this adapter is the authoritative one. A caller may leave it out; a
+  caller may not supply a different one, and the refusal happens before any request is built. The
+  project pre-read is scoped by Company as well as name, so a project that belongs to another Company
+  can never be mistaken for the agency's.
+* **Authorization.** Every method authorizes its platform operation (`agency_erpnext.read_document`
+  or `agency_erpnext.create_draft`) against an `AgencyAuthorizer` before it builds a request. The
+  adapter is constructed with the agency's own Site, Company and internal actor, and binds that
+  boundary onto its transport, so there is no second path that writes without it.
+* **Idempotency.** Every create goes through the durable `IdempotentWriter`: one stable key, one
+  payload fingerprint, one stored remote reference. Query-before-create is kept as an adoption step,
+  never as the guarantee.
+
+Everything here creates drafts. Nothing submits: the transport this adapter requires has no submit
+operation at all (`AgencySiteTransport.SUBMIT_OPERATION = None`), so submission is absent rather than
+merely unauthorised. Field requirements come from the pinned DocTypes, and a value the platform
 cannot know (a naming series, a price list, a debit account) is supplied by the caller and refused
 when missing, never invented.
 """
@@ -16,8 +30,21 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
+from finance_platform.domain.idempotency import (
+    IdempotentWriter,
+    IdempotencyStore,
+    IdempotencyStoreUnavailable,
+    WriteResult,
+)
 from finance_platform.integrations.base import PermanentError
 from finance_platform.integrations.frappe.client import FrappeClient
+from finance_platform.security.authorization import (
+    AgencyAuthorizer,
+    AgencyContext,
+    DenyAllAuthorizer,
+    OperationAuthorizer,
+)
+from finance_platform.security.context import ActorContext
 
 CUSTOMER = "Customer"
 QUOTATION = "Quotation"
@@ -38,8 +65,17 @@ AGENCY_REQUIRED_DOCTYPES: tuple[str, ...] = (
     PAYMENT_ENTRY,
 )
 
+#: The custom field the platform uses to make an uncertain create reconcilable on the remote side.
+#: It is not part of stock ERPNext: docs/integrations/erpnext.md states the prerequisite, and
+#: `supports_field` is the check. Without it an ambiguous create is recorded as uncertain and is not
+#: retried, because nothing could tell a retry from a duplicate.
+AGENCY_OPERATION_KEY_FIELD = "platform_operation_key"
+
 CUSTOMER_TYPES = ("Company", "Individual")
 PAYMENT_TYPES = ("Receive", "Pay", "Internal Transfer")
+
+AGENCY_READ_OPERATION = "agency_erpnext.read_document"
+AGENCY_WRITE_OPERATION = "agency_erpnext.create_draft"
 
 
 class AgencyRequestRefused(PermanentError):
@@ -47,6 +83,21 @@ class AgencyRequestRefused(PermanentError):
 
     def __init__(self, operation: str, message: str) -> None:
         super().__init__("agency_erpnext", operation, message)
+
+
+class AgencySiteTransport(FrappeClient):
+    """The agency Site's transport: drafts and reads only.
+
+    `SUBMIT_OPERATION = None` is what makes the draft-only contract structural. A caller that reaches
+    for submission gets `UnsupportedOperation` from the transport itself, not a permission error that
+    a different credential could turn into a success.
+    """
+
+    service = "agency_frappe"
+    READ_OPERATION = AGENCY_READ_OPERATION
+    WRITE_OPERATION = AGENCY_WRITE_OPERATION
+    GL_READ_OPERATION = AGENCY_READ_OPERATION
+    SUBMIT_OPERATION = None
 
 
 @dataclass(frozen=True)
@@ -76,21 +127,126 @@ def _rows(rows: Sequence[Mapping[str, Any]] | None, label: str, operation: str) 
 
 
 class AgencyErpNext:
-    """Typed agency operations over one Frappe client bound to the agency's Company."""
+    """Typed agency operations over one transport bound to the agency's Site and Company."""
 
-    def __init__(self, client: FrappeClient, *, company: str) -> None:
+    def __init__(
+        self,
+        transport: FrappeClient,
+        *,
+        company: str,
+        site: str = "",
+        actor: ActorContext | None = None,
+        authorizer: OperationAuthorizer | None = None,
+        idempotency: IdempotencyStore | None = None,
+    ) -> None:
         if not company or not company.strip():
             raise AgencyRequestRefused(
                 "__init__",
                 "the agency's legal Company is required: agency records must not be created "
                 "without knowing which Company they belong to",
             )
-        self._client = client
+        if getattr(transport, "WRITE_OPERATION", None) != AGENCY_WRITE_OPERATION:
+            raise AgencyRequestRefused(
+                "__init__",
+                "the transport must be the agency Site transport, whose operations are the agency's "
+                "own; a generic Frappe client would let this adapter act outside its boundary",
+            )
         self.company = company.strip()
+        self.site = (site or "").strip()
+        if authorizer is not None:
+            if not isinstance(authorizer, AgencyAuthorizer):
+                raise AgencyRequestRefused(
+                    "__init__", "an agency adapter requires an agency authorization boundary"
+                )
+            self._authorizer = authorizer
+        elif actor is not None and self.site:
+            self._authorizer = AgencyAuthorizer(
+                AgencyContext(actor=actor, site=self.site, company=self.company)
+            )
+        else:
+            # Fail closed: no boundary was supplied, so no operation is authorized.
+            self._authorizer = DenyAllAuthorizer(
+                "the agency adapter was constructed without an agency authorization boundary"
+            )
+        self._transport = transport
+        self._transport.bind_authorizer(self._authorizer)
+        self._idempotency = idempotency
+        self._writer = (
+            IdempotentWriter(store=idempotency) if idempotency is not None else None
+        )
 
-    @property
-    def client(self) -> FrappeClient:
-        return self._client
+    # -- helpers ---------------------------------------------------------
+    def _authorize(self, operation: str) -> None:
+        self._authorizer.authorize(operation)
+
+    def _writer_or_refuse(self, operation: str) -> IdempotentWriter:
+        if self._writer is None:
+            raise IdempotencyStoreUnavailable(
+                f"{operation} requires a durable idempotency store; none was configured, so the "
+                "write is refused rather than performed without a record"
+            )
+        return self._writer
+
+    def _company(self, value: str, operation: str) -> str:
+        """The agency's Company, or a refusal. Never a caller's choice."""
+        if value is None or not str(value).strip():
+            return self.company
+        supplied = str(value).strip()
+        if supplied != self.company:
+            raise AgencyRequestRefused(
+                operation,
+                f"company {supplied!r} is not the agency's Company ({self.company!r}); agency "
+                "records are only created in the agency's own Company",
+            )
+        return self.company
+
+    def _supports_operation_key(self, doctype: str) -> bool:
+        return bool(self._transport.supports_field(doctype, AGENCY_OPERATION_KEY_FIELD))
+
+    def _find_by_operation_key(self, doctype: str, key: str) -> str | None:
+        if not self._supports_operation_key(doctype):
+            return None
+        rows = self._transport.find_documents(
+            doctype, [[AGENCY_OPERATION_KEY_FIELD, "=", key]], fields=["name"], limit=1
+        )
+        if not rows:
+            return None
+        name = rows[0].get("name")
+        return str(name) if name else None
+
+    def _create_once(
+        self,
+        *,
+        operation: str,
+        key: str,
+        doctype: str,
+        payload: Mapping[str, Any],
+        find_existing,
+        identity_keyed: bool = False,
+    ) -> WriteResult:
+        """Create one draft through the durable writer, or return the one already recorded."""
+        writer = self._writer_or_refuse(operation)
+        self._authorize(AGENCY_WRITE_OPERATION)
+        supports_key = self._supports_operation_key(doctype)
+        document = dict(payload)
+        if supports_key:
+            document[AGENCY_OPERATION_KEY_FIELD] = key
+        result = writer.write(
+            key=key,
+            operation=f"agency_erpnext.{operation}",
+            payload=dict(payload),
+            fingerprint_payload={"identity": key} if identity_keyed else None,
+            create=lambda: str(
+                self._transport.create_document(doctype, document).get("name") or ""
+            ),
+            find_existing=find_existing,
+            reconcile=lambda: self._find_by_operation_key(doctype, key),
+        )
+        if not result.remote_ref:
+            raise AgencyRequestRefused(
+                operation, f"the Site did not return a name for the created {doctype}"
+            )
+        return result
 
     # -- customer and project --------------------------------------------
     def ensure_customer(
@@ -112,46 +268,59 @@ class AgencyErpNext:
                 "ensure_customer",
                 f"customer_type must be one of {', '.join(CUSTOMER_TYPES)}, not {customer_type!r}",
             )
-        existing = self._client.find_documents(
-            CUSTOMER, [["customer_name", "=", name]], fields=["name"], limit=1
+        self._authorize(AGENCY_READ_OPERATION)
+        payload = {
+            "customer_name": name,
+            "customer_type": customer_type,
+            "customer_group": customer_group,
+            "territory": territory,
+        }
+        result = self._create_once(
+            operation="ensure_customer",
+            key=f"agency:customer:{name}",
+            doctype=CUSTOMER,
+            payload=payload,
+            identity_keyed=True,
+            find_existing=lambda: self._first_name(
+                CUSTOMER, [["customer_name", "=", name]]
+            ),
         )
-        if existing:
-            return AgencyRecord(CUSTOMER, str(existing[0]["name"]), created=False)
-        document = self._client.create_document(
-            CUSTOMER,
-            {
-                "customer_name": name,
-                "customer_type": customer_type,
-                "customer_group": customer_group,
-                "territory": territory,
-            },
-        )
-        return AgencyRecord(CUSTOMER, str(document["name"]), created=True)
+        return AgencyRecord(CUSTOMER, result.remote_ref, created=result.created)
 
     def ensure_project(
         self, project_name: str, *, naming_series: str, company: str = ""
     ) -> AgencyRecord:
-        """Return the agency project with this name, creating it once.
+        """Return the agency project with this name in the agency's Company, creating it once.
 
         `naming_series` is required by the DocType with no default, so it is the caller's to supply:
         the platform does not invent a naming series for someone else's books.
+
+        The pre-read is scoped by Company as well as name. A project with the same name in another
+        Company is a different project, and reusing it would attach agency work to someone else's
+        books.
         """
         name = _text(project_name, "project_name", "ensure_project")
         series = _text(naming_series, "naming_series", "ensure_project")
-        existing = self._client.find_documents(
-            PROJECT, [["project_name", "=", name]], fields=["name"], limit=1
+        resolved = self._company(company, "ensure_project")
+        self._authorize(AGENCY_READ_OPERATION)
+        payload = {
+            "project_name": name,
+            "company": resolved,
+            "naming_series": series,
+        }
+        result = self._create_once(
+            operation="ensure_project",
+            key=f"agency:project:{resolved}:{name}",
+            doctype=PROJECT,
+            payload=payload,
+            identity_keyed=True,
+            find_existing=lambda: self._first_name(
+                PROJECT,
+                [["project_name", "=", name], ["company", "=", resolved]],
+                company=resolved,
+            ),
         )
-        if existing:
-            return AgencyRecord(PROJECT, str(existing[0]["name"]), created=False)
-        document = self._client.create_document(
-            PROJECT,
-            {
-                "project_name": name,
-                "company": company or self.company,
-                "naming_series": series,
-            },
-        )
-        return AgencyRecord(PROJECT, str(document["name"]), created=True)
+        return AgencyRecord(PROJECT, result.remote_ref, created=result.created)
 
     def ensure_task(
         self,
@@ -167,30 +336,36 @@ class AgencyErpNext:
         The human-facing work ("chase the supplier for a corrected invoice") is a native ERPNext
         `Task`, and the reference is what makes the create idempotent. A task is never submitted,
         because `Task` is not a submittable DocType.
+
+        The reference is optional, and an absent one does not turn this into an unprotected create:
+        the durable key is derived from the task's own identity either way.
         """
         title = _text(subject, "subject", "ensure_task")
-        if reference:
-            existing = self._client.find_documents(
-                TASK,
-                [["subject", "=", title], ["description", "like", f"%{reference}%"]],
-                fields=["name"],
-                limit=1,
-            )
-            if existing:
-                return AgencyRecord(TASK, str(existing[0]["name"]), created=False)
         description_text = description
         if reference:
             description_text = f"{description}\n\nreference: {reference}".strip()
-        document = self._client.create_document(
-            TASK,
-            {
-                "subject": title,
-                "project": project,
-                "description": description_text,
-                "priority": priority,
-            },
+        self._authorize(AGENCY_READ_OPERATION)
+        payload = {
+            "subject": title,
+            "project": project,
+            "description": description_text,
+            "priority": priority,
+        }
+        identity = reference or f"{title}:{project}"
+        result = self._create_once(
+            operation="ensure_task",
+            key=f"agency:task:{identity}",
+            doctype=TASK,
+            payload=payload,
+            identity_keyed=True,
+            find_existing=lambda: self._first_name(
+                TASK,
+                [["subject", "=", title], ["description", "like", f"%{reference}%"]]
+                if reference
+                else [["subject", "=", title]],
+            ),
         )
-        return AgencyRecord(TASK, str(document["name"]), created=True)
+        return AgencyRecord(TASK, result.remote_ref, created=result.created)
 
     # -- commercial documents --------------------------------------------
     def create_quotation(
@@ -204,15 +379,17 @@ class AgencyErpNext:
         selling_price_list: str,
         price_list_currency: str,
         plc_conversion_rate: str,
+        idempotency_key: str,
         transaction_date: str = "",
         company: str = "",
     ) -> AgencyRecord:
         """Create a draft Quotation. Submitting it is a separate, approved decision."""
+        resolved = self._company(company, "create_quotation")
         payload = {
             "naming_series": _text(naming_series, "naming_series", "create_quotation"),
             "quotation_to": "Customer",
             "party_name": _text(customer, "customer", "create_quotation"),
-            "company": company or self.company,
+            "company": resolved,
             "currency": _text(currency, "currency", "create_quotation"),
             "conversion_rate": _text(conversion_rate, "conversion_rate", "create_quotation"),
             "selling_price_list": _text(
@@ -228,8 +405,14 @@ class AgencyErpNext:
         }
         if transaction_date:
             payload["transaction_date"] = transaction_date
-        document = self._client.create_document(QUOTATION, payload)
-        return AgencyRecord(QUOTATION, str(document["name"]), created=True)
+        result = self._create_once(
+            operation="create_quotation",
+            key=_text(idempotency_key, "idempotency_key", "create_quotation"),
+            doctype=QUOTATION,
+            payload=payload,
+            find_existing=None,
+        )
+        return AgencyRecord(QUOTATION, result.remote_ref, created=result.created)
 
     def create_timesheet(
         self,
@@ -237,17 +420,25 @@ class AgencyErpNext:
         employee: str,
         time_logs: Sequence[Mapping[str, Any]],
         naming_series: str,
+        idempotency_key: str,
         company: str = "",
     ) -> AgencyRecord:
         """Create a draft Timesheet from explicit time logs."""
+        resolved = self._company(company, "create_timesheet")
         payload = {
             "naming_series": _text(naming_series, "naming_series", "create_timesheet"),
             "employee": _text(employee, "employee", "create_timesheet"),
-            "company": company or self.company,
+            "company": resolved,
             "time_logs": _rows(time_logs, "time_logs", "create_timesheet"),
         }
-        document = self._client.create_document(TIMESHEET, payload)
-        return AgencyRecord(TIMESHEET, str(document["name"]), created=True)
+        result = self._create_once(
+            operation="create_timesheet",
+            key=_text(idempotency_key, "idempotency_key", "create_timesheet"),
+            doctype=TIMESHEET,
+            payload=payload,
+            find_existing=None,
+        )
+        return AgencyRecord(TIMESHEET, result.remote_ref, created=result.created)
 
     def create_sales_invoice(
         self,
@@ -261,15 +452,17 @@ class AgencyErpNext:
         price_list_currency: str,
         plc_conversion_rate: str,
         debit_to: str,
+        idempotency_key: str,
         posting_date: str = "",
         project: str = "",
         company: str = "",
     ) -> AgencyRecord:
         """Create a draft agency Sales Invoice. It is not submitted here."""
+        resolved = self._company(company, "create_sales_invoice")
         payload = {
             "naming_series": _text(naming_series, "naming_series", "create_sales_invoice"),
             "customer": _text(customer, "customer", "create_sales_invoice"),
-            "company": company or self.company,
+            "company": resolved,
             "currency": _text(currency, "currency", "create_sales_invoice"),
             "conversion_rate": _text(conversion_rate, "conversion_rate", "create_sales_invoice"),
             "selling_price_list": _text(
@@ -288,8 +481,14 @@ class AgencyErpNext:
             payload["posting_date"] = posting_date
         if project:
             payload["project"] = project
-        document = self._client.create_document(SALES_INVOICE, payload)
-        return AgencyRecord(SALES_INVOICE, str(document["name"]), created=True)
+        result = self._create_once(
+            operation="create_sales_invoice",
+            key=_text(idempotency_key, "idempotency_key", "create_sales_invoice"),
+            doctype=SALES_INVOICE,
+            payload=payload,
+            find_existing=None,
+        )
+        return AgencyRecord(SALES_INVOICE, result.remote_ref, created=result.created)
 
     def create_payment_entry(
         self,
@@ -306,6 +505,7 @@ class AgencyErpNext:
         source_exchange_rate: str,
         target_exchange_rate: str,
         naming_series: str,
+        idempotency_key: str,
         references: Sequence[Mapping[str, Any]] = (),
         posting_date: str = "",
         company: str = "",
@@ -316,10 +516,11 @@ class AgencyErpNext:
                 "create_payment_entry",
                 f"payment_type must be one of {', '.join(PAYMENT_TYPES)}, not {payment_type!r}",
             )
+        resolved = self._company(company, "create_payment_entry")
         payload: dict[str, Any] = {
             "naming_series": _text(naming_series, "naming_series", "create_payment_entry"),
             "payment_type": payment_type,
-            "company": company or self.company,
+            "company": resolved,
             "party_type": _text(party_type, "party_type", "create_payment_entry"),
             "party": _text(party, "party", "create_payment_entry"),
             "paid_from": _text(paid_from, "paid_from", "create_payment_entry"),
@@ -343,8 +544,14 @@ class AgencyErpNext:
             payload["posting_date"] = posting_date
         if references:
             payload["references"] = _rows(references, "references", "create_payment_entry")
-        document = self._client.create_document(PAYMENT_ENTRY, payload)
-        return AgencyRecord(PAYMENT_ENTRY, str(document["name"]), created=True)
+        result = self._create_once(
+            operation="create_payment_entry",
+            key=_text(idempotency_key, "idempotency_key", "create_payment_entry"),
+            doctype=PAYMENT_ENTRY,
+            payload=payload,
+            find_existing=None,
+        )
+        return AgencyRecord(PAYMENT_ENTRY, result.remote_ref, created=result.created)
 
     # -- readiness -------------------------------------------------------
     def missing_doctypes(self) -> tuple[str, ...]:
@@ -352,15 +559,44 @@ class AgencyErpNext:
         return tuple(
             doctype
             for doctype in AGENCY_REQUIRED_DOCTYPES
-            if not self._client.doctype_available(doctype)
+            if not self._transport.doctype_available(doctype)
         )
+
+    # -- internals -------------------------------------------------------
+    def _first_name(
+        self,
+        doctype: str,
+        filters: Sequence[Sequence[Any]],
+        *,
+        company: str = "",
+    ) -> str | None:
+        """The existing record's name, or None.
+
+        When a Company is given, a row that came back without that Company is not accepted: the
+        pre-read must prove the record belongs to the agency's Company, not merely match a name.
+        """
+        rows = self._transport.find_documents(doctype, filters, fields=["name", "company"] if company else ["name"], limit=1)
+        if not rows:
+            return None
+        row = rows[0]
+        if company and str(row.get("company") or "") != company:
+            raise AgencyRequestRefused(
+                f"find {doctype}",
+                f"the {doctype} the Site returned is not in the agency's Company {company!r}",
+            )
+        name = row.get("name")
+        return str(name) if name else None
 
 
 __all__ = [
+    "AGENCY_OPERATION_KEY_FIELD",
+    "AGENCY_READ_OPERATION",
     "AGENCY_REQUIRED_DOCTYPES",
+    "AGENCY_WRITE_OPERATION",
     "AgencyErpNext",
     "AgencyRecord",
     "AgencyRequestRefused",
+    "AgencySiteTransport",
     "CUSTOMER",
     "PAYMENT_ENTRY",
     "PROJECT",
