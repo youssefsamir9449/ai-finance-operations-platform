@@ -37,8 +37,10 @@ These are two different capabilities and the roadmap previously ran them togethe
   that gap, and it is therefore a precondition for granting this authority — not for the platform's
   own posting, which reconciliation would be checking against itself.
 
-Fuorix is provisional (ADR-0014): no phase may make it a prerequisite for the finance process, and the
-capabilities Frappe CRM and ERPNext already cover stay native.
+The agency stack is native Frappe (ADR-0015): Frappe CRM for the agency's sales CRM and the agency's
+own ERPNext for quotations, projects, tasks, timesheets, invoices and payments. No phase may make a
+platform-owned CRM, ERP, project-management or accounting surface a prerequisite for the finance
+process, and the capabilities Frappe CRM and ERPNext already cover stay native.
 
 Provider selection is never a prerequisite for portability. Human Posting Authority never precedes
 reconciliation. Platform-controlled posting is deliberately narrow so it does not need to wait for it.
@@ -47,8 +49,8 @@ reconciliation. Platform-controlled posting is deliberately narrow so it does no
 
 Delivered: repository, product README, architecture and ownership documents, pinned source and
 licence inventory, integration contracts, application skeleton with config validation, structured
-logging with correlation ids, health and readiness endpoints, adapter interfaces for Fuorix, Euron,
-ERPNext and Frappe Press, one Temporal workflow and activity set, unit and contract tests, CI,
+logging with correlation ids, health and readiness endpoints, adapter interfaces for Frappe CRM,
+the agency ERPNext operations, Euron, customer ERPNext Sites and Frappe Press, one Temporal workflow and activity set, unit and contract tests, CI,
 threat model and authorization model, this roadmap.
 
 Not delivered, and stated as such everywhere it appears: any live integration.
@@ -191,4 +193,4 @@ live criteria.
 | Provider selection | Not decided. Candidates recorded with dated primary sources only |
 | SSO for customer users | Not now; ERPNext identity mechanisms until separately approved |
 | A control-interface UI | The platform has no UI; the API and evidence are the product for now |
-| Fuorix webhooks | Fuorix has no general outbound event stream; polling until it does |
+| CRM webhooks | Frappe webhooks are per-Site configuration, not something the platform can assume. The CRM is polled for the records a workflow needs; a webhook subscription is a later, separately reviewed change |

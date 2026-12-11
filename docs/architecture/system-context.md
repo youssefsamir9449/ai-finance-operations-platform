@@ -20,11 +20,11 @@ That creates three different kinds of worker, and they must not blur:
 
 | Actor | Interacts with | Authenticated by |
 | --- | --- | --- |
-| Agency staff (human) | Platform approval interface, Fuorix, ERPNext UI | Platform identity (later: SSO), Fuorix JWT, ERPNext session |
+| Agency staff (human) | Platform approval interface, Frappe CRM, agency ERPNext UI | Platform identity (later: SSO), Frappe session on the agency Site, ERPNext session |
 | Human approver (the owner, or a delegated reviewer) | Platform approval interface | Platform identity, with an explicit approval permission |
 | Client Finance Agent | Platform tool gateway → Docling, ERPNext, evidence store | Euron run identity, minted per run |
 | Risk & Quality Agent | Platform evidence and review surface | Euron run identity with review-only permissions |
-| Customer contact | Fuorix client portal (commercial and operational) | Fuorix portal login |
+| Customer contact | Their own ERPNext Site, and the platform's approval interface where the customer has to decide something | An individual ERPNext account on their own Site. No customer portal exists yet (ADR-0015) |
 | Customer user (accounting) | **Their own ERPNext Site, directly, in the native ERPNext interface** | An individual ERPNext account in that customer's Site only (ADR-0010) |
 | Agency staff supporting a customer | The customer's ERPNext Site, where explicitly authorized, plus the platform | Individual platform identity and an individual ERPNext account on that Site |
 | Platform operator | Infrastructure only | Infrastructure credentials, never customer data |
@@ -33,7 +33,8 @@ That creates three different kinds of worker, and they must not blur:
 
 | System | Role in the operating model |
 | --- | --- |
-| Fuorix (`ahmadshahzadl/agency-ops`) | CRM, customers and contacts, quotations, agreements, projects and operational tasks, time tracking, client portal |
+| Frappe CRM (`frappe/crm`, agency Site) | The agency's sales CRM: leads, contacts, organizations, deals and pipeline status (ADR-0015) |
+| Agency ERPNext (agency Site, same Frappe deployment) | The agency's own quotations, projects, tasks, timesheets, sales invoices, payments and general ledger (ADR-0015) |
 | Euron Open AgentOS (`euron-sde-team/euron-open-agent-os`) | Agent definitions, teams, runs, tool calls, budgets, run history, agent-level approvals |
 | ERPNext (`frappe/erpnext`) | The accounting system of record **and the customer's own accounting application**: one Site per customer, plus one Site for the agency itself. Customers log into their own Site directly (ADR-0010) |
 | Frappe Press (`frappe/press`) | Site lifecycle, bench management, deployment, backups, infrastructure monitoring |
@@ -47,10 +48,12 @@ That creates three different kinds of worker, and they must not blur:
 
 ## Primary flows
 
-1. **Onboarding.** A customer is won in Fuorix (lead → quote → agreement → project). The platform
-   provisions a dedicated ERPNext Site through Press, creates the customer's Euron project and its
-   Client Finance Agent, and records the client-to-Site, client-to-project and legal-entity
-   mappings. Every step is idempotent and re-runnable.
+1. **Onboarding.** A customer is won in Frappe CRM (lead → deal), quoted in the agency's ERPNext
+   (`Quotation`), and engaged under a contract the platform owns. The platform provisions a
+   dedicated ERPNext Site through Press, creates the customer's Euron project and its Client Finance
+   Agent, and records the mappings: customer key to CRM organization/contact/deal, to the agency
+   ERPNext `Customer` and project, and to the customer's Site and legal entities. Every step is
+   idempotent and re-runnable.
 2. **Document intake.** A supplier invoice arrives (email, upload, or customer portal). The platform
    stores the original, extracts it with Docling, and starts a Temporal workflow instance.
 3. **Finance process.** The workflow runs deterministic validation, asks a bounded Euron agent for
@@ -70,7 +73,7 @@ confused:
 | Surface | What the customer does there | System |
 | --- | --- | --- |
 | **Accounting** | Opens their own URL, logs in with their own account, views their records, authorized reports and statements, the attachments they are entitled to, and exports or prints where permitted | **Their own ERPNext Site, directly** (ADR-0010). Read-only in the initial policy |
-| **Commercial and operational** | Projects, tasks, quotations, agreements, delivery communication, document exchange | Fuorix client portal |
+| **Commercial and operational** | Delivery status, uploaded documents, exceptions and approvals | The platform's own interface, where it exists. There is no customer portal yet (ADR-0015), so today this is handled by the agency through the approval interface and direct communication |
 
 ERPNext is therefore not an internal-only accounting backend: it is the customer's accounting
 application as well as our system of record. Press remains internal infrastructure and is never a
@@ -96,8 +99,9 @@ not change the model: still one Site per customer (ADR-0003), still direct custo
 
 ## Trust boundaries
 
-- Between the internet and Fuorix/Press/ERPNext: their own authentication, TLS, and (for ERPNext)
-  per-Site isolation.
+- Between the internet and the agency Frappe Site/Press/ERPNext: their own authentication, TLS, and
+  (for ERPNext) per-Site isolation. The agency Site and every customer Site are separate deployments
+  with separate users and credentials.
 - Between the platform and every external system: the integration gateway, which holds credentials,
   enforces customer scope, applies idempotency, and records evidence. Nothing else in the platform
   talks to an external system.

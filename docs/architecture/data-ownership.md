@@ -6,12 +6,14 @@ reference preserved.
 
 | Record | Authoritative owner | Platform stores | Notes |
 | --- | --- | --- | --- |
-| Leads, opportunities | Fuorix | nothing (read-through reference only) | Not cached; the platform queries Fuorix when it needs it |
-| Customers, contacts | Fuorix | `customer_id` mapping to platform customer key, `fuorix_client_id` | The platform's customer key is an internal identifier, not a second customer record |
-| Contracts, agreements, signatures | Fuorix | `fuorix_agreement_id`, service package reference | The platform never renders or stores contract text |
-| Service projects, milestones | Fuorix | `fuorix_project_id` | Reference only |
-| Operational tasks and assignments | Fuorix | `fuorix_task_id` on process steps that created one | Task status is not mirrored |
-| Agency staff and teams | Fuorix (Frappe HRMS optional) | nothing | Approver identity comes from platform identity, linked to a Fuorix user id |
+| Leads, opportunities and pipeline | Frappe CRM (agency Site) | nothing (read-through reference only) | Not cached; the platform queries the CRM when it needs it |
+| Agency contacts and organizations | Frappe CRM (agency Site) | `crm_organization`, `crm_contact` references in the customer mapping | The platform's `customer_id` is an internal identifier, not a second CRM record |
+| Deals and sales activity | Frappe CRM (agency Site) | `crm_deal` reference, when a deal is linked to an engagement | Reference only; deal stage and value are read from the CRM |
+| Contracts, agreements, signatures | This platform | contract metadata, service scope, lifecycle state, signed-document reference | The platform owns the engagement lifecycle and references the signed document; it never renders or stores contract text, and no e-signature service is built (ADR-0015) |
+| Agency quotations | Agency ERPNext | `quotation` reference on the engagement | ERPNext owns the document and its status |
+| Agency projects, tasks and timesheets | Agency ERPNext | `agency_project` reference, and a task reference on a process step that created one | Status and time are ERPNext's; the platform does not mirror them |
+| Agency staff and teams | Agency ERPNext / Frappe HR (optional) | nothing | Approver identity comes from platform identity |
+| Customer identity mapping | This platform | `customer_id`, the agency ERPNext `Customer` name, the customer's Site name and legal entity codes | The one place the cross-system mapping lives |
 | Finance process instance state | Temporal | a derived, rebuildable projection for the control interface | Projection rows carry `workflow_id`, `run_id`, `state`, `updated_at`, marked derived |
 | Finance process definitions and policies | This platform | versioned policy documents, rule configuration | Code and config in this repository |
 | Agent definitions, teams, runs, tool calls, budgets | Euron | `euron_project_id`, `euron_agent_id`, `euron_run_id` references | Run history is never mirrored |
@@ -19,7 +21,7 @@ reference preserved.
 | Customer accounting records (GL, invoices, payments, journals) | The customer's ERPNext Site | nothing authoritative; only `site`, `doctype`, `document_name`, `docstatus` read back at verification time | Never a balance, never a ledger copy. Customer users read these records **directly in their own Site** (ADR-0010); the platform is not in that path and stores nothing from it |
 | Customer user accounts and their permissions | The customer's ERPNext Site | nothing | Never mirrored, never stored in OpenBao as platform secrets |
 | Customer attachments and files | The customer's ERPNext Site (files) and object storage (original documents) | object key, hash, metadata for platform-received documents | Files uploaded inside ERPNext stay in ERPNext; the platform does not copy them |
-| Agency accounting records | The agency's own ERPNext Site | same as above | The agency is a customer of its own platform |
+| Agency accounting records | The agency's own ERPNext Site | same as above | The agency's Site is separate from every customer Site (ADR-0015); the platform reads references, never balances |
 | Original documents | Object storage | object key, SHA-256, size, MIME type, uploader, retention class | Bytes live in object storage, metadata here |
 | Derived extraction artifacts | Object storage + Docling output | object key, SHA-256 of source, Docling version, page/table counts | Marked derived |
 | Financial approval decisions, payload snapshots and posting claims | This platform | immutable envelope (customer, process, workflow, Site, entity, Company, doctype, subject), canonical snapshot and version, payload hash, authenticated approver and authorization context, decision, timestamps, single-use posting claim, lifecycle state | The one financial record this platform owns |

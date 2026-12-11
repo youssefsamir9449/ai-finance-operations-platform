@@ -1,7 +1,7 @@
 # Contributing
 
 This repository is a thin integration platform. The most valuable contribution is usually a
-decision *not* to build something that Fuorix, Euron, ERPNext, Press, Temporal or Docling already
+decision *not* to build something that Frappe CRM, ERPNext, Euron, Press, Temporal or Docling already
 does.
 
 ## Ground rules

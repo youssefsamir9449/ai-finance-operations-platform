@@ -41,11 +41,11 @@ activity validates the agent's structured output against a schema and rejects an
 a bounded analysis (for example, an amount the agent computed is discarded and recomputed
 deterministically).
 
-## Boundary with Fuorix
+## Boundary with the task system
 
-An operational task ("request a corrected invoice from the supplier") is created in Fuorix by an
-activity and referenced by `fuorix_task_id`. Its status is Fuorix's. The workflow does not poll
-Fuorix for task status as its source of truth; if it needs to wait for a human, it waits on a
+An operational task ("request a corrected invoice from the supplier") is created as a native ERPNext
+`Task` by an activity and referenced by its document name. Its status is ERPNext's. The workflow does
+not poll the task system as its source of truth; if it needs to wait for a human, it waits on a
 signal, and the signal may be sent when the task is completed.
 
 ## Process families
@@ -72,7 +72,7 @@ signal, and the signal may be sent when the task is completed.
    instance, invalidated by a material change, consumed by exactly one posting operation and
    revalidated inside the submit activity.
 5. Read-back verification of every ERPNext write; a stored external id is not proof.
-6. A correlation id propagated to Fuorix, Euron, ERPNext and the evidence chain.
+6. A correlation id propagated to the agency Frappe Site, Euron, ERPNext and the evidence chain.
 7. Non-retryable exception states for business failures (duplicate invoice, unknown supplier,
    closed period), distinct from retryable infrastructure failures.
 8. Versioned workflow code, so an in-flight instance is never replayed against changed semantics.

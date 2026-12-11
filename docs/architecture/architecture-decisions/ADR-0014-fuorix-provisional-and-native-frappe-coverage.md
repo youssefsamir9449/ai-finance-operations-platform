@@ -1,8 +1,14 @@
 # ADR-0014: Fuorix is provisional, and native Frappe covers most of the agency stack
 
-- **Status**: accepted
+- **Status**: **superseded** by [ADR-0015](ADR-0015-retire-fuorix-adopt-native-frappe-stack.md)
 - **Date**: 2026-12-11
 - **Supersedes**: nothing. Amends the dependency posture in `docs/architecture/system-boundaries.md`.
+
+> **Superseded.** ADR-0015 retires Fuorix from the selected architecture and adopts Frappe CRM plus
+> agency ERPNext as the agency operations stack. This record is kept unchanged as the evidence and
+> reasoning behind the earlier decision: it is a historical decision record, not current guidance,
+> and nothing in it makes Fuorix an active dependency. Where it says Fuorix is "provisional", read
+> that as superseded.
 
 ## Context
 

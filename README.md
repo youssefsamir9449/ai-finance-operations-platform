@@ -2,11 +2,14 @@
 
 An integration platform for an AI-operated finance operations agency. It connects systems that
 already do their job well and adds only the coordination, finance-domain rules, authorization and
-evidence that none of them provide: **Fuorix** for agency operations, **Euron Open AgentOS** for
-agent execution, **ERPNext** as the accounting system of record (one Site per customer),
-**Frappe Press** for Site infrastructure, **Temporal** as the single finance process engine,
-**Docling** for document extraction, **OpenBao** for secrets, S3-compatible object storage, and
-OpenTelemetry for instrumentation.
+evidence that none of them provide: **Frappe CRM** for the agency's sales CRM, **ERPNext** for the
+agency's own operations and accounting and, one Site per customer, as the accounting system of
+record, **Euron Open AgentOS** for agent execution, **Frappe Press** for Site infrastructure,
+**Temporal** as the single finance process engine, **Docling** for document extraction, **OpenBao**
+for secrets, S3-compatible object storage, and OpenTelemetry for instrumentation.
+
+The agency stack is native Frappe ([ADR-0015](docs/architecture/architecture-decisions/ADR-0015-retire-fuorix-adopt-native-frappe-stack.md)):
+CRM and the agency's ERPNext run on one agency Site, separate from every customer Site.
 
 The platform does not rebuild any of them. It decides who may act, in which customer's environment,
 on which payload, with which approval, and it records verifiable evidence that the resulting
@@ -39,8 +42,10 @@ proof of posting: posting is verified by reading the ERPNext document back.
                     └───┬───────┬────────┬────────┬────────┬───┘
                         │       │        │        │        │
               ┌─────────▼──┐ ┌──▼─────┐ ┌▼───────┐ ┌▼─────┐ ┌▼────────┐
-              │  Fuorix    │ │ Euron  │ │ERPNext │ │Press │ │ OpenBao │
-              │ ops/CRM    │ │ agents │ │ Site   │ │infra │ │ secrets │
+              │ Agency     │ │ Euron  │ │ERPNext │ │Press │ │ OpenBao │
+              │ Frappe:    │ │ agents │ │ Sites  │ │infra │ │ secrets │
+              │ CRM+ERPNext│ │        │ │(per    │ │      │ │         │
+              │            │ │        │ │customer│ │      │ │         │
               └────────────┘ └────────┘ └────────┘ └──────┘ └─────────┘
                         │            │
                   ┌─────▼─────┐  ┌───▼──────┐
@@ -81,7 +86,7 @@ state of every piece. Anything not listed as implemented has no runtime behaviou
 | Durable approval storage | **not implemented**: in-memory store only, marked non-durable, and a deployed worker refuses to post on it |
 | Actor authorization: least-privilege role baselines, grant ceiling, customer and legal-entity scope | implemented, unit tested |
 | Integration gateway: actor/customer/Site/entity/operation/credential validation before any adapter call | implemented, unit tested |
-| Adapter contracts for Fuorix, Euron, ERPNext, Frappe Press, Docling, OpenBao | implemented as typed HTTP clients, tested against mocked transports only |
+| Adapter contracts for Frappe CRM, the agency ERPNext operations, Euron, the customer ERPNext Sites, Frappe Press, Docling and OpenBao | implemented as typed HTTP clients, tested against mocked transports only |
 | Temporal workflow and activities for the AP invoice process | implemented, exercised against a mocked activity layer; not run against a live Temporal cluster in CI |
 | Submit boundary: gateway scope check, boundary revalidation, atomic single-use claim, then read-back after every outcome | implemented, tested against mocks |
 | Expected accounting effect verified against the GL entries ERPNext created (accounts, side, amounts, party, dimensions) | implemented, tested against ERPNext-shaped records through the real adapter; **not run against a real Site** |
@@ -91,7 +96,7 @@ state of every piece. Anything not listed as implemented has no runtime behaviou
 | Normalized invoice travels between activities as a value; no instance memory, no request fallback, every payload field carries a recorded origin | implemented, contract tested over the real data converter |
 | Approval request idempotency: exact retry returns the same approval, a changed authorization context is an explicit conflict, creation is atomic | implemented, unit tested in-process; **a durable store is Gate A12** |
 | Document normalisation: the document is the authority for the supported fields and one labelled line-table layout, conflicts and gaps stop the flow, human corrections are bound to a verifier-authenticated principal | implemented, unit tested; **a labelled-field reader, not validated on a real corpus, and the correction surface is deliberately unavailable without an identity provider** |
-| Live connections to Fuorix, Euron, ERPNext, Press, Docling, OpenBao | **not configured, never executed** |
+| Live connections to the agency Frappe Site, Euron, customer ERPNext Sites, Press, Docling and OpenBao | **not configured, never executed** |
 | Postgres schema, row-level security, evidence persistence | designed in docs, **not implemented** |
 | HTTP approval interface for humans | domain service only; HTTP surface lands with the vertical slice |
 | Authenticated approver identity (SSO, signed approval) | **not implemented**; the approver is an asserted actor id |
