@@ -328,7 +328,14 @@ Postgres deployment):
 - a stored remote document name, so a replay returns the document the first attempt created even
   after a restart;
 - an `uncertain` state for a create whose response was lost or timed out. An uncertain operation is
-  **not** retried: it is reconciled against the Site, or it blocks until a human reconciles it.
+  **not** retried: it is reconciled against the Site, or it blocks until a human reconciles it;
+- **interrupted claims stay closed.** A record left `pending` by a process that died is not permission
+  to create again when its claim expires. The next attempt reconciles; if reconciliation finds nothing,
+  the record moves to `uncertain` and the write stays blocked, because a lookup that returns nothing is
+  not proof that the Site did not create the document;
+- **compare-and-set transitions.** Every state change names the states it may move from, so a stale
+  attempt cannot overwrite a terminal state or invalidate an operation another worker is running. Losing
+  that race is a refusal, not a silent overwrite.
 
 The pre-read by supplier invoice number is still there, but as an *adoption* step inside the record:
 it can recognise a draft that already exists, and it is not what makes the write safe.
@@ -341,6 +348,12 @@ needs the Site to carry the platform's key, which stock ERPNext does not do:
   on the agency DocTypes the platform creates, added by the Site administrator as part of the
   deployment. The adapter checks for it with `supports_field` and only sends it when the Site can
   accept it.
+- **What the field does and does not give.** It gives the platform a way to *look a document up* by
+  its own key, which is what makes reconciliation possible. It is not a database uniqueness guarantee
+  and the platform does not treat it as one: a field exists whether or not it is indexed uniquely, and
+  whether the Site enforces uniqueness under concurrent inserts cannot be established through the REST
+  surface the platform uses. A Site that needs the stronger guarantee must add a unique index as well,
+  and even then the platform keeps its own record as the authority for what it has attempted.
 - **Without that field,** an ambiguous create stays uncertain and is not retried automatically. The
   platform prefers a blocked operation to a duplicate invoice.
 - No claim is made that this field exists on any real Site: none has been inspected.

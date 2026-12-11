@@ -66,6 +66,18 @@ Nothing is probed at import, so importing the module cannot become a network cal
 provider. Supplying neither is not a way to skip the checks: the default provider is what a deployed
 process uses.
 
+## The customer registry
+
+Readiness covers the global integrations. It does not cover the customer registry, and that is a
+separate, fail-closed rule at composition time: a deployed worker refuses to start without a durable
+customer registry, instead of running on an implicit empty in-memory one whose service account could
+authorize nothing while the process looked healthy. Local and CI compositions may use the in-memory
+registry, and it is named as a development convenience.
+
+No durable registry exists in this repository yet (Gate A19). The `ClientRegistry` protocol is the
+extension point, and the service account's bindings are re-read from it on every privileged call, so a
+newly provisioned customer becomes available without a restart once a durable implementation exists.
+
 ## What a deployment still has to verify by hand
 
 The checks above are automated. These are not, and each is a release gate rather than a readiness
