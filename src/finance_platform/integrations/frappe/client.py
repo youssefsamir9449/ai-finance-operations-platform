@@ -223,7 +223,11 @@ class FrappeClient(HttpAdapter):
 
     def _authorize(self, operation: str | None) -> None:
         if operation is None:
-            return
+            raise UnsupportedOperation(
+                self.service,
+                "authorize operation",
+                "this client has no operation mapped to the requested route",
+            )
         self._authorizer.authorize(operation)
 
     def authorize_route(self, route: ResourceRoute) -> None:
@@ -370,11 +374,10 @@ class FrappeClient(HttpAdapter):
             path = f"/api/v2/document/{quote(doctype)}/{quote(name, safe='')}/method/submit"
             response = self.request("POST", path, json={}, operation=f"submit {doctype}")
         else:
-            document = self.get_document(doctype, name)
             response = self.request(
                 "POST",
                 "/api/method/frappe.client.submit",
-                json={"doc": document},
+                json={"doc": {"doctype": doctype, "name": name}},
                 operation=f"submit {doctype}",
             )
         body = json_body(response, service=self.service, operation="submit_document")
@@ -443,7 +446,13 @@ def _same_authority(left: OperationAuthorizer, right: OperationAuthorizer) -> bo
         getattr(right, "transport_base_url", "") or ""
     ):
         return False
-    for attribute in ("company", "customer_id"):
+    for attribute in (
+        "company",
+        "company_currency",
+        "legal_entity",
+        "customer_id",
+        "credential_ref",
+    ):
         left_value = getattr(left, attribute, None)
         right_value = getattr(right, attribute, None)
         if left_value != right_value:
