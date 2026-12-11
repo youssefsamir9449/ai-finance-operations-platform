@@ -9,6 +9,7 @@ workflows to still working through it.
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import httpx
@@ -965,3 +966,117 @@ def test_v1_direct_submit_foreign_company_stops_after_read_before_post():
         )
     assert [method for method, _ in fake.requests].count("GET") == 1
     assert [method for method, _ in fake.requests].count("POST") == 0
+
+
+# -- Frappe list projections must carry internal Company attribution ------
+@pytest.mark.parametrize(
+    ("fields", "outbound_fields", "typed_fields"),
+    [
+        (None, ["name", "company"], ["name"]),
+        (["name"], ["name", "company"], ["name"]),
+        (["name", "docstatus"], ["name", "docstatus", "company"], ["name", "docstatus"]),
+        (["name", "company"], ["name", "company"], ["name", "company"]),
+    ],
+    ids=["default-projection", "name-only", "name-and-lifecycle", "caller-requests-company"],
+)
+@pytest.mark.parametrize("typed", [True, False], ids=["typed", "direct"])
+def test_company_scoped_purchase_invoice_list_projects_company_without_changing_typed_shape(
+    fields, outbound_fields, typed
+):
+    fake = site()
+    fake.documents.update({
+        "PI-A": {
+            "name": "PI-A", "doctype": "Purchase Invoice",
+            "company": "Acme Trading LLC", "docstatus": 0,
+        },
+        "PI-B": {
+            "name": "PI-B", "doctype": "Purchase Invoice",
+            "company": "Beta Trading LLC", "docstatus": 0,
+        },
+    })
+    bound = client(fake, ScopedAuthorizer((READ,)))
+    if typed:
+        rows = bound.find_documents("Purchase Invoice", [], fields=fields)
+        expected_fields = typed_fields
+    else:
+        params = {"filters": "[]"}
+        if fields is not None:
+            params["fields"] = json.dumps(fields)
+        response = bound.request("GET", "/api/resource/Purchase Invoice", params=params)
+        rows = response.json()["data"]
+        expected_fields = outbound_fields
+
+    assert len(rows) == 1
+    assert rows[0]["name"] == "PI-A"
+    assert list(rows[0]) == expected_fields
+    assert json.loads(fake.query_requests[0]["fields"]) == outbound_fields
+    assert ["company", "=", "Acme Trading LLC"] in json.loads(fake.query_requests[0]["filters"])
+
+
+@pytest.mark.parametrize(
+    ("row", "reason"),
+    [
+        ({"name": "PI-1", "docstatus": 0}, "missing attribution"),
+        (
+            {"name": "PI-1", "docstatus": 0, "company": "Beta Trading LLC"},
+            "foreign attribution",
+        ),
+    ],
+    ids=["missing-company", "foreign-company"],
+)
+@pytest.mark.parametrize("typed", [True, False], ids=["typed", "direct"])
+def test_company_scoped_list_refuses_missing_or_foreign_site_attribution(row, reason, typed):
+    fake = site()
+    _override_json_response(fake, "GET", "/api/resource/Purchase Invoice", {"data": [row]})
+    bound = client(fake, ScopedAuthorizer((READ,)))
+    with pytest.raises(ErpRequestRefused):
+        if typed:
+            bound.find_documents("Purchase Invoice", [], fields=["name"])
+        else:
+            bound.request(
+                "GET",
+                "/api/resource/Purchase Invoice",
+                params={"filters": "[]", "fields": json.dumps(["name"])},
+            )
+    assert ["company", "=", "Acme Trading LLC"] in json.loads(fake.query_requests[0]["filters"])
+    assert json.loads(fake.query_requests[0]["fields"]) == ["name", "company"]
+
+
+@pytest.mark.parametrize("typed", [True, False], ids=["typed", "direct"])
+def test_company_scoped_empty_list_is_valid_and_keeps_safe_projection(typed):
+    fake = site()
+    bound = client(fake, ScopedAuthorizer((READ,)))
+    if typed:
+        rows = bound.find_documents("Purchase Invoice", [])
+    else:
+        response = bound.request(
+            "GET", "/api/resource/Purchase Invoice", params={"filters": "[]"}
+        )
+        rows = response.json()["data"]
+    assert rows == []
+    assert json.loads(fake.query_requests[0]["fields"]) == ["name", "company"]
+    assert ["company", "=", "Acme Trading LLC"] in json.loads(fake.query_requests[0]["filters"])
+
+
+def test_customer_list_boundary_refuses_a_malformed_company_list_envelope():
+    fake = site()
+    _override_json_response(fake, "GET", "/api/resource/Purchase Invoice", {"data": {"name": "PI-1"}})
+    with pytest.raises(Exception):
+        client(fake, ScopedAuthorizer((READ,))).request(
+            "GET", "/api/resource/Purchase Invoice", params={"filters": "[]"}
+        )
+    assert fake.query_requests
+    assert json.loads(fake.query_requests[0]["fields"]) == ["name", "company"]
+
+
+def test_create_rejects_mixed_case_docstatus_recursively_before_transport():
+    fake = site()
+    with pytest.raises(ErpRequestRefused, match="docstatus"):
+        client(fake, ScopedAuthorizer((WRITE,))).create_document(
+            "Purchase Invoice",
+            {
+                "company": "Acme Trading LLC",
+                "items": [{"item_code": "ITEM-1", "DoCStatus": 0}],
+            },
+        )
+    assert fake.requests == []
