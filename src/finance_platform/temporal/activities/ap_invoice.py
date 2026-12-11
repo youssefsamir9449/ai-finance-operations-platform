@@ -14,11 +14,12 @@ from temporalio import activity
 from temporalio.exceptions import ApplicationError
 
 from finance_platform.domain.approvals import (
-    ApprovalDecision,
-    ApprovalGate,
-    ApprovalState,
+    ApprovalCheck,
+    ApprovalError,
+    ApprovalService,
     ApprovalStatus,
 )
+from finance_platform.domain.canonical import ApprovalIdentity, build_snapshot, snapshot_hash
 from finance_platform.domain.evidence import EvidenceLog
 from finance_platform.domain.finance_processes.extraction import (
     ExtractionIncomplete,
@@ -27,10 +28,9 @@ from finance_platform.domain.finance_processes.extraction import (
 )
 from finance_platform.domain.finance_processes.ap_invoice import (
     AgentAnalysis,
-    Decision,
     APInvoiceRequest,
     ApprovalInfo,
-    ApprovalSignal,
+    DecisionReference,
     DocumentReceipt,
     DraftInfo,
     ExtractedDocument,
@@ -40,9 +40,13 @@ from finance_platform.domain.finance_processes.ap_invoice import (
     SupplierInvoicePayload,
     ValidationResult,
     ValidationSummary,
+    UnrepresentableDocument,
     approval_subject,
     draft_matches_approval,
-    erpnext_material_projection,
+    financial_projection_of_document,
+    first_projection_difference,
+    money_str,
+    unsupported_material_settings,
 )
 from finance_platform.domain.ids import idempotency_key, payload_hash
 from finance_platform.domain.integration_mappings import ClientRegistry, resolve_site
@@ -51,16 +55,18 @@ from finance_platform.domain.policies import (
     ValidationPolicy,
     validate_supplier_invoice,
 )
-from finance_platform.integrations.base import ExternalServiceError, TransientError, VerificationError
+from finance_platform.integrations.base import ExternalServiceError, VerificationError
 from finance_platform.integrations.erpnext.client import ErpNextClient
 from finance_platform.integrations.euron.client import AgentRun, EuronClient
 from finance_platform.logging import get_logger
-from finance_platform.security.context import ActorKind
+from finance_platform.security.context import ActorContext, AuthorizationError
+from finance_platform.security.gateway import GatewayRequest, IntegrationGateway
 from finance_platform.storage import ObjectStore
 
 log = get_logger("finance_platform.activities.ap_invoice")
 
 PURCHASE_INVOICE = "Purchase Invoice"
+SUBMIT_OPERATION = "erpnext.submit_document"
 
 
 class Extractor(Protocol):
@@ -75,8 +81,12 @@ class APInvoiceActivities:
     extractor: Extractor
     euron_factory: Callable[[str], tuple[EuronClient, str]]
     erpnext_factory: Callable[[SiteBindingInfo], ErpNextClient]
-    approvals: ApprovalGate
+    approvals: ApprovalService
     store: ObjectStore
+    #: The gateway and the service account's own context. Without both, posting is refused.
+    gateway: IntegrationGateway | None = None
+    service_account: ActorContext | None = None
+    service_account_id: str = "finance-platform-service-account"
     validation_context: Callable[[APInvoiceRequest], ValidationContext] = lambda _r: ValidationContext()
     policy: ValidationPolicy = field(default_factory=ValidationPolicy)
     _evidence: dict[str, EvidenceLog] = field(default_factory=dict)
@@ -270,84 +280,122 @@ class APInvoiceActivities:
             document_sha256=request.document.sha256,
         )
 
+    def _identity(
+        self, request: APInvoiceRequest, *, workflow_id: str, document_ref: str = ""
+    ) -> ApprovalIdentity:
+        """Tenant and process identity resolved from the request and the customer's own binding."""
+        binding = self._binding(request)
+        return ApprovalIdentity(
+            customer_id=request.customer_id,
+            site=binding.site,
+            legal_entity=request.legal_entity,
+            company=binding.company,
+            process_id=request.process_id,
+            workflow_id=workflow_id,
+            doctype=PURCHASE_INVOICE,
+            subject_ref=f"{request.supplier_ref}:{request.supplier_invoice_number}",
+            document_ref=document_ref,
+        )
+
     @activity.defn
     def request_approval(
-        self, request: APInvoiceRequest, payload: SupplierInvoicePayload
+        self, request: APInvoiceRequest, payload: SupplierInvoicePayload, workflow_id: str
     ) -> ApprovalInfo:
+        """Create the authorization envelope: one workflow, one process, one immutable payload."""
         state = self.approvals.request(
-            process_id=request.process_id,
-            customer_id=request.customer_id,
-            site=payload.site,
-            legal_entity=payload.legal_entity,
-            company=payload.company,
-            subject_ref=(
-                f"{PURCHASE_INVOICE}:{payload.supplier_ref}:"
-                f"{payload.supplier_invoice_number}"
-            ),
-            payload=approval_subject(payload, process_id=request.process_id),
+            identity=self._identity(request, workflow_id=workflow_id),
+            financial=payload.financial_projection(),
             requested_by=request.prepared_by,
+            amount=payload.grand_total,
             required_role=request.required_approver_role,
         )
         self._evidence_log(request).append(
             "approval_requested",
             source_system="platform",
-            source_ref=state.request.approval_id,
+            source_ref=state.approval_id,
             payload_hash=state.request.payload_hash,
+            detail={
+                "workflow_id": workflow_id,
+                "expires_at": state.request.expires_at.isoformat(),
+                "canonical_version": state.request.canonical_version,
+            },
         )
         return ApprovalInfo(
-            approval_id=state.request.approval_id,
+            approval_id=state.approval_id,
             payload_hash=state.request.payload_hash,
             status=state.status.value,
+            expires_at=state.request.expires_at.isoformat(),
         )
 
     @activity.defn
-    def confirm_approval(
-        self,
-        request: APInvoiceRequest,
-        payload: SupplierInvoicePayload,
-        decision: ApprovalSignal,
-    ) -> bool:
-        """Record the human decision and confirm it still matches this payload."""
-        state: ApprovalState | None = self.approvals.store.get(decision.approval_id)
-        if state is None:
-            raise VerificationError("approval record not found")
-        recorded = (
-            ApprovalDecision.APPROVED
-            if decision.decision is Decision.APPROVED
-            else ApprovalDecision.REJECTED
-        )
-        if state.status is ApprovalStatus.PENDING:
-            state = self.approvals.decide(
-                state,
-                decision=recorded,
-                approver_id=decision.approver_id,
-                approver_kind=ActorKind.HUMAN_APPROVER,
-                payload_hash_seen=decision.payload_hash,
-                comment=decision.comment,
-                acknowledged_warnings=decision.acknowledged_warnings,
-            )
-        elif state.record is not None and state.record.decision is not recorded:
-            # A conflicting second decision cannot rewrite what was recorded.
-            raise VerificationError("approval already carries a different decision")
+    def load_approval(
+        self, request: APInvoiceRequest, reference: DecisionReference, workflow_id: str
+    ) -> ApprovalCheck:
+        """Read the decision from the authoritative store and verify it belongs to this workflow.
 
+        The signal is only a pointer. Everything that matters is re-read here: the approval must
+        exist, belong to this customer, Site, legal entity, Company, process and workflow, and the
+        recorded decision must be the one the pointer names.
+        """
+        state = self.approvals.get(reference.approval_id)
+        if state is None:
+            return ApprovalCheck(
+                approval_id=reference.approval_id,
+                status="invalid",
+                decision=None,
+                payload_hash="",
+                detail="no such approval in the authoritative store",
+            )
+        mismatched = state.request.identity.differs_from(
+            self._identity(request, workflow_id=workflow_id)
+        )
+        if mismatched:
+            return ApprovalCheck(
+                approval_id=reference.approval_id,
+                status="invalid",
+                decision=None,
+                payload_hash=state.request.payload_hash,
+                detail="the approval belongs to a different " + ", ".join(mismatched),
+            )
+        record = state.record
+        if record is None:
+            return ApprovalCheck(
+                approval_id=reference.approval_id,
+                status=state.status.value,
+                decision=None,
+                payload_hash=state.request.payload_hash,
+                detail="no decision has been recorded for this approval",
+            )
+        if record.decision_ref != reference.decision_ref:
+            return ApprovalCheck(
+                approval_id=reference.approval_id,
+                status="invalid",
+                decision=record.decision.value,
+                payload_hash=state.request.payload_hash,
+                detail="the signal does not match the recorded decision",
+            )
+        if record.decision.value != reference.decision.value:
+            return ApprovalCheck(
+                approval_id=reference.approval_id,
+                status="invalid",
+                decision=record.decision.value,
+                payload_hash=state.request.payload_hash,
+                detail="the signal names a different decision than the one recorded",
+            )
         self._evidence_log(request).append(
-            "approval_recorded",
+            "approval_loaded",
             source_system="platform",
-            source_ref=state.request.approval_id,
+            source_ref=state.approval_id,
             payload_hash=state.request.payload_hash,
-            detail={"approver": decision.approver_id, "decision": recorded.value},
+            detail={"status": state.status.value, "decision": record.decision.value},
         )
-        if recorded is ApprovalDecision.REJECTED:
-            return False
-        self.approvals.verify_for_submission(
-            state,
-            approval_subject(payload, process_id=request.process_id),
-            process_id=request.process_id,
-            customer_id=request.customer_id,
-            site=payload.site,
-            legal_entity=payload.legal_entity,
+        return ApprovalCheck(
+            approval_id=reference.approval_id,
+            status=state.status.value,
+            decision=record.decision.value,
+            payload_hash=state.request.payload_hash,
+            detail=state.detail,
         )
-        return state.status is ApprovalStatus.APPROVED
 
     @activity.defn
     def create_draft(
@@ -380,40 +428,98 @@ class APInvoiceActivities:
         )
 
     @activity.defn
-    def draft_payload_hash(
-        self, request: APInvoiceRequest, payload: SupplierInvoicePayload, document_name: str
-    ) -> str:
-        """Hash the material fields ERPNext actually stored, in the approved payload's shape."""
-        document = self._erpnext(request).get_document(PURCHASE_INVOICE, document_name)
-        return payload_hash(erpnext_material_projection(document))
-
-    @activity.defn
     def verify_draft_matches_approval(
-        self, request: APInvoiceRequest, payload: SupplierInvoicePayload, document_name: str
+        self, request: APInvoiceRequest, approval_id: str, document_name: str, workflow_id: str
     ) -> str:
-        """Return 'matches' or the first material difference found on the stored draft."""
+        """Compare the stored draft against the approved canonical snapshot, in both directions."""
+        state = self.approvals.get(approval_id)
+        if state is None:
+            raise VerificationError("approval record not found")
+        mismatched = state.request.identity.differs_from(
+            self._identity(request, workflow_id=workflow_id)
+        )
+        if mismatched:
+            return "the approval belongs to a different " + ", ".join(mismatched)
         document = self._erpnext(request).get_document(PURCHASE_INVOICE, document_name)
-        ok, detail = draft_matches_approval(payload, document)
+        unsupported = unsupported_material_settings(document)
+        if unsupported:
+            return (
+                "the document carries an accounting setting the platform cannot verify: "
+                + unsupported[0]
+            )
+        actual = financial_projection_of_document(document)
+        if snapshot_hash(build_snapshot(state.request.identity, actual)) != state.request.payload_hash:
+            return first_projection_difference(
+                state.request.snapshot.get("financial", {}), actual
+            ) or "the document does not reproduce the approved snapshot"
         self._evidence_log(request).append(
             "draft_compared",
             source_system="erpnext",
             source_ref=document_name,
-            payload_hash=payload_hash(document),
-            detail={"match": ok, "detail": detail},
+            payload_hash=payload_hash(actual),
+            detail={"match": True},
         )
-        return "matches" if ok else detail
+        return "matches"
 
     @activity.defn
     def submit_document(
-        self, request: APInvoiceRequest, payload: SupplierInvoicePayload, document_name: str
+        self, request: APInvoiceRequest, approval_id: str, document_name: str, workflow_id: str
     ) -> SubmitOutcome:
-        """Submit, then establish what actually happened by reading the document back.
+        """Authorize and submit. The approval is revalidated here, not trusted from the workflow.
 
-        A lost response is not a failure and not a success: the document is the evidence. A draft
-        that still matches the approved snapshot may be retried under the same business identity;
-        anything else stops for a human.
+        A correct workflow order is no protection if this activity can be reached another way, so the
+        checks live at the boundary: ownership, tenant, process, document identity, canonical payload,
+        lifecycle state, authenticated human decision, consumption and the service account's scope.
         """
+        state = self.approvals.get(approval_id)
+        if state is None:
+            raise VerificationError("approval record not found")
+        identity = self._identity(request, workflow_id=workflow_id)
+        operation_id = idempotency_key(
+            "posting",
+            request.customer_id,
+            request.process_id,
+            approval_id,
+            PURCHASE_INVOICE,
+            document_name,
+            state.request.payload_hash,
+        )
+        self._authorize_posting(request)
         client = self._erpnext(request)
+        document = client.get_document(PURCHASE_INVOICE, document_name)
+
+        unsupported = unsupported_material_settings(document)
+        if unsupported:
+            raise ApplicationError(
+                "refusing to submit a document the platform cannot verify: " + unsupported[0],
+                type="UnrepresentableDocument",
+                non_retryable=True,
+            )
+        try:
+            self.approvals.check_for_submission(
+                approval_id,
+                identity=identity,
+                financial=financial_projection_of_document(document),
+                operation_id=operation_id,
+            )
+            self.approvals.claim_posting(
+                approval_id,
+                operation_id=operation_id,
+                document_ref=document_name,
+                service_account_id=self.service_account_id,
+            )
+        except ApprovalError as exc:
+            self._evidence_log(request).append(
+                "submission_refused",
+                source_system="platform",
+                source_ref=approval_id,
+                payload_hash=state.request.payload_hash,
+                detail={"reason": type(exc).__name__, "detail": str(exc)},
+            )
+            raise ApplicationError(
+                str(exc), type=type(exc).__name__, non_retryable=True
+            ) from exc
+
         transport_error: str | None = None
         try:
             client.submit_document(PURCHASE_INVOICE, document_name)
@@ -431,7 +537,10 @@ class APInvoiceActivities:
                 docstatus=-1,
                 detail=f"submit unconfirmed and read-back failed: {exc}",
             )
-            self._record_submit(request, document_name, outcome)
+            self._finalize(
+                request, approval_id, operation_id, ApprovalStatus.OUTCOME_UNKNOWN, outcome
+            )
+            self._record_submit(request, approval_id, operation_id, document_name, outcome, document)
             return outcome
 
         docstatus = int(document.get("docstatus", 0))
@@ -439,7 +548,9 @@ class APInvoiceActivities:
             status = "already_submitted" if transport_error else "submitted"
             detail = "response lost; document is submitted" if transport_error else "submitted"
         elif docstatus == 0:
-            ok, why = draft_matches_approval(payload, document)
+            ok, why = draft_matches_approval(
+                self.build_payload(request), document, process_id=request.process_id
+            )
             status = "still_draft" if ok else "ambiguous"
             detail = (
                 "submit did not take effect; draft still matches the approved snapshot"
@@ -458,18 +569,97 @@ class APInvoiceActivities:
             docstatus=docstatus,
             detail=detail,
         )
-        self._record_submit(request, document_name, outcome)
+        if status in ("submitted", "already_submitted"):
+            self._finalize(request, approval_id, operation_id, ApprovalStatus.POSTED, outcome)
+        elif status == "cancelled":
+            self._finalize(request, approval_id, operation_id, ApprovalStatus.FAILED, outcome)
+        elif status == "ambiguous":
+            self._finalize(
+                request, approval_id, operation_id, ApprovalStatus.OUTCOME_UNKNOWN, outcome
+            )
+        # still_draft: the claim stays with this operation, so the controlled retry is the same
+        # business attempt and cannot authorize a different document.
+        self._record_submit(request, approval_id, operation_id, document_name, outcome, document)
         return outcome
 
-    def _record_submit(
-        self, request: APInvoiceRequest, document_name: str, outcome: SubmitOutcome
+    def _authorize_posting(self, request: APInvoiceRequest) -> None:
+        """The executing service account must hold the submit operation for this exact Site."""
+        if self.gateway is None or self.service_account is None:
+            raise ApplicationError(
+                "no integration gateway is configured; posting is refused",
+                type="ScopeViolation",
+                non_retryable=True,
+            )
+        binding = self._binding(request)
+        try:
+            self.gateway.authorize(
+                GatewayRequest(
+                    actor=self.service_account,
+                    customer_id=request.customer_id,
+                    legal_entity=request.legal_entity,
+                    site=binding.site,
+                    run_id=self._posting_run_id(request),
+                    operation=SUBMIT_OPERATION,
+                    credential_ref=binding.secret_path,
+                )
+            )
+        except AuthorizationError as exc:
+            raise ApplicationError(
+                f"the service account may not submit here: {exc}",
+                type="ScopeViolation",
+                non_retryable=True,
+            ) from exc
+
+    def _posting_run_id(self, request: APInvoiceRequest) -> str:
+        return idempotency_key("posting-scope", request.customer_id, request.process_id)
+
+    def _finalize(
+        self,
+        request: APInvoiceRequest,
+        approval_id: str,
+        operation_id: str,
+        status: ApprovalStatus,
+        outcome: SubmitOutcome,
     ) -> None:
+        try:
+            self.approvals.finalize(
+                approval_id,
+                operation_id=operation_id,
+                status=status,
+                detail=f"{outcome.status}: {outcome.detail}",
+            )
+        except ApprovalError as exc:  # pragma: no cover - defensive
+            log.warning("approval finalize failed", extra={"approval_id": approval_id, "error": str(exc)})
+
+    def _record_submit(
+        self,
+        request: APInvoiceRequest,
+        approval_id: str,
+        operation_id: str,
+        document_name: str,
+        outcome: SubmitOutcome,
+        document: Mapping[str, Any],
+    ) -> None:
+        """Evidence for the attempt: which authorization, which operation, what the read-back said."""
+        state = self.approvals.get(approval_id)
         self._evidence_log(request).append(
             "submit_attempted",
             source_system="erpnext",
             source_ref=document_name,
             payload_hash=payload_hash(outcome.model_dump()),
-            detail={"status": outcome.status, "docstatus": outcome.docstatus},
+            detail={
+                "approval_id": approval_id,
+                "canonical_version": state.request.canonical_version if state else "",
+                "approved_payload_hash": state.request.payload_hash if state else "",
+                "operation_id": operation_id,
+                "service_account": self.service_account_id,
+                "status": outcome.status,
+                "docstatus": outcome.docstatus,
+                "read_back_grand_total": money_str(document.get("grand_total", 0))
+                if document
+                else "",
+                "detail": outcome.detail,
+            },
         )
 
     @activity.defn
@@ -510,14 +700,27 @@ class APInvoiceActivities:
         request: APInvoiceRequest,
         payload: SupplierInvoicePayload,
         verification: PostingVerification,
+        approval_id: str = "",
     ) -> str:
         chain = self._evidence_log(request)
+        state = self.approvals.get(approval_id) if approval_id else None
         chain.append(
             "process_completed",
             source_system="platform",
             source_ref=verification.document_name,
             payload_hash=payload_hash(approval_subject(payload, process_id=request.process_id)),
-            detail={"verified": verification.verified, "site": payload.site},
+            detail={
+                "verified": verification.verified,
+                "site": payload.site,
+                "approval_id": approval_id,
+                "approved_payload_hash": state.request.payload_hash if state else "",
+                "approval_status": state.status.value if state else "",
+                "approver": state.record.approver_id if state and state.record else "",
+                "operation_id": state.claim.operation_id if state and state.claim else "",
+                "docstatus": verification.docstatus,
+                "gl_entries": verification.gl_entry_count,
+                "detail": verification.detail,
+            },
         )
         chain.verify()
         return chain.root_hash

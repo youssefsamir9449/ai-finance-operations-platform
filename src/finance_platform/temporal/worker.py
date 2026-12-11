@@ -15,7 +15,7 @@ from temporalio.contrib.pydantic import pydantic_data_converter
 from temporalio.worker import Worker
 
 from finance_platform.config import ConfigurationError, Settings, load_settings
-from finance_platform.domain.approvals import ApprovalGate
+from finance_platform.domain.approvals import ApprovalService, InMemoryApprovalStore
 from finance_platform.domain.integration_mappings import InMemoryClientRegistry
 from finance_platform.integrations.base import RetryPolicy
 from finance_platform.integrations.erpnext.client import ErpNextClient
@@ -103,9 +103,23 @@ def build_activities(
         extractor=extractor or _unconfigured_extractor(),
         euron_factory=euron_for,
         erpnext_factory=erpnext_for,
-        approvals=ApprovalGate(),
+        approvals=build_approval_service(),
         store=store or UnconfiguredStore(),
     )
+
+
+def build_approval_service() -> ApprovalService:
+    """Approval persistence and identity for a deployed worker.
+
+    Two things are deliberately not satisfied here. There is no durable approval store: the
+    in-memory store loses every approval on restart and coordinates nothing across processes, so a
+    deployment must not post on it. And there is no identity provider, so the default verifier
+    refuses every assertion. Both failures are fail-closed: with this composition an approval cannot
+    be recorded and a submission cannot be authorized, which is the correct state until the durable
+    store and the approval surface exist. Tests compose their own service with an explicit test
+    verifier.
+    """
+    return ApprovalService(store=InMemoryApprovalStore())
 
 
 def _unconfigured_extractor() -> Callable[..., object]:
@@ -135,9 +149,10 @@ async def main() -> None:
             activities.validate_rules,
             activities.build_payload,
             activities.request_approval,
-            activities.confirm_approval,
+            activities.load_approval,
+            activities.normalise_invoice,
+            activities.verify_draft_matches_approval,
             activities.create_draft,
-            activities.draft_payload_hash,
             activities.submit_document,
             activities.verify_posting,
             activities.record_evidence,
