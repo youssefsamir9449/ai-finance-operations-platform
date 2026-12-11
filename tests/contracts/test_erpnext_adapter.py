@@ -1,0 +1,209 @@
+from decimal import Decimal
+
+import httpx
+import pytest
+
+from finance_platform.domain.finance_processes.ap_invoice import (
+    InvoiceLine,
+    SupplierInvoicePayload,
+)
+from finance_platform.integrations.base import (
+    AuthenticationError,
+    NotFoundError,
+    TransientError,
+    VerificationError,
+)
+from finance_platform.integrations.erpnext.client import ErpNextClient
+from tests.fakes import FakeErpNextSite
+
+
+def payload() -> SupplierInvoicePayload:
+    return SupplierInvoicePayload(
+        customer_id="cust-a",
+        legal_entity="ATL",
+        company="Acme Trading LLC",
+        site="acme.frappe.test",
+        supplier_ref="SUP-1",
+        supplier_invoice_number="INV-1",
+        invoice_date=__import__("datetime").date(2026, 12, 1),
+        currency="USD",
+        lines=(
+            InvoiceLine(
+                description="Consulting hours",
+                quantity=Decimal("10"),
+                unit_price=Decimal("10.00"),
+                net_amount=Decimal("100.00"),
+                tax_rate=Decimal("14"),
+                tax_amount=Decimal("14.00"),
+                expense_account="Expenses - ATL",
+            ),
+        ),
+        net_total=Decimal("100.00"),
+        tax_total=Decimal("14.00"),
+        grand_total=Decimal("114.00"),
+        document_sha256="a" * 64,
+    )
+
+
+def client(site: FakeErpNextSite, *, timeout: float = 5.0) -> ErpNextClient:
+    return ErpNextClient(
+        "https://erp.example.test",
+        api_key="key",
+        api_secret="secret",
+        timeout=timeout,
+        client=site.client(),
+        sleep=lambda _s: None,
+    )
+
+
+def test_auth_header_is_a_frappe_token():
+    captured = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["auth"] = request.headers.get("authorization")
+        captured["correlation"] = request.headers.get("x-correlation-id")
+        return httpx.Response(200, json={"data": {"name": "PI-1", "docstatus": 0}})
+
+    erp = ErpNextClient(
+        "https://erp.example.test",
+        api_key="key",
+        api_secret="secret",
+        client=httpx.Client(
+            base_url="https://erp.example.test", transport=httpx.MockTransport(handler)
+        ),
+    )
+    erp.get_document("Purchase Invoice", "PI-1")
+    assert captured["auth"] == "token key:secret"
+
+
+def test_missing_document_raises_not_found():
+    site = FakeErpNextSite()
+    with pytest.raises(NotFoundError):
+        client(site).get_document("Purchase Invoice", "PI-404")
+
+
+def test_draft_creation_is_idempotent_by_business_identity():
+    site = FakeErpNextSite()
+    erp = client(site)
+    document = payload().to_erpnext_document()
+    filters = [["bill_no", "=", "INV-1"], ["supplier", "=", "SUP-1"], ["company", "=", "Acme Trading LLC"]]
+
+    first = erp.ensure_draft("Purchase Invoice", document, match_filters=filters)
+    second = erp.ensure_draft("Purchase Invoice", document, match_filters=filters)
+
+    assert first.created is True
+    assert second.created is False
+    assert first.document["name"] == second.document["name"]
+    assert len(site.documents) == 1
+
+
+def test_submit_then_verify_posting():
+    site = FakeErpNextSite()
+    erp = client(site)
+    draft = erp.ensure_draft(
+        "Purchase Invoice", payload().to_erpnext_document(), match_filters=[]
+    )
+    erp.submit_document("Purchase Invoice", draft.document["name"])
+    verification = erp.verify_posted("Purchase Invoice", draft.document["name"], payload())
+    assert verification.verified is True
+    assert verification.docstatus == 1
+    assert verification.gl_entry_count == 2
+
+
+def test_submitted_document_without_gl_entries_is_not_posted():
+    site = FakeErpNextSite(skip_gl_entries=True)
+    erp = client(site)
+    draft = erp.ensure_draft(
+        "Purchase Invoice", payload().to_erpnext_document(), match_filters=[]
+    )
+    erp.submit_document("Purchase Invoice", draft.document["name"])
+    verification = erp.verify_posted("Purchase Invoice", draft.document["name"], payload())
+    assert verification.verified is False
+    assert "no GL entries" in verification.detail
+    with pytest.raises(VerificationError):
+        erp.require_posted("Purchase Invoice", draft.document["name"], payload())
+
+
+def test_amount_mismatch_after_submit_is_not_verified():
+    site = FakeErpNextSite()
+    erp = client(site)
+    draft = erp.ensure_draft(
+        "Purchase Invoice", payload().to_erpnext_document(), match_filters=[]
+    )
+    erp.submit_document("Purchase Invoice", draft.document["name"])
+    site.documents[draft.document["name"]]["grand_total"] = 999.0
+    verification = erp.verify_posted("Purchase Invoice", draft.document["name"], payload())
+    assert verification.verified is False
+    assert "grand_total" in verification.detail
+
+
+def test_submit_is_not_retried_on_server_error():
+    site = FakeErpNextSite(submit_fails=True)
+    erp = client(site)
+    draft = erp.ensure_draft(
+        "Purchase Invoice", payload().to_erpnext_document(), match_filters=[]
+    )
+    with pytest.raises(TransientError):
+        erp.submit_document("Purchase Invoice", draft.document["name"])
+    submits = [r for r in site.requests if r[0] == "POST" and "frappe.client.submit" in r[1]]
+    assert len(submits) == 1
+
+
+def test_auth_failure_is_not_retried():
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(401, json={"exc_type": "AuthenticationError"})
+
+    erp = ErpNextClient(
+        "https://erp.example.test",
+        api_key="key",
+        api_secret="secret",
+        client=httpx.Client(
+            base_url="https://erp.example.test", transport=httpx.MockTransport(handler)
+        ),
+        sleep=lambda _s: None,
+    )
+    with pytest.raises(AuthenticationError):
+        erp.get_document("Purchase Invoice", "PI-1")
+    assert len(calls) == 1
+
+
+def test_transient_read_is_retried():
+    attempts = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            return httpx.Response(503, text="unavailable")
+        return httpx.Response(200, json={"data": {"name": "PI-1", "docstatus": 0}})
+
+    erp = ErpNextClient(
+        "https://erp.example.test",
+        api_key="key",
+        api_secret="secret",
+        client=httpx.Client(
+            base_url="https://erp.example.test", transport=httpx.MockTransport(handler)
+        ),
+        sleep=lambda _s: None,
+    )
+    assert erp.get_document("Purchase Invoice", "PI-1")["name"] == "PI-1"
+    assert attempts["n"] == 2
+
+
+def test_timeout_is_reported_as_transient():
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("timed out", request=request)
+
+    erp = ErpNextClient(
+        "https://erp.example.test",
+        api_key="key",
+        api_secret="secret",
+        client=httpx.Client(
+            base_url="https://erp.example.test", transport=httpx.MockTransport(handler)
+        ),
+        sleep=lambda _s: None,
+    )
+    with pytest.raises(TransientError):
+        erp.get_document("Purchase Invoice", "PI-1")

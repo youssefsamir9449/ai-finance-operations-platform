@@ -1,0 +1,185 @@
+"""Test doubles.
+
+The ERPNext fake is an in-memory Site that speaks the same HTTP shapes the adapter sends, so the
+adapter code itself is exercised rather than bypassed.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from decimal import Decimal
+from typing import Any
+from urllib.parse import unquote
+
+import httpx
+
+from finance_platform.domain.finance_processes.ap_invoice import (
+    AgentAnalysis,
+    ExtractedDocument,
+)
+from finance_platform.integrations.euron.client import AgentRun
+
+
+class FakeExtractor:
+    def __init__(self, text: str = "Invoice INV-1 total 120.00 USD") -> None:
+        self.text = text
+        self.calls: list[str] = []
+
+    def convert(self, data: bytes, *, filename: str) -> ExtractedDocument:
+        import hashlib
+
+        self.calls.append(filename)
+        return ExtractedDocument(
+            source_sha256=hashlib.sha256(data).hexdigest(),
+            filename=filename,
+            text=self.text,
+            page_count=1,
+            engine="docling",
+            engine_version="test",
+        )
+
+
+class FakeEuron:
+    """Returns a fixed structured analysis. No network."""
+
+    def __init__(self, output: dict[str, Any] | None = None, status: str = "completed") -> None:
+        self.output = output or {
+            "narrative": "Two lines, tax consistent, no anomalies found.",
+            "findings": [{"kind": "note", "detail": "supplier invoice layout is standard"}],
+            "open_questions": [],
+        }
+        self.status = status
+        self.calls: list[dict[str, Any]] = []
+
+    def start_agent_run(
+        self,
+        agent_id: str,
+        *,
+        task: str,
+        idempotency_key: str,
+        input_payload: dict[str, Any] | None = None,
+        wait_seconds: int = 0,
+    ) -> AgentRun:
+        self.calls.append(
+            {
+                "agent_id": agent_id,
+                "task": task,
+                "idempotency_key": idempotency_key,
+                "input": input_payload,
+            }
+        )
+        return AgentRun(run_id=f"run-{len(self.calls)}", status=self.status, output=self.output)
+
+
+@dataclass
+class FakeErpNextSite:
+    """A stateful in-memory ERPNext Site behind an httpx transport."""
+
+    company: str = "Acme Trading LLC"
+    currency: str = "USD"
+    documents: dict[str, dict[str, Any]] = field(default_factory=dict)
+    gl_entries: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    requests: list[tuple[str, str]] = field(default_factory=list)
+    submit_fails: bool = False
+    skip_gl_entries: bool = False
+    _counter: int = 0
+
+    def client(self) -> httpx.Client:
+        return httpx.Client(
+            base_url="https://erp.example.test",
+            transport=httpx.MockTransport(self.handle),
+            timeout=5.0,
+        )
+
+    # -- routing ---------------------------------------------------------
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        path = unquote(request.url.path)
+        method = request.method
+        self.requests.append((method, path))
+        body = json.loads(request.content or b"{}") if request.content else {}
+
+        if path == "/api/resource/Purchase Invoice" and method == "POST":
+            return self._create(body)
+        if path.startswith("/api/resource/Purchase Invoice/"):
+            name = path.rsplit("/", 1)[-1]
+            if name not in self.documents:
+                return httpx.Response(404, json={"exc_type": "DoesNotExistError"})
+            return httpx.Response(200, json={"data": self.documents[name]})
+        if path == "/api/resource/Purchase Invoice" and method == "GET":
+            filters = json.loads(request.url.params.get("filters", "[]"))
+            rows = [
+                {"name": name, "docstatus": doc.get("docstatus", 0), **doc}
+                for name, doc in self.documents.items()
+                if self._matches(doc, filters)
+            ]
+            return httpx.Response(200, json={"data": rows})
+        if path == "/api/resource/GL Entry":
+            filters = json.loads(request.url.params.get("filters", "[]"))
+            voucher = ""
+            for _field_, _op, value in filters:
+                if _field_ == "voucher_no":
+                    voucher = value
+            return httpx.Response(200, json={"data": self.gl_entries.get(voucher, [])})
+        if path == "/api/method/frappe.client.submit":
+            if self.submit_fails:
+                return httpx.Response(500, json={"exc_type": "TimeoutError"})
+            doc = body.get("doc", {})
+            name = doc.get("name")
+            if name not in self.documents:
+                return httpx.Response(404, json={"exc_type": "DoesNotExistError"})
+            self.documents[name]["docstatus"] = 1
+            if not self.skip_gl_entries:
+                total = Decimal(str(self.documents[name].get("grand_total", "0")))
+                self.gl_entries[name] = [
+                    {
+                        "name": f"GLE-{name}-1",
+                        "account": "Creditors - ATL",
+                        "credit": float(total),
+                        "debit": 0.0,
+                        "is_cancelled": 0,
+                    },
+                    {
+                        "name": f"GLE-{name}-2",
+                        "account": "Expenses - ATL",
+                        "credit": 0.0,
+                        "debit": float(total),
+                        "is_cancelled": 0,
+                    },
+                ]
+            return httpx.Response(200, json={"message": self.documents[name]})
+        return httpx.Response(404, json={"exc_type": "NotFound", "path": path})
+
+    def _create(self, body: dict[str, Any]) -> httpx.Response:
+        self._counter += 1
+        name = f"PI-{self._counter:04d}"
+        document = dict(body)
+        document["name"] = name
+        document["docstatus"] = 0
+        document.setdefault("company", self.company)
+        document.setdefault("currency", self.currency)
+        document["grand_total"] = _total(document)
+        self.documents[name] = document
+        return httpx.Response(200, json={"data": document})
+
+    @staticmethod
+    def _matches(document: dict[str, Any], filters: list[list[Any]]) -> bool:
+        for _field_, _op, value in filters:
+            if str(document.get(_field_)) != str(value):
+                return False
+        return True
+
+
+def _total(document: dict[str, Any]) -> float:
+    net = Decimal("0")
+    for row in document.get("items", []):
+        net += Decimal(str(row.get("amount", "0")))
+    tax = Decimal("0")
+    for row in document.get("taxes", []) or []:
+        if str(row.get("charge_type")) == "On Net Total":
+            tax += net * Decimal(str(row.get("rate", "0"))) / Decimal("100")
+    return float(net + tax)
+
+
+def fixed_analysis() -> AgentAnalysis:
+    return AgentAnalysis(narrative="ok", findings=(), open_questions=(), run_id="run-1")
