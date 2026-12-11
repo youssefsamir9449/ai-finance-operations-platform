@@ -92,6 +92,47 @@ class ApprovalRejected(ApprovalError):
     """The approval exists and carries a rejection."""
 
 
+class ApprovalContextConflict(ApprovalError):
+    """A retry for the same transaction carried a different authorization context.
+
+    The transaction is the same, but who asked, for how much, under which role and policy is not.
+    Reusing the earlier approval would let a new request inherit an authorization that was granted
+    for something else, so the conflict is explicit and a new generation has to be asked for.
+    """
+
+
+@dataclass(frozen=True)
+class AuthorizationContext:
+    """The immutable request-side facts that make an authorization what it is.
+
+    Separate from the logical transaction identity: two requests can describe the same transaction
+    while asking for different authorization, and that difference must not be swallowed.
+    """
+
+    requested_by: str
+    amount: str
+    required_role: str | None = None
+    policy: Mapping[str, Any] = field(default_factory=dict)
+    metadata: Mapping[str, Any] = field(default_factory=dict)
+
+    def as_mapping(self) -> dict[str, Any]:
+        return {
+            "requested_by": self.requested_by,
+            "amount": self.amount,
+            "required_role": self.required_role or "",
+            "policy": dict(self.policy),
+            "metadata": dict(self.metadata),
+        }
+
+    def fingerprint(self) -> str:
+        return payload_hash(self.as_mapping())
+
+    def differs_from(self, other: "AuthorizationContext") -> tuple[str, ...]:
+        mine = self.as_mapping()
+        theirs = other.as_mapping()
+        return tuple(sorted(key for key in mine if mine[key] != theirs.get(key)))
+
+
 # -- lifecycle ----------------------------------------------------------------------------------
 class ApprovalDecision(str, Enum):
     APPROVED = "approved"
@@ -162,6 +203,13 @@ class ApprovalRequest:
     policy: Mapping[str, Any]
     created_at: datetime
     expires_at: datetime
+    #: The authorization request context, and its fingerprint, compared on every retry.
+    authorization: AuthorizationContext = field(
+        default_factory=lambda: AuthorizationContext(requested_by="", amount="0")
+    )
+    context_hash: str = ""
+    #: 0 for the first approval of a logical transaction; raised only deliberately.
+    generation: int = 0
 
     @property
     def customer_id(self) -> str:
@@ -255,6 +303,8 @@ class ApprovalStore(Protocol):
 
     def create(self, state: ApprovalState) -> ApprovalState: ...
 
+    def create_or_get(self, state: ApprovalState) -> tuple[ApprovalState, bool]: ...
+
     def get(self, approval_id: str) -> ApprovalState | None: ...
 
     def compare_and_set(
@@ -289,6 +339,20 @@ class InMemoryApprovalStore:
                 raise InvalidApproval(f"approval {state.approval_id} already exists")
             self._states[state.approval_id] = state
             return state
+
+    def create_or_get(self, state: ApprovalState) -> tuple[ApprovalState, bool]:
+        """Atomically create the approval, or return the one that already exists.
+
+        Within this process the lock is the atomicity. A durable store must implement the same
+        create-or-get on a uniqueness constraint over the approval id; until it exists, Gate A12
+        stays open.
+        """
+        with self._lock:
+            existing = self._states.get(state.approval_id)
+            if existing is not None:
+                return existing, False
+            self._states[state.approval_id] = state
+            return state, True
 
     def get(self, approval_id: str) -> ApprovalState | None:
         with self._lock:
@@ -346,47 +410,118 @@ class ApprovalService:
         required_role: str | None = None,
         policy: Mapping[str, Any] | None = None,
         ttl: timedelta | None = None,
+        generation: int = 0,
+        metadata: Mapping[str, Any] | None = None,
     ) -> ApprovalState:
+        """Create the approval for one logical transaction, or return the one that already covers it.
+
+        Logical transaction identity decides *which* approval this is. The authorization context
+        decides *what it authorizes*, and a retry that changes it is a conflict rather than a
+        reason to hand back the earlier approval: the same transaction must not quietly inherit a
+        decision taken for a different preparer, amount, role or policy.
+        """
         self._require_identity(identity)
         if not requested_by:
             raise InvalidApproval("an approval requires a named preparer")
+        if generation < 0:
+            raise InvalidApproval("an approval generation cannot be negative")
         snapshot = build_snapshot(identity, financial)
         now = self.clock()
         payload_hash_value = snapshot_hash(snapshot)
+        context = AuthorizationContext(
+            requested_by=requested_by,
+            amount=_money(amount if amount is not None else _grand_total(financial)),
+            required_role=required_role,
+            policy=dict(policy or {}),
+            metadata=dict(metadata or {}),
+        )
         # A retry of the same logical request must return the same approval, not mint a second one.
-        approval_id = "apr-" + payload_hash(
+        base_id = "apr-" + payload_hash(
             {"identity": identity.as_mapping(), "payload_hash": payload_hash_value}
         )[:32]
+        approval_id = base_id if generation == 0 else f"{base_id}-g{generation}"
+
         existing = self.store.get(approval_id)
         if existing is not None:
-            if existing.request.payload_hash != payload_hash_value:
-                raise InvalidApproval(
-                    "this approval id already covers a different payload"
-                )
+            self._require_same_context(existing, context, payload_hash_value)
             return existing
+
         request = ApprovalRequest(
             approval_id=approval_id,
             identity=identity,
             payload_hash=payload_hash_value,
             snapshot=snapshot,
             canonical_version=CANONICAL_VERSION,
-            amount=_money(amount if amount is not None else _grand_total(financial)),
-            requested_by=requested_by,
-            required_role=required_role,
-            policy=dict(policy or {}),
+            amount=context.amount,
+            requested_by=context.requested_by,
+            required_role=context.required_role,
+            policy=dict(context.policy),
             created_at=now,
             expires_at=now + (ttl or self.default_ttl),
+            authorization=context,
+            context_hash=context.fingerprint(),
+            generation=generation,
         )
-        try:
-            return self.store.create(
-                ApprovalState(request=request, status=ApprovalStatus.PENDING)
+        if generation:
+            self._supersede_earlier_generations(base_id, generation, by_approval_id=approval_id)
+        # Creation is atomic: two concurrent requests for the same logical approval cannot both win.
+        stored, created = self.store.create_or_get(
+            ApprovalState(request=request, status=ApprovalStatus.PENDING)
+        )
+        if not created:
+            self._require_same_context(stored, context, payload_hash_value)
+        return stored
+
+    def _require_same_context(
+        self,
+        existing: ApprovalState,
+        context: AuthorizationContext,
+        payload_hash_value: str,
+    ) -> None:
+        """Refuse a retry whose authorization context is not the one that was created."""
+        found = existing.request
+        mismatched: list[str] = []
+        if found.payload_hash != payload_hash_value:
+            mismatched.append("payload_hash")
+        if found.canonical_version != CANONICAL_VERSION:
+            mismatched.append("canonical_version")
+        if found.context_hash != context.fingerprint():
+            stored = found.authorization
+            mismatched.extend(stored.differs_from(context) or ("authorization_context",))
+        if mismatched:
+            raise ApprovalContextConflict(
+                f"approval {found.approval_id} already exists for this transaction with a "
+                "different authorization context: "
+                + ", ".join(sorted(set(mismatched)))
+                + "; a new generation must be requested deliberately"
             )
-        except InvalidApproval:
-            # Another worker created the same logical approval first; that is the answer.
-            existing = self.store.get(approval_id)
-            if existing is None or existing.request.payload_hash != payload_hash_value:
-                raise
-            return existing
+
+    def _supersede_earlier_generations(
+        self, base_id: str, generation: int, *, by_approval_id: str
+    ) -> None:
+        """A deliberate new generation replaces any earlier active approval for the transaction."""
+        for earlier in range(generation):
+            earlier_id = base_id if earlier == 0 else f"{base_id}-g{earlier}"
+            state = self.store.get(earlier_id)
+            if state is None:
+                continue
+            if state.status in (
+                ApprovalStatus.POSTING_CLAIMED,
+                ApprovalStatus.POSTED,
+                ApprovalStatus.OUTCOME_UNKNOWN,
+            ):
+                raise ApprovalContextConflict(
+                    f"approval {earlier_id} is {state.status.value}; a posted transaction cannot be "
+                    "re-authorized under a new generation"
+                )
+            if state.status in (ApprovalStatus.PENDING, ApprovalStatus.APPROVED):
+                self.store.compare_and_set(
+                    earlier_id,
+                    expected_version=state.version,
+                    expected=frozenset({state.status}),
+                    new_status=ApprovalStatus.SUPERSEDED,
+                    changes={"superseded_by": by_approval_id, "detail": "superseded by a new generation"},
+                )
 
     @staticmethod
     def _require_identity(identity: ApprovalIdentity) -> None:
@@ -744,6 +879,7 @@ __all__ = [
     "ApprovalAlreadyConsumed",
     "ApprovalAlreadyDecided",
     "ApprovalCheck",
+    "ApprovalContextConflict",
     "ApprovalDecision",
     "ApprovalError",
     "ApprovalExpired",
@@ -757,6 +893,7 @@ __all__ = [
     "ApprovalState",
     "ApprovalStatus",
     "ApprovalStore",
+    "AuthorizationContext",
     "ConcurrentModification",
     "InMemoryApprovalStore",
     "InvalidApproval",
