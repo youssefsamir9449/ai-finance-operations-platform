@@ -207,7 +207,7 @@ listed here with its reason:
 | --- | --- |
 | `FrappeClient` (generic) | Authorizes every read, write and submit against its own operation map. Default `DenyAll` |
 | `ErpNextClient` (customer Site) | The generic map, plus GL reads. The worker composes it with the customer's own credential; the activity binds the authenticated principal's scope to it |
-| `FrappeCrmClient` | Agency operations only, `SUBMIT_OPERATION = None`, and the same choke point as the agency transport: `request()` refuses a DocType outside the CRM set, an RPC, a submit route, a traversal and any parameter it does not understand, so the generic reads and writes it inherits cannot reach beyond its own records |
+| `FrappeCrmClient` | Agency operations only, `SUBMIT_OPERATION = None`, and the same choke point as the agency transport: `request()` authorizes the route's operation, refuses a DocType outside the CRM set, an RPC, a submit route, a traversal and any parameter it does not understand, and applies a default-deny write policy per DocType and per operation, so the generic reads and writes it inherits cannot reach beyond its own records or write a field the platform does not own |
 | `AgencyErpNext` / `AgencySiteTransport` | Agency operations only, Company enforced before any request, no submit path at all |
 | `EuronClient.start_agent_run` | Authorized by the only caller, `analyse_with_agent`, with the customer's own client from the worker factory. The client itself holds no authorizer because there is no second caller; if one is added, it must go through the same activity boundary |
 | `DoclingClient` (via the extractor protocol) | Reached only from `extract_document`, after `evidence.read_document` is authorized for the authenticated principal |
