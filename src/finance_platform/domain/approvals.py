@@ -352,10 +352,22 @@ class ApprovalService:
             raise InvalidApproval("an approval requires a named preparer")
         snapshot = build_snapshot(identity, financial)
         now = self.clock()
+        payload_hash_value = snapshot_hash(snapshot)
+        # A retry of the same logical request must return the same approval, not mint a second one.
+        approval_id = "apr-" + payload_hash(
+            {"identity": identity.as_mapping(), "payload_hash": payload_hash_value}
+        )[:32]
+        existing = self.store.get(approval_id)
+        if existing is not None:
+            if existing.request.payload_hash != payload_hash_value:
+                raise InvalidApproval(
+                    "this approval id already covers a different payload"
+                )
+            return existing
         request = ApprovalRequest(
-            approval_id=new_id("apr"),
+            approval_id=approval_id,
             identity=identity,
-            payload_hash=snapshot_hash(snapshot),
+            payload_hash=payload_hash_value,
             snapshot=snapshot,
             canonical_version=CANONICAL_VERSION,
             amount=_money(amount if amount is not None else _grand_total(financial)),
@@ -365,7 +377,16 @@ class ApprovalService:
             created_at=now,
             expires_at=now + (ttl or self.default_ttl),
         )
-        return self.store.create(ApprovalState(request=request, status=ApprovalStatus.PENDING))
+        try:
+            return self.store.create(
+                ApprovalState(request=request, status=ApprovalStatus.PENDING)
+            )
+        except InvalidApproval:
+            # Another worker created the same logical approval first; that is the answer.
+            existing = self.store.get(approval_id)
+            if existing is None or existing.request.payload_hash != payload_hash_value:
+                raise
+            return existing
 
     @staticmethod
     def _require_identity(identity: ApprovalIdentity) -> None:
@@ -625,6 +646,11 @@ class ApprovalService:
         state = self.store.get(approval_id)
         if state is None:
             raise ApprovalNotFound(f"no approval {approval_id}")
+        if state.status is status:
+            # A retried finalization for the same operation is idempotent.
+            if state.claim is not None and state.claim.operation_id == operation_id:
+                return state
+            raise ConcurrentModification("the approval is already finalized")
         if state.claim is None or state.claim.operation_id != operation_id:
             raise ConcurrentModification(
                 "the posting claim does not belong to this operation"

@@ -16,6 +16,7 @@ from finance_platform.security.context import (
     Permission,
     build_tool_scope,
 )
+from finance_platform.security.policy import OperationNotPermitted
 from finance_platform.security.gateway import (
     GatewayRequest,
     IntegrationGateway,
@@ -62,7 +63,7 @@ def gateway_with_scope(actor: ActorContext, **scope_kw) -> IntegrationGateway:
         run_id="run-a",
         customer_id=scope_kw.get("customer_id", "cust-a"),
         site=scope_kw.get("site", "acme.frappe.test"),
-        operations=scope_kw.get("operations", ("read_document", "read_supplier")),
+        operations=scope_kw.get("operations", ("erpnext.read_document", "fuorix.read_client")),
     )
     gw.register_scope(scope)
     return gw
@@ -75,7 +76,7 @@ def request(**kw) -> GatewayRequest:
         legal_entity="ATL",
         site="acme.frappe.test",
         run_id="run-a",
-        operation="read_document",
+        operation="erpnext.read_document",
         credential_ref="customers/cust-a/erpnext",
     )
     base.update(kw)
@@ -90,18 +91,23 @@ def test_a_scoped_call_is_allowed():
 def test_an_operation_outside_the_scope_is_denied():
     gw = gateway_with_scope(agent())
     with pytest.raises(ScopeViolation):
-        gw.authorize(request(operation="submit_document"))
+        gw.authorize(request(operation="erpnext.create_draft"))
 
 
 def test_a_scope_cannot_be_widened_by_the_caller():
     gw = gateway_with_scope(agent())
     with pytest.raises(ScopeViolation):
-        gw.authorize(request(operation="submit_document", run_id="run-a"))
-    # a fresh, wider scope cannot be minted for a customer the actor is not bound to
+        gw.authorize(request(operation="erpnext.create_draft", run_id="run-a"))
+    # a client agent cannot mint a submission scope at all, and cannot mint one for another customer
+    with pytest.raises(OperationNotPermitted):
+        build_tool_scope(
+            agent(), run_id="run-z", customer_id="cust-a", site="acme.frappe.test",
+            operations=("erpnext.submit_document",),
+        )
     with pytest.raises(CrossCustomerAccess):
         build_tool_scope(
             agent(), run_id="run-z", customer_id="cust-b", site="beta.frappe.test",
-            operations=("submit_document",),
+            operations=("erpnext.read_document",),
         )
 
 

@@ -127,10 +127,10 @@ def test_tool_scope_is_explicit_and_operation_limited():
         run_id="run-1",
         customer_id="cust-a",
         site="acme.frappe.test",
-        operations=("read_document", "read_supplier"),
+        operations=("erpnext.read_document", "fuorix.read_client"),
     )
-    assert scope.permits("read_document")
-    assert not scope.permits("submit_document")
+    assert scope.permits("erpnext.read_document")
+    assert not scope.permits("erpnext.submit_document")
     assert scope.legal_entities == frozenset({"ATL"})
 
 
@@ -141,5 +141,5 @@ def test_tool_scope_cannot_be_minted_for_an_unbound_customer():
             run_id="run-1",
             customer_id="cust-b",
             site="beta.frappe.test",
-            operations=("read_document",),
+            operations=("erpnext.read_document",),
         )

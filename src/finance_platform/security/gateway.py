@@ -16,6 +16,7 @@ from finance_platform.security.context import (
     AuthorizationError,
     ToolScope,
 )
+from finance_platform.security.policy import authorize_operation
 
 
 class ScopeViolation(AuthorizationError):
@@ -52,6 +53,11 @@ class IntegrationGateway:
             raise ScopeViolation(f"no live scope for run {request.run_id}")
         if scope.actor_id != request.actor.actor_id:
             raise ScopeViolation("the scope belongs to a different actor")
+        if scope.actor_kind is not None and scope.actor_kind is not request.actor.kind:
+            raise ScopeViolation(
+                f"the scope was minted for a {scope.actor_kind.value}, "
+                f"not a {request.actor.kind.value}"
+            )
         if scope.customer_id != request.customer_id:
             raise ScopeViolation("the scope is bound to a different customer")
         if request.customer_id not in request.actor.customer_ids:
@@ -62,6 +68,13 @@ class IntegrationGateway:
             raise ScopeViolation(f"operation {request.operation} is not in this scope")
         if request.legal_entity not in scope.legal_entities:
             raise ScopeViolation(f"legal entity {request.legal_entity} is not in this scope")
+        # The actor-operation policy is re-checked here: membership of a scope is not authority.
+        authorize_operation(
+            request.actor,
+            request.operation,
+            customer_id=request.customer_id,
+            legal_entity=request.legal_entity,
+        )
 
         # The Site and credential must come from the customer's own binding, never from the caller.
         record = self._registry.get(request.customer_id)

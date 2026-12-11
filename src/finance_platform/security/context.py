@@ -154,7 +154,11 @@ def authorize(
 
 @dataclass(frozen=True)
 class ToolScope:
-    """The scope handed to an agent run. It cannot be widened by the agent."""
+    """The scope handed to an agent run. It cannot be widened by the agent.
+
+    ``actor_kind`` is recorded so a caller cannot present a different ActorContext under the same
+    actor id and inherit this scope's authority.
+    """
 
     run_id: str
     actor_id: str
@@ -162,6 +166,7 @@ class ToolScope:
     site: str
     legal_entities: frozenset[str]
     allowed_operations: frozenset[str]
+    actor_kind: ActorKind | None = None
 
     def permits(self, operation: str) -> bool:
         return operation in self.allowed_operations
@@ -179,6 +184,12 @@ def build_tool_scope(
     authorize(actor, Permission.READ_CUSTOMER_DOCUMENTS, customer_id=customer_id)
     if not site:
         raise AuthorizationError("a tool scope requires an explicit ERPNext Site")
+    # Every requested operation is checked against the actor-operation policy here, so a scope can
+    # never contain an operation this actor kind may not hold.
+    from finance_platform.security.policy import authorize_operation
+
+    for operation in operations:
+        authorize_operation(actor, operation, customer_id=customer_id)
     return ToolScope(
         run_id=run_id,
         actor_id=actor.actor_id,
@@ -186,4 +197,5 @@ def build_tool_scope(
         site=site,
         legal_entities=actor.legal_entities,
         allowed_operations=frozenset(operations),
+        actor_kind=actor.kind,
     )

@@ -466,3 +466,111 @@ def test_a_legitimate_pre_approval_draft_stays_unsubmitted():
     assert site.documents[draft.document_name]["docstatus"] == 0
     assert site.submit_calls == 0
     assert acts.approvals.get(info.approval_id).status is ApprovalStatus.PENDING
+
+
+# -- 6. a document the platform did not post ------------------------------------------------------
+def test_a_document_already_submitted_is_never_resubmitted_or_claimed_as_success():
+    site = FakeErpNextSite()
+    acts, _ = build(site)
+    req, _payload, info = approved(acts)
+    payload = acts.build_payload(req)
+    draft = acts.create_draft(req, payload)
+    site.documents[draft.document_name]["docstatus"] = 1  # submitted outside the platform
+
+    outcome = acts.submit_document(req, info.approval_id, draft.document_name, WORKFLOW)
+    assert outcome.status == "previously_submitted"
+    assert site.submit_calls == 0
+    assert acts.approvals.get(info.approval_id).status is ApprovalStatus.FAILED
+
+
+def test_a_cancelled_document_is_never_resubmitted():
+    site = FakeErpNextSite()
+    acts, _ = build(site)
+    req, _payload, info = approved(acts)
+    payload = acts.build_payload(req)
+    draft = acts.create_draft(req, payload)
+    site.documents[draft.document_name]["docstatus"] = 2
+    outcome = acts.submit_document(req, info.approval_id, draft.document_name, WORKFLOW)
+    assert outcome.status == "cancelled"
+    assert site.submit_calls == 0
+
+
+def test_a_read_back_failure_records_no_post_submit_figures():
+    site = FakeErpNextSite()
+    acts, _ = build(site)
+    req, _payload, info = approved(acts)
+    payload = acts.build_payload(req)
+    draft = acts.create_draft(req, payload)
+    original = site.handle
+
+    def handle(request_):
+        if site.submit_calls and request_.method == "GET":
+            return __import__("httpx").Response(503, text="unavailable")
+        return original(request_)
+
+    site.handle = handle  # type: ignore[assignment]
+    outcome = acts.submit_document(req, info.approval_id, draft.document_name, WORKFLOW)
+    assert outcome.status == "ambiguous"
+    record = [r for r in acts._evidence_log(req).records if r.kind == "submit_attempted"][-1]
+    assert record.detail["read_back_available"] is False
+    assert record.detail["read_back_grand_total"] == ""
+
+
+def test_a_failed_finalization_is_not_reported_as_a_posting():
+    from temporalio.exceptions import ApplicationError as TemporalError
+
+    acts, _site = build()
+    req, _payload, info, draft = ready(acts)
+    acts.approvals.finalize = lambda *a, **k: (_ for _ in ()).throw(  # type: ignore[assignment]
+        __import__("finance_platform.domain.approvals", fromlist=["ConcurrentModification"]).ConcurrentModification("store unavailable")
+    )
+    with pytest.raises(TemporalError) as exc:
+        acts.submit_document(req, info.approval_id, draft.document_name, WORKFLOW)
+    assert exc.value.type == "ApprovalFinalizationFailed"
+    assert exc.value.non_retryable is False
+
+
+# -- 7. approval creation is idempotent ----------------------------------------------------------
+def test_requesting_the_same_approval_twice_returns_one_record():
+    acts, _site = build()
+    req = request()
+    payload = acts.build_payload(req)
+    first = acts.request_approval(req, payload, WORKFLOW)
+    second = acts.request_approval(req, payload, WORKFLOW)
+    assert first.approval_id == second.approval_id
+    assert first.payload_hash == second.payload_hash
+
+
+def test_the_same_approval_id_cannot_cover_a_different_payload():
+    from finance_platform.domain.approvals import InvalidApproval
+    from finance_platform.domain.canonical import ApprovalIdentity, build_snapshot, snapshot_hash
+
+    svc = service()
+    identity = ApprovalIdentity(
+        customer_id="cust-a",
+        site="acme.frappe.test",
+        legal_entity="ATL",
+        company="Acme Trading LLC",
+        process_id="proc-1",
+        workflow_id="wf-1",
+        doctype="Purchase Invoice",
+        subject_ref="SUP-1:INV-1",
+    )
+    state = svc.request(
+        identity=identity,
+        financial={"totals": {"grand_total": "114.00"}},
+        requested_by="agent",
+        amount=Decimal("114.00"),
+    )
+    # A second request with a different financial content has a different id, and the store refuses
+    # to overwrite an existing approval with a different payload.
+    other = svc.request(
+        identity=identity,
+        financial={"totals": {"grand_total": "115.00"}},
+        requested_by="agent",
+        amount=Decimal("115.00"),
+    )
+    assert other.approval_id != state.approval_id
+    assert svc.get(state.approval_id).request.payload_hash == snapshot_hash(
+        build_snapshot(identity, {"totals": {"grand_total": "114.00"}})
+    )

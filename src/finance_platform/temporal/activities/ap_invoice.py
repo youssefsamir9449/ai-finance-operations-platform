@@ -520,6 +520,33 @@ class APInvoiceActivities:
                 str(exc), type=type(exc).__name__, non_retryable=True
             ) from exc
 
+        # Only a draft may be submitted. A document that is already submitted was not posted by this
+        # operation, so it is a discrepancy: this platform cannot attribute that posting to itself.
+        pre_docstatus = int(document.get("docstatus", 0))
+        if pre_docstatus != 0:
+            classification = (
+                "previously_submitted"
+                if pre_docstatus == 1
+                else "cancelled"
+                if pre_docstatus == 2
+                else "unexpected"
+            )
+            outcome = SubmitOutcome(
+                status=classification,
+                doctype=PURCHASE_INVOICE,
+                document_name=document_name,
+                docstatus=pre_docstatus,
+                detail=(
+                    "the document was not a draft before this operation was authorized; the "
+                    "platform cannot attribute the posting to itself"
+                ),
+            )
+            self._finalize(request, approval_id, operation_id, ApprovalStatus.FAILED, outcome)
+            self._record_submit(
+                request, approval_id, operation_id, document_name, outcome, document, True
+            )
+            return outcome
+
         transport_error: str | None = None
         try:
             client.submit_document(PURCHASE_INVOICE, document_name)
@@ -540,7 +567,9 @@ class APInvoiceActivities:
             self._finalize(
                 request, approval_id, operation_id, ApprovalStatus.OUTCOME_UNKNOWN, outcome
             )
-            self._record_submit(request, approval_id, operation_id, document_name, outcome, document)
+            self._record_submit(
+                request, approval_id, operation_id, document_name, outcome, {}, False
+            )
             return outcome
 
         docstatus = int(document.get("docstatus", 0))
@@ -579,7 +608,9 @@ class APInvoiceActivities:
             )
         # still_draft: the claim stays with this operation, so the controlled retry is the same
         # business attempt and cannot authorize a different document.
-        self._record_submit(request, approval_id, operation_id, document_name, outcome, document)
+        self._record_submit(
+            request, approval_id, operation_id, document_name, outcome, document, True
+        )
         return outcome
 
     def _authorize_posting(self, request: APInvoiceRequest) -> None:
@@ -628,8 +659,15 @@ class APInvoiceActivities:
                 status=status,
                 detail=f"{outcome.status}: {outcome.detail}",
             )
-        except ApprovalError as exc:  # pragma: no cover - defensive
-            log.warning("approval finalize failed", extra={"approval_id": approval_id, "error": str(exc)})
+        except ApprovalError as exc:
+            # Never swallow this: the posting may exist in ERPNext while the approval lifecycle does
+            # not reflect it, so the workflow must not be able to report a verified success.
+            raise ApplicationError(
+                f"the approval lifecycle could not be finalized after a {outcome.status} "
+                f"submit: {exc}",
+                type="ApprovalFinalizationFailed",
+                non_retryable=False,
+            ) from exc
 
     def _record_submit(
         self,
@@ -639,8 +677,13 @@ class APInvoiceActivities:
         document_name: str,
         outcome: SubmitOutcome,
         document: Mapping[str, Any],
+        read_back_available: bool,
     ) -> None:
-        """Evidence for the attempt: which authorization, which operation, what the read-back said."""
+        """Evidence for the attempt: which authorization, which operation, what the read-back said.
+
+        When the read-back failed, no document data is recorded: a pre-submit value must never be
+        labelled as a post-submit fact.
+        """
         state = self.approvals.get(approval_id)
         self._evidence_log(request).append(
             "submit_attempted",
@@ -655,9 +698,12 @@ class APInvoiceActivities:
                 "service_account": self.service_account_id,
                 "status": outcome.status,
                 "docstatus": outcome.docstatus,
-                "read_back_grand_total": money_str(document.get("grand_total", 0))
-                if document
-                else "",
+                "read_back_available": read_back_available,
+                "read_back_grand_total": (
+                    money_str(document.get("grand_total", 0))
+                    if read_back_available and document
+                    else ""
+                ),
                 "detail": outcome.detail,
             },
         )

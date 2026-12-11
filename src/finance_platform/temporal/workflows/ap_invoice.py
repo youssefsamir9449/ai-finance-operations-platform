@@ -54,6 +54,7 @@ _AUTHORIZATION_FAILURES = frozenset(
         "UnrepresentableDocument",
         "InvalidTransition",
         "ScopeViolation",
+        "ApprovalFinalizationFailed",
     }
 )
 
@@ -325,14 +326,17 @@ class SupplierInvoiceWorkflow:
                 erpnext_document=draft.document_name,
                 detail=f"submission outcome unknown: {outcome.detail}",
             )
-        if outcome.status == "cancelled":
+        if outcome.status in ("previously_submitted", "cancelled"):
             self._state = ProcessState.DISCREPANCY
             return APInvoiceResult(
                 process_id=request.process_id,
                 state=self._state,
                 approval_id=self._approval_id,
                 erpnext_document=draft.document_name,
-                detail="the document is cancelled; a human must review it",
+                detail=(
+                    "the document was already submitted or cancelled before this operation was "
+                    "authorized; the platform cannot attribute it to itself"
+                ),
             )
         self._state = ProcessState.SUBMITTED
 
