@@ -109,14 +109,26 @@ class SqlIdempotencyStore:
             raise IdempotencyStoreUnavailable(f"the claim for {key} was not stored")
         return _record(row), True
 
-    def complete(self, key: str, *, remote_ref: str) -> IdempotencyRecord:
-        return self._update(key, state=OperationState.SUCCEEDED, remote_ref=remote_ref)
+    def complete(self, key: str, *, remote_ref: str) -> IdempotencyRecord | None:
+        return self.transition(
+            key,
+            expected=(OperationState.PENDING, OperationState.UNCERTAIN),
+            state=OperationState.SUCCEEDED,
+            remote_ref=remote_ref,
+        )
 
-    def fail(self, key: str, *, detail: str) -> IdempotencyRecord:
-        return self._update(key, state=OperationState.FAILED, detail=detail)
+    def fail(self, key: str, *, detail: str) -> IdempotencyRecord | None:
+        return self.transition(
+            key, expected=(OperationState.PENDING,), state=OperationState.FAILED, detail=detail
+        )
 
-    def mark_uncertain(self, key: str, *, detail: str) -> IdempotencyRecord:
-        return self._update(key, state=OperationState.UNCERTAIN, detail=detail)
+    def mark_uncertain(self, key: str, *, detail: str) -> IdempotencyRecord | None:
+        return self.transition(
+            key,
+            expected=(OperationState.PENDING,),
+            state=OperationState.UNCERTAIN,
+            detail=detail,
+        )
 
     def get(self, key: str) -> IdempotencyRecord | None:
         connection = self._connect()
@@ -172,44 +184,6 @@ class SqlIdempotencyStore:
         if cursor.rowcount == 0 or row is None:
             return None
         return _record(row)
-
-    def _update(
-        self,
-        key: str,
-        *,
-        state: OperationState,
-        remote_ref: str | None = None,
-        detail: str | None = None,
-    ) -> IdempotencyRecord:
-        assignments = ["state = ?", "updated_at = ?"]
-        values: list[object] = [state.value, datetime.now(tz=timezone.utc).isoformat()]
-        if remote_ref is not None:
-            assignments.append("remote_ref = ?")
-            values.append(remote_ref)
-        if detail is not None:
-            assignments.append("detail = ?")
-            values.append(detail)
-        values.append(key)
-        connection = self._connect()
-        try:
-            connection.execute("BEGIN IMMEDIATE")
-            cursor = connection.execute(
-                f"UPDATE external_operations SET {', '.join(assignments)} "
-                "WHERE idempotency_key = ?",
-                tuple(values),
-            )
-            row = connection.execute(
-                "SELECT * FROM external_operations WHERE idempotency_key = ?", (key,)
-            ).fetchone()
-            connection.execute("COMMIT")
-        except sqlite3.Error as exc:
-            raise IdempotencyStoreUnavailable(f"the idempotency record was not updated: {exc}")
-        finally:
-            connection.close()
-        if row is None or cursor.rowcount == 0:
-            raise IdempotencyStoreUnavailable(f"no idempotency record for {key}")
-        return _record(row)
-
 
 def _record(row: sqlite3.Row) -> IdempotencyRecord:
     return IdempotencyRecord(
