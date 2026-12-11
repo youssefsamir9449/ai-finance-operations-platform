@@ -1,11 +1,128 @@
 # AI Finance Operations Platform
 
-A thin integration platform that connects mature, purpose-built systems (Fuorix, Euron Open
-AgentOS, ERPNext, Frappe Press, Temporal, Docling, OpenBao) into one controlled environment for
-an AI-operated finance operations agency.
+An integration platform for an AI-operated finance operations agency. It connects systems that
+already do their job well and adds only the coordination, finance-domain rules, authorization and
+evidence that none of them provide: **Fuorix** for agency operations, **Euron Open AgentOS** for
+agent execution, **ERPNext** as the accounting system of record (one Site per customer),
+**Frappe Press** for Site infrastructure, **Temporal** as the single finance process engine,
+**Docling** for document extraction, **OpenBao** for secrets, S3-compatible object storage, and
+OpenTelemetry for instrumentation.
 
-This repository is being bootstrapped on the `foundation` branch. The product README, the
-architecture and ownership documents, the source/licence inventory and the application skeleton
-land there through a single foundation pull request.
+The platform does not rebuild any of them. It decides who may act, in which customer's environment,
+on which payload, with which approval, and it records verifiable evidence that the resulting
+accounting document exists in the customer's own ERPNext Site.
 
-Status: pre-foundation. Nothing in this repository is a working integration yet.
+## What this platform is
+
+| It is | It is not |
+| --- | --- |
+| A thin integration and finance-orchestration layer | A CRM, ERP, general ledger or accounting database |
+| The owner of finance process definitions, approval policy and cross-system authorization context | An agent runtime (Euron owns that) |
+| The owner of immutable approval snapshots and evidence metadata | A document parser (Docling owns that) |
+| The client-to-Site and client-to-agent mapping authority | A hosting or Site-management platform (Press owns that) |
+| The place where idempotency and posting verification are enforced | A second workflow engine (Temporal owns that) |
+
+The platform never keeps a competing general ledger, an accounting balance database, a CRM, a
+contract system, an agent runtime, a document parser, a secrets product or a second workflow
+engine. Platform-side journal drafts, extraction records, review records and approvals are
+**workflow artifacts**, not accounting records. A manually recorded external posting id is not
+proof of posting: posting is verified by reading the ERPNext document back.
+
+## System map
+
+```
+                    ┌──────────────────────────────────────────┐
+   customers,       │   AI Finance Operations Platform         │
+   staff, agents ──▶│   (this repository)                      │
+                    │   policy · authorization · approvals ·   │
+                    │   evidence · integration gateway         │
+                    └───┬───────┬────────┬────────┬────────┬───┘
+                        │       │        │        │        │
+              ┌─────────▼──┐ ┌──▼─────┐ ┌▼───────┐ ┌▼─────┐ ┌▼────────┐
+              │  Fuorix    │ │ Euron  │ │ERPNext │ │Press │ │ OpenBao │
+              │ ops/CRM    │ │ agents │ │ Site   │ │infra │ │ secrets │
+              └────────────┘ └────────┘ └────────┘ └──────┘ └─────────┘
+                        │            │
+                  ┌─────▼─────┐  ┌───▼──────┐
+                  │ Temporal  │  │ Docling  │
+                  │ finance   │  │ document │
+                  │ processes │  │ extraction│
+                  └───────────┘  └──────────┘
+```
+
+Ownership of every record is listed in [docs/architecture/data-ownership.md](docs/architecture/data-ownership.md).
+The boundaries between systems are in [docs/architecture/system-boundaries.md](docs/architecture/system-boundaries.md).
+
+## Repository layout
+
+```
+docs/architecture/     system context, boundaries, data ownership, isolation, process engine, ADRs
+docs/integrations/     one contract document per integrated system, grounded in pinned source
+docs/finance-processes/ process families WF-00..WF-09, with WF-02 (accounts payable) specified
+docs/security/         threat model and authorization model
+docs/reuse/            source inventory, reuse decisions, licence register
+src/finance_platform/  the platform: config, logging, api, domain, integrations, temporal, security
+tests/                 unit, contracts, security, integration
+```
+
+## What actually works today
+
+This is a foundation bootstrap, not a working finance operation. The table below is the honest
+state of every piece. Anything not listed as implemented has no runtime behaviour.
+
+| Capability | State |
+| --- | --- |
+| Configuration loading and environment safety checks | implemented, unit tested |
+| Structured JSON logging with correlation ids and secret redaction | implemented, unit tested |
+| `/healthz`, `/readyz`, `/version` endpoints | implemented, tested |
+| Decimal money type, deterministic AP validation rules | implemented, unit tested |
+| Approval gate with payload-hash binding and separation of duties | implemented, unit tested |
+| Actor/tenant authorization model | implemented, unit tested |
+| Adapter contracts for Fuorix, Euron, ERPNext, Frappe Press, Docling, OpenBao | implemented as typed HTTP clients, tested against mocked transports only |
+| Temporal workflow and activities for the AP invoice process | implemented, exercised against a mocked activity layer; not run against a live Temporal cluster in CI |
+| Live connections to Fuorix, Euron, ERPNext, Press, Docling, OpenBao | **not configured, never executed** |
+| Postgres schema, row-level security, evidence persistence | designed in docs, **not implemented** |
+| HTTP approval interface for humans | domain service only; HTTP surface lands with the vertical slice |
+
+No document in this repository claims a live integration works. Where a contract is a mock or an
+interface only, it says so in the same paragraph.
+
+## Quick start
+
+```bash
+python -m venv .venv && . .venv/bin/activate
+pip install -e ".[dev]"
+cp .env.example .env          # fill in nothing; the bootstrap runs with integrations unconfigured
+pytest -q
+uvicorn finance_platform.api.app:app --reload
+curl -s localhost:8000/healthz
+curl -s localhost:8000/readyz | jq
+```
+
+`/healthz` reports liveness only. `/readyz` reports, per dependency, whether it is configured, and
+returns 503 when a dependency the process requires is missing. In the bootstrap every external
+dependency is unconfigured, so `/readyz` reports `degraded` and lists exactly what is missing
+rather than pretending to be ready.
+
+## Security posture
+
+Customer isolation, legal-entity authorization, per-customer credentials, approval/execution
+separation and evidence correlation are design requirements, not later hardening. Enforcement lives
+in this backend and in the integration gateway, never in prompts or agent instructions. See
+[docs/security/threat-model.md](docs/security/threat-model.md) and
+[docs/security/authorization-model.md](docs/security/authorization-model.md).
+
+Secrets never live in this repository, in configuration files, in logs or in agent prompts. They
+are read from OpenBao at runtime and held as `SecretStr` for the lifetime of a call.
+
+## Status and provenance
+
+- Source systems reviewed and pinned at exact commits: [docs/reuse/source-inventory.md](docs/reuse/source-inventory.md).
+- Licence analysis, including why GPL/AGPL systems are consumed over their APIs rather than copied:
+  [docs/reuse/license-register.md](docs/reuse/license-register.md).
+- No third-party source code is included in this repository. See [LICENSE](LICENSE).
+- Roadmap for the first end-to-end finance process: [docs/roadmap.md](docs/roadmap.md).
+
+## Licence
+
+Proprietary, all rights reserved. See [LICENSE](LICENSE).
