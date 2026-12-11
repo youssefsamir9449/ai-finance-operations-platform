@@ -31,7 +31,7 @@ jobs:
       - name: Import check
         run: python -m compileall -q src tests
       - name: Tests
-        run: python -m pytest -q
+        run: python -m pytest -o addopts='' -q
 
   secrets:
     runs-on: ubuntu-latest
