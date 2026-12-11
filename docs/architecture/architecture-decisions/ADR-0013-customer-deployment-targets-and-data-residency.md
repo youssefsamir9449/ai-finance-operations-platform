@@ -84,7 +84,7 @@ question (see below).
 ### Cloud Connect in Cairo: what the two tables actually say
 
 Huawei's Cloud Connect "Supported Regions" page
-(https://support.huaweicloud.com/intl/en-us/productdesc-cc/cc_01_0004.html, page updated 2026-10-28,
+(https://support.huaweicloud.com/intl/en-us/productdesc-cc/cc_01_0004.html, page updated **2026-12-03**,
 checked **2026-12-11**) carries **two separate tables** covering different things:
 
 | Table | What it covers | Does `AF-Cairo` appear? |
