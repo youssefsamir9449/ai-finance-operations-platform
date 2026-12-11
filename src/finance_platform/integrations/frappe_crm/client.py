@@ -115,15 +115,31 @@ DEAL_WRITABLE_FIELDS: frozenset[str] = frozenset(
     }
 )
 
-#: The fields a caller may write per DocType, and the extra field the idempotent writer adds on a
-#: create. This is the same restriction the typed operations enforce, checked where the request is
-#: sent so an inherited `create_document`/`update_document` cannot bypass it.
-CRM_WRITABLE_FIELDS: dict[str, frozenset[str]] = {
-    CRM_LEAD: LEAD_WRITABLE_FIELDS,
-    CRM_DEAL: DEAL_WRITABLE_FIELDS,
+#: The write policy, per DocType and per operation: the only fields that operation may carry.
+#:
+#: It is default-deny in both directions. A DocType with no entry here cannot be written at all, and a
+#: DocType with an entry but no key for an operation cannot be written that way. "No policy" is never
+#: read as "no limits": a future CRM DocType, or a new operation on an existing one, is refused until
+#: somebody decides what it may write and says so here.
+#:
+#: The typed operations are the source of this table, not the other way round: `ensure_organization`
+#: sends `organization_name`, `ensure_lead` sends the lead fields, `ensure_deal` sends the deal fields,
+#: and `update_lead` updates the lead fields. There is no typed update for an organization or a deal,
+#: so neither may be updated through this client at all.
+CRM_WRITE_POLICY: dict[str, dict[str, frozenset[str]]] = {
+    CRM_ORGANIZATION: {"create": frozenset({"organization_name"})},
+    CRM_LEAD: {"create": LEAD_WRITABLE_FIELDS, "update": LEAD_WRITABLE_FIELDS},
+    CRM_DEAL: {"create": DEAL_WRITABLE_FIELDS},
 }
-#: The extra field the idempotent writer adds, and only on a create.
-CRM_CREATE_ONLY_FIELDS: frozenset[str] = frozenset({CRM_OPERATION_KEY_FIELD})
+
+#: The fields a create may carry on top of its policy, per DocType: the idempotency key, and only for
+#: the creation flows that actually run through the durable writer. It is not a general permission,
+#: it is never allowed on an update, and a DocType that has no entry gets none.
+CRM_CREATE_ONLY_FIELDS: dict[str, frozenset[str]] = {
+    CRM_ORGANIZATION: frozenset({CRM_OPERATION_KEY_FIELD}),
+    CRM_LEAD: frozenset({CRM_OPERATION_KEY_FIELD}),
+    CRM_DEAL: frozenset({CRM_OPERATION_KEY_FIELD}),
+}
 
 LEAD_FIELDS: tuple[str, ...] = (
     "name",
@@ -246,8 +262,8 @@ class FrappeCrmClient(FrappeClient):
 
     #: The DocTypes the CRM operations need. A request for anything else never leaves this client.
     ALLOWED_DOCTYPES = CRM_REQUIRED_DOCTYPES
-    #: The fields the platform may write per DocType, and the extra one a create may carry.
-    WRITABLE_FIELDS = CRM_WRITABLE_FIELDS
+    #: The operation-specific write policy, and the create-only allowance that goes with it.
+    WRITE_POLICY = CRM_WRITE_POLICY
     CREATE_ONLY_FIELDS = CRM_CREATE_ONLY_FIELDS
     #: The query parameters each route may carry. A parameter the client cannot reason about - such
     #: as `or_filters`, which is a filter dialect no check here sees - is refused, not forwarded.
@@ -287,19 +303,8 @@ class FrappeCrmClient(FrappeClient):
                 f"the CRM client does not send {sorted(unknown)}: a parameter it does not understand "
                 "is one it cannot keep inside its own records",
             )
-        if route.operation in {"create", "update"} and isinstance(json, Mapping):
-            allowed = self.WRITABLE_FIELDS.get(doctype)
-            if allowed is not None:
-                if route.operation == "create":
-                    allowed = allowed | self.CREATE_ONLY_FIELDS
-                refused = sorted(set(json) - allowed)
-                if refused:
-                    # The typed operations restrict which fields the platform may write (a lead's
-                    # `converted`, for one). An inherited generic write would otherwise skip that.
-                    raise CrmRequestRefused(
-                        operation,
-                        "the platform may not write " + ", ".join(refused) + f" on a {doctype}",
-                    )
+        if route.operation in {"create", "update"}:
+            self._check_write_policy(doctype, route.operation, json)
         return super().request(method, path, params=params, json=json, **kw)
 
     def ensure_authorizer(self, authorizer, *, allow_same_authority: bool = True) -> None:  # type: ignore[no-untyped-def]
@@ -311,6 +316,40 @@ class FrappeCrmClient(FrappeClient):
                 "cannot be bound to it",
             )
         super().ensure_authorizer(authorizer, allow_same_authority=allow_same_authority)
+
+    def _check_write_policy(self, doctype: str, operation: str, payload: Any) -> None:
+        """The fields this operation may carry on this DocType, or a refusal.
+
+        A missing DocType, a missing operation or an empty allowlist is a refusal, never "no limits":
+        the policy is a list of what the platform writes, not a list of what it must not.
+        """
+        label = f"{operation} {doctype}"
+        policy = self.WRITE_POLICY.get(doctype)
+        if policy is None:
+            raise CrmRequestRefused(
+                label,
+                f"the platform does not write {doctype}: it has no declared write policy, and an "
+                "absent policy is a refusal rather than permission",
+            )
+        allowed = policy.get(operation)
+        if allowed is None:
+            raise CrmRequestRefused(
+                label,
+                f"the platform does not {operation} a {doctype}: only "
+                + ", ".join(sorted(policy))
+                + " is supported on it",
+            )
+        if operation == "create":
+            allowed = allowed | self.CREATE_ONLY_FIELDS.get(doctype, frozenset())
+        if not isinstance(payload, Mapping):
+            raise CrmRequestRefused(label, "a write must carry an object payload")
+        refused = sorted(set(payload) - allowed)
+        if refused:
+            # The typed operations restrict which fields the platform may write (a lead's
+            # `converted`, for one). An inherited generic write would otherwise skip that.
+            raise CrmRequestRefused(
+                label, "the platform may not write " + ", ".join(refused) + f" on a {doctype}"
+            )
 
     # -- helpers ---------------------------------------------------------
     def _writer_or_refuse(self, operation: str) -> IdempotentWriter:
