@@ -13,6 +13,12 @@ from typing import Any, Mapping
 
 from pydantic import BaseModel, ConfigDict
 
+from finance_platform.domain.canonical import (
+    ApprovalIdentity,
+    build_snapshot,
+    snapshot_hash,
+)
+
 
 class ProcessState(str, Enum):
     RECEIVED = "received"
@@ -57,6 +63,9 @@ class InvoiceLine(BaseModel):
     tax_amount: Decimal
     expense_account: str
     cost_center: str | None = None
+    item_code: str | None = None
+    uom: str | None = None
+    project: str | None = None
 
 
 class SupplierInvoicePayload(BaseModel):
@@ -80,93 +89,155 @@ class SupplierInvoicePayload(BaseModel):
     purchase_order_ref: str | None = None
     tax_account: str | None = None
     document_sha256: str
+    #: Posting date, when it must differ from the invoice date. Defaults to the invoice date.
+    posting_date: date | None = None
+    #: Exchange rate into the Company currency. Explicit, never inferred at posting time.
+    conversion_rate: Decimal | None = None
+    #: The payable account in that Company. Part of the accounting meaning, so part of the approval.
+    payable_account: str | None = None
+    project: str | None = None
 
-    def approval_snapshot(self, *, process_id: str) -> dict[str, Any]:
-        """The canonical object a human approves.
+    # -- canonical identity and financial content -------------------------
+    def identity(
+        self, *, process_id: str, workflow_id: str, document_ref: str = ""
+    ) -> ApprovalIdentity:
+        """Tenant and process identity for this payload. Never taken from a signal."""
+        return ApprovalIdentity(
+            customer_id=self.customer_id,
+            site=self.site,
+            legal_entity=self.legal_entity,
+            company=self.company,
+            process_id=process_id,
+            workflow_id=workflow_id,
+            doctype="Purchase Invoice",
+            subject_ref=f"{self.supplier_ref}:{self.supplier_invoice_number}",
+            document_ref=document_ref,
+        )
 
-        It binds identity (customer, process, Site, legal entity, Company), the document, the
-        supplier, every monetary value, every accounting-relevant item field, the tax rows and the
-        purchase-order reference. Hashing a subset of this would let a material change slip through
-        an approval.
+    def financial_projection(self) -> dict[str, Any]:
+        """The accounting content of this payload, in the shape the read-back is compared in.
+
+        Every field here is one that changes what posts to the ledger. Fields the payload does not
+        express (returns, withholding, discounts, deferred expense, fixed assets, warehouses,
+        templates) are refused by ``unsupported_material_settings`` rather than silently dropped.
         """
         return {
-            "schema": "approval-snapshot/v2",
-            "process_id": process_id,
-            "customer_id": self.customer_id,
-            "site": self.site,
-            "legal_entity": self.legal_entity,
-            "company": self.company,
             "doctype": "Purchase Invoice",
-            "supplier_ref": self.supplier_ref,
-            "supplier_invoice_number": self.supplier_invoice_number,
-            "invoice_date": self.invoice_date.isoformat(),
-            "due_date": self.due_date.isoformat() if self.due_date else None,
-            "currency": self.currency,
-            "net_total": money_str(self.net_total),
-            "tax_total": money_str(self.tax_total),
-            "grand_total": money_str(self.grand_total),
-            "purchase_order_ref": self.purchase_order_ref,
-            "document_sha256": self.document_sha256,
+            "header": {
+                "company": _text(self.company),
+                "supplier": _text(self.supplier_ref),
+                "bill_no": _text(self.supplier_invoice_number),
+                "bill_date": _date_text(self.invoice_date),
+                "posting_date": _date_text(self.posting_date or self.invoice_date),
+                "due_date": _date_text(self.due_date),
+                "currency": _text(self.currency).upper(),
+                "conversion_rate": _rate_text(self.conversion_rate),
+                "credit_to": _text(self.payable_account),
+                "purchase_order": _text(self.purchase_order_ref),
+                "project": _text(self.project),
+                "is_return": "0",
+                "update_stock": "0",
+                "apply_tds": "0",
+            },
             "items": [
                 {
-                    "description": line.description,
-                    "quantity": qty_str(line.quantity),
-                    "unit_price": money_str(line.unit_price),
-                    "net_amount": money_str(line.net_amount),
-                    "tax_rate": qty_str(line.tax_rate),
-                    "tax_amount": money_str(line.tax_amount),
-                    "expense_account": line.expense_account,
-                    "cost_center": line.cost_center,
-                }
-                for line in self.lines
-            ],
-            "taxes": [
-                {
-                    "account_head": self.tax_account,
-                    "rate": qty_str(rate),
-                }
-                for rate in sorted({line.tax_rate for line in self.lines if line.tax_rate > 0})
-            ],
-        }
-
-    def to_erpnext_document(self) -> dict[str, Any]:
-        """The document sent to ERPNext. Its canonical projection is the approval subject."""
-        document: dict[str, Any] = {
-            "doctype": "Purchase Invoice",
-            "company": self.company,
-            "supplier": self.supplier_ref,
-            "bill_no": self.supplier_invoice_number,
-            "bill_date": self.invoice_date.isoformat(),
-            "posting_date": self.invoice_date.isoformat(),
-            "currency": self.currency,
-            "items": [
-                {
-                    "item_name": line.description,
-                    "description": line.description,
+                    "item_code": _text(line.item_code),
+                    "item_name": _text(line.description),
+                    "description": _text(line.description),
                     "qty": qty_str(line.quantity),
+                    "uom": _text(line.uom),
+                    "stock_uom": _text(line.uom),
                     "rate": money_str(line.unit_price),
                     "amount": money_str(line.net_amount),
-                    "expense_account": line.expense_account,
-                    **({"cost_center": line.cost_center} if line.cost_center else {}),
+                    "net_rate": money_str(line.unit_price),
+                    "net_amount": money_str(line.net_amount),
+                    "expense_account": _text(line.expense_account),
+                    "cost_center": _text(line.cost_center),
+                    "project": _text(line.project),
                 }
                 for line in self.lines
             ],
+            "taxes": self._tax_rows(),
+            "totals": {
+                "net_total": money_str(self.net_total),
+                "tax_total": money_str(self.tax_total),
+                "grand_total": money_str(self.grand_total),
+            },
         }
-        taxes = [
-            {
-                "charge_type": "On Net Total",
-                "account_head": self.tax_account or "",
-                "rate": qty_str(rate),
-                "description": f"Tax {qty_str(rate)}%",
-            }
-            for rate in sorted({line.tax_rate for line in self.lines if line.tax_rate > 0})
-        ]
+
+    def _tax_rows(self) -> list[dict[str, Any]]:
+        rows = []
+        for rate in sorted({line.tax_rate for line in self.lines if line.tax_rate > 0}):
+            amount = sum(
+                (line.tax_amount for line in self.lines if line.tax_rate == rate), Decimal("0")
+            )
+            rows.append(
+                {
+                    "charge_type": "On Net Total",
+                    "account_head": _text(self.tax_account),
+                    "cost_center": "",
+                    "rate": qty_str(rate),
+                    "tax_amount": money_str(amount),
+                    "category": "Total",
+                    "add_deduct_tax": "Add",
+                    "description": f"Tax {qty_str(rate)}%",
+                }
+            )
+        return rows
+
+    def to_erpnext_document(self) -> dict[str, Any]:
+        """The document sent to ERPNext. Its projection is what the approval covers."""
+        header = self.financial_projection()["header"]
+        document: dict[str, Any] = {
+            "doctype": "Purchase Invoice",
+            "company": header["company"],
+            "supplier": header["supplier"],
+            "bill_no": header["bill_no"],
+            "bill_date": header["bill_date"],
+            "posting_date": header["posting_date"],
+            "currency": header["currency"],
+            "conversion_rate": header["conversion_rate"],
+            "items": [
+                {
+                    "item_name": row["item_name"],
+                    "description": row["description"],
+                    "qty": row["qty"],
+                    "rate": row["rate"],
+                    "amount": row["amount"],
+                    "net_rate": row["net_rate"],
+                    "net_amount": row["net_amount"],
+                    "expense_account": row["expense_account"],
+                    **({"cost_center": row["cost_center"]} if row["cost_center"] else {}),
+                    **({"item_code": row["item_code"]} if row["item_code"] else {}),
+                    **({"uom": row["uom"]} if row["uom"] else {}),
+                    **({"stock_uom": row["stock_uom"]} if row["stock_uom"] else {}),
+                    **({"project": row["project"]} if row["project"] else {}),
+                }
+                for row in self.financial_projection()["items"]
+            ],
+        }
+        if header["due_date"]:
+            document["due_date"] = header["due_date"]
+        if header["credit_to"]:
+            document["credit_to"] = header["credit_to"]
+        if header["purchase_order"]:
+            document["purchase_order"] = header["purchase_order"]
+        if header["project"]:
+            document["project"] = header["project"]
+        taxes = self.financial_projection()["taxes"]
         if taxes:
-            document["taxes"] = taxes
-        if self.due_date is not None:
-            document["due_date"] = self.due_date.isoformat()
-        if self.purchase_order_ref:
-            document["purchase_order"] = self.purchase_order_ref
+            document["taxes"] = [
+                {
+                    "charge_type": row["charge_type"],
+                    "account_head": row["account_head"],
+                    "rate": row["rate"],
+                    "tax_amount": row["tax_amount"],
+                    "category": row["category"],
+                    "add_deduct_tax": row["add_deduct_tax"],
+                    "description": row["description"],
+                }
+                for row in taxes
+            ]
         return document
 
 
@@ -240,21 +311,19 @@ class Decision(str, Enum):
     REJECTED = "rejected"
 
 
-class ApprovalSignal(BaseModel):
-    """A human decision arriving from the authenticated approval interface.
+class DecisionReference(BaseModel):
+    """A pointer to a decision already recorded in the authoritative store.
 
-    ``decision`` is explicit: the workflow must never infer it, and a rejection must never be able
-    to travel down the approval path.
+    A signal carries no identity and no authority: it says which approval was decided and which
+    recorded decision the sender believes it is. The workflow then loads the record and verifies it,
+    so a forged signal can at most ask a question, never authorize a posting.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     approval_id: str
-    approver_id: str
-    payload_hash: str
     decision: Decision
-    comment: str | None = None
-    acknowledged_warnings: tuple[str, ...] = ()
+    decision_ref: str
 
 
 class SubmitOutcome(BaseModel):
@@ -298,6 +367,7 @@ class ApprovalInfo(BaseModel):
     approval_id: str
     payload_hash: str
     status: str
+    expires_at: str | None = None
 
 
 class SiteBindingInfo(BaseModel):
@@ -355,82 +425,265 @@ class APInvoiceResult(BaseModel):
         return self.state is ProcessState.VERIFIED
 
 
-def erpnext_material_projection(document: Mapping[str, Any]) -> dict[str, Any]:
-    """The material fields of a Purchase Invoice, in the shape the payload defines.
+class UnrepresentableDocument(Exception):
+    """The document carries an accounting setting this platform does not model."""
 
-    Used on both sides of the approval: once when the payload is approved, once on the document
-    ERPNext returns for the draft. Equal projections mean the approved payload is what will post.
+
+#: Header settings that change what posts and that the payload does not express.
+#: Source: erpnext/accounts/doctype/purchase_invoice/purchase_invoice.json at the pinned commit.
+UNSUPPORTED_HEADER_FIELDS: dict[str, str] = {
+    "is_return": "returns (debit notes) are not modelled",
+    "return_against": "a return against another invoice is not modelled",
+    "apply_tds": "tax withholding is not modelled",
+    "tax_withholding_group": "tax withholding is not modelled",
+    "is_internal_supplier": "inter-company invoicing is not modelled",
+    "is_opening": "opening entries are not modelled",
+    "update_stock": "stock-affecting invoices are not modelled",
+    "is_subcontracted": "subcontracted invoices are not modelled",
+    "apply_discount_on": "additional discounts are not modelled",
+    "discount_amount": "additional discounts are not modelled",
+    "additional_discount_percentage": "additional discounts are not modelled",
+    "taxes_and_charges": "a taxes-and-charges template would override the approved tax rows",
+    "tax_category": "a tax category would change the tax computed at posting time",
+    "write_off_amount": "write-offs are not modelled",
+    "write_off_account": "write-offs are not modelled",
+    "amended_from": "amendments are not modelled",
+    "on_hold": "held invoices are not modelled",
+    "update_billed_amount_in_purchase_order": "billed-amount updates are not modelled",
+    "update_billed_amount_in_purchase_receipt": "billed-amount updates are not modelled",
+    "is_paid": "payment state is not part of the invoice",
+    "auto_repeat": "recurring invoices are not modelled",
+}
+
+#: Item settings that change the GL effect and that the payload does not express.
+UNSUPPORTED_ITEM_FIELDS: dict[str, str] = {
+    "is_free_item": "free items are not modelled",
+    "item_tax_template": "per-item tax templates would override the approved tax rows",
+    "deferred_expense_account": "deferred expense is not modelled",
+    "enable_deferred_expense": "deferred expense is not modelled",
+    "is_fixed_asset": "fixed-asset purchases are not modelled",
+    "asset_category": "fixed-asset purchases are not modelled",
+    "warehouse": "stock movement is not modelled",
+    "purchase_receipt": "receipt-linked items are not modelled",
+    "discount_percentage": "item discounts are not modelled",
+    "discount_amount": "item discounts are not modelled",
+    "margin_type": "margin-based rates are not modelled",
+    "margin_rate_or_amount": "margin-based rates are not modelled",
+    "rate_with_margin": "margin-based rates are not modelled",
+    "landed_cost_voucher_amount": "landed cost is not modelled",
+    "batch_no": "batch tracking is not modelled",
+    "serial_no": "serial tracking is not modelled",
+    "delivered_by_supplier": "supplier delivery is not modelled",
+}
+
+
+def _is_set(value: Any) -> bool:
+    if value is None:
+        return False
+    if isinstance(value, str):
+        return value.strip() not in ("", "0")
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float, Decimal)):
+        return Decimal(str(value)) != 0
+    if isinstance(value, (list, tuple, dict)):
+        return len(value) > 0
+    return True
+
+
+def unsupported_material_settings(document: Mapping[str, Any]) -> tuple[str, ...]:
+    """Accounting settings present on a document that the payload cannot represent.
+
+    The platform refuses these instead of dropping them: a setting it cannot express is a material
+    fact it cannot verify, and an unverifiable posting is not an authorized one.
     """
-    items = [
-        {
-            "item_name": str(row.get("item_name") or row.get("description") or ""),
-            "qty": qty_str(row.get("qty", 0)),
-            "rate": money_str(row.get("rate", 0)),
-            "amount": money_str(row.get("amount", 0)),
-            "expense_account": str(row.get("expense_account") or ""),
-            "cost_center": str(row.get("cost_center") or ""),
-        }
-        for row in document.get("items", []) or []
-    ]
+    reasons: list[str] = []
+    for field_name, reason in UNSUPPORTED_HEADER_FIELDS.items():
+        if _is_set(document.get(field_name)):
+            reasons.append(f"header.{field_name}: {reason}")
+    for index, row in enumerate(document.get("items", []) or []):
+        for field_name, reason in UNSUPPORTED_ITEM_FIELDS.items():
+            if _is_set(row.get(field_name)):
+                reasons.append(f"items[{index}].{field_name}: {reason}")
+    for index, row in enumerate(document.get("taxes", []) or []):
+        charge_type = str(row.get("charge_type") or "")
+        if charge_type and charge_type != "On Net Total":
+            reasons.append(
+                f"taxes[{index}].charge_type: {charge_type} is not modelled"
+            )
+        add_deduct = str(row.get("add_deduct_tax") or "")
+        if add_deduct and add_deduct != "Add":
+            reasons.append(f"taxes[{index}].add_deduct_tax: {add_deduct} is not modelled")
+        category = str(row.get("category") or "")
+        if category and category != "Total":
+            reasons.append(f"taxes[{index}].category: {category} is not modelled")
+        for flag in ("included_in_print_rate", "dont_recompute_tax"):
+            if _is_set(row.get(flag)):
+                reasons.append(f"taxes[{index}].{flag}: this tax treatment is not modelled")
+    return tuple(reasons)
+
+
+def financial_projection_of_document(document: Mapping[str, Any]) -> dict[str, Any]:
+    """The accounting content of a document ERPNext returned, in the approved payload's shape."""
+    items = []
+    for row in document.get("items", []) or []:
+        uom = _text(row.get("uom") or row.get("stock_uom"))
+        rate = money_str(row.get("rate", 0))
+        amount = money_str(row.get("amount", 0))
+        items.append(
+            {
+                "item_code": _text(row.get("item_code")),
+                "item_name": _text(row.get("item_name") or row.get("description")),
+                "description": _text(row.get("description") or row.get("item_name")),
+                "qty": qty_str(row.get("qty", 0)),
+                "uom": uom,
+                "stock_uom": _text(row.get("stock_uom") or uom),
+                "rate": rate,
+                "amount": amount,
+                "net_rate": money_str(row.get("net_rate", rate)),
+                "net_amount": money_str(row.get("net_amount", amount)),
+                "expense_account": _text(row.get("expense_account")),
+                "cost_center": _text(row.get("cost_center")),
+                "project": _text(row.get("project")),
+            }
+        )
     taxes = [
         {
-            "charge_type": str(row.get("charge_type") or ""),
-            "account_head": str(row.get("account_head") or ""),
+            "charge_type": _text(row.get("charge_type")),
+            "account_head": _text(row.get("account_head")),
+            "cost_center": _text(row.get("cost_center")),
             "rate": qty_str(row.get("rate", 0)),
-            "description": str(row.get("description") or ""),
+            "tax_amount": money_str(row.get("tax_amount", 0)),
+            "category": _text(row.get("category")),
+            "add_deduct_tax": _text(row.get("add_deduct_tax")),
+            "description": _text(row.get("description")),
         }
         for row in document.get("taxes", []) or []
     ]
-    projection: dict[str, Any] = {
+    net_total = sum((Decimal(row["amount"]) for row in items), Decimal("0"))
+    grand_total = _decimal_or(document.get("grand_total"), net_total)
+    tax_total = (
+        sum((Decimal(row["tax_amount"]) for row in taxes), Decimal("0"))
+        if taxes
+        else grand_total - net_total
+    )
+    return {
         "doctype": "Purchase Invoice",
-        "company": str(document.get("company") or ""),
-        "supplier": str(document.get("supplier") or ""),
-        "bill_no": str(document.get("bill_no") or ""),
-        "bill_date": str(document.get("bill_date") or "")[:10],
-        "posting_date": str(document.get("posting_date") or "")[:10],
-        "currency": str(document.get("currency") or ""),
+        "header": {
+            "company": _text(document.get("company")),
+            "supplier": _text(document.get("supplier")),
+            "bill_no": _text(document.get("bill_no")),
+            "bill_date": _date_text(document.get("bill_date")),
+            "posting_date": _date_text(document.get("posting_date")),
+            "due_date": _date_text(document.get("due_date")),
+            "currency": _text(document.get("currency")).upper(),
+            "conversion_rate": _rate_text(document.get("conversion_rate")),
+            "credit_to": _text(document.get("credit_to")),
+            "purchase_order": _text(document.get("purchase_order")),
+            "project": _text(document.get("project")),
+            "is_return": "1" if _is_set(document.get("is_return")) else "0",
+            "update_stock": "1" if _is_set(document.get("update_stock")) else "0",
+            "apply_tds": "1" if _is_set(document.get("apply_tds")) else "0",
+        },
         "items": items,
         "taxes": taxes,
+        "totals": {
+            "net_total": money_str(net_total),
+            "tax_total": money_str(tax_total),
+            "grand_total": money_str(grand_total),
+        },
     }
-    if document.get("due_date"):
-        projection["due_date"] = str(document["due_date"])[:10]
-    if document.get("purchase_order"):
-        projection["purchase_order"] = str(document["purchase_order"])
-    return projection
 
 
-def approval_subject(payload: "SupplierInvoicePayload", *, process_id: str) -> dict[str, Any]:
-    """The exact object a human approves: the canonical snapshot, not a document subset."""
-    return payload.approval_snapshot(process_id=process_id)
+def first_projection_difference(
+    expected: Mapping[str, Any], actual: Mapping[str, Any], path: str = ""
+) -> str:
+    """A human-readable location for the first accounting difference between two projections."""
+    for key in sorted(set(expected) | set(actual)):
+        left = expected.get(key)
+        right = actual.get(key)
+        where = f"{path}.{key}" if path else key
+        if isinstance(left, Mapping) and isinstance(right, Mapping):
+            found = first_projection_difference(left, right, where)
+            if found:
+                return found
+            continue
+        if isinstance(left, list) and isinstance(right, list):
+            if len(left) != len(right):
+                return f"{where}: {len(left)} rows approved, {len(right)} on the document"
+            for index, (one, other) in enumerate(zip(left, right)):
+                if isinstance(one, Mapping) and isinstance(other, Mapping):
+                    found = first_projection_difference(one, other, f"{where}[{index}]")
+                    if found:
+                        return found
+                elif one != other:
+                    return f"{where}[{index}]: {one!r} approved, {other!r} on the document"
+            continue
+        if left != right:
+            return f"{where}: {left!r} approved, {right!r} on the document"
+    return ""
+
+
+def approval_subject(
+    payload: "SupplierInvoicePayload", *, process_id: str, workflow_id: str = ""
+) -> dict[str, Any]:
+    """The canonical snapshot a human approves: tenant and process identity plus accounting content."""
+    return build_snapshot(
+        payload.identity(process_id=process_id, workflow_id=workflow_id),
+        payload.financial_projection(),
+    )
 
 
 def draft_matches_approval(
-    payload: "SupplierInvoicePayload", draft: Mapping[str, Any]
+    payload: "SupplierInvoicePayload",
+    draft: Mapping[str, Any],
+    *,
+    process_id: str = "",
+    workflow_id: str = "",
 ) -> tuple[bool, str]:
-    """Compare an ERPNext draft's stored material fields against the approved snapshot."""
-    snapshot = payload.approval_snapshot(process_id="")
-    projection = erpnext_material_projection(draft)
-    if money_str(draft.get("grand_total", 0)) != snapshot["grand_total"]:
-        return False, "grand_total differs"
-    if str(draft.get("currency", "")).upper() != snapshot["currency"]:
-        return False, "currency differs"
-    if str(draft.get("supplier", "")) != snapshot["supplier_ref"]:
-        return False, "supplier differs"
-    if str(draft.get("company", "")) != snapshot["company"]:
-        return False, "company differs"
-    if str(draft.get("bill_no", "")) != snapshot["supplier_invoice_number"]:
-        return False, "supplier invoice number differs"
-    approved_items = [
-        (i["item_name"], i["qty"], i["rate"], i["amount"], i["expense_account"], i["cost_center"])
-        for i in projection["items"]
-    ]
-    expected_items = [
-        (i["description"], i["quantity"], i["unit_price"], i["net_amount"], i["expense_account"], i["cost_center"] or "")
-        for i in snapshot["items"]
-    ]
-    if approved_items != expected_items:
-        return False, "item lines differ"
+    """Compare the document ERPNext stored against the approved snapshot, both directions."""
+    unsupported = unsupported_material_settings(draft)
+    if unsupported:
+        return False, "the document carries an accounting setting the platform cannot verify: " + (
+            unsupported[0]
+        )
+    expected = payload.financial_projection()
+    actual = financial_projection_of_document(draft)
+    difference = first_projection_difference(expected, actual)
+    if difference:
+        return False, difference
+    if approval_subject(payload, process_id=process_id, workflow_id=workflow_id) != build_snapshot(
+        payload.identity(process_id=process_id, workflow_id=workflow_id), actual
+    ):
+        return False, "the document does not reproduce the approved snapshot"
     return True, "matches"
+
+
+def _text(value: Any) -> str:
+    return "" if value is None else str(value)
+
+
+def _date_text(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, date):
+        return value.isoformat()
+    return str(value)[:10]
+
+
+def _rate_text(value: Any) -> str:
+    if value is None:
+        return "1.000000"
+    return format(Decimal(str(value)).quantize(Decimal("0.000001")), "f")
+
+
+def _decimal_or(value: Any, fallback: Decimal) -> Decimal:
+    if value is None:
+        return fallback
+    try:
+        return Decimal(str(value))
+    except Exception:  # pragma: no cover - defensive
+        return fallback
 
 
 def payload_of(request: APInvoiceRequest, *, site: str, company: str) -> SupplierInvoicePayload:
