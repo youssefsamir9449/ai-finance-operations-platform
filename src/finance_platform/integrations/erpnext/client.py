@@ -328,7 +328,7 @@ class ErpNextClient(FrappeClient):
     def _operation_for(self, route: ErpRoute) -> str | None:
         return {
             "list": self.GL_READ_OPERATION if route.doctype == "GL Entry" else self.READ_OPERATION,
-            "get": self.READ_OPERATION, "create": self.WRITE_OPERATION,
+            "get": self.GL_READ_OPERATION if route.doctype == "GL Entry" else self.READ_OPERATION, "create": self.WRITE_OPERATION,
             "update": self.WRITE_OPERATION, "count": self.GL_READ_OPERATION,
             "submit": self.SUBMIT_OPERATION, "precision": self.GL_READ_OPERATION,
             "probe": self.GL_READ_OPERATION if route.doctype == "GL Entry" else self.READ_OPERATION,
