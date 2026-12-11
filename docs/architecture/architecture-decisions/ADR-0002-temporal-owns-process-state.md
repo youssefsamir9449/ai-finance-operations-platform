@@ -3,6 +3,10 @@
 - Status: accepted
 - Date: 2026-12-11
 
+> **Note (ADR-0015).** Fuorix is retired from the selected architecture. Where this record names
+> it as part of the stack, read the native Frappe stack: Frappe CRM for the agency's sales CRM and
+> the agency's own ERPNext for its operational and accounting records.
+
 ## Context
 
 Finance processes are long-running, must survive restarts, must pause for human approval, and must

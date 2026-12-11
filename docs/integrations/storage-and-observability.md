@@ -31,7 +31,7 @@ Not implemented in the bootstrap: the S3 client. The storage contract exists as 
 ## Observability
 
 - **OpenTelemetry** is the instrumentation standard: traces, metrics and logs share one
-  `trace_id`. The correlation id used across Fuorix, Temporal, Euron and ERPNext is the platform's
+  `trace_id`. The correlation id used across the agency Frappe Site, Temporal, Euron and ERPNext is the platform's
   own `correlation_id`, propagated as an HTTP header and stored in evidence; it is deliberately
   separate from `trace_id` so that evidence remains joinable after trace retention expires.
 - **Langfuse** may be added for LLM traces, evaluation, latency, token usage and agent cost. It is

@@ -7,6 +7,27 @@ The HTTP API itself belongs to the **Frappe framework**, a separate project. Its
 reviewed and pinned in the next section, because the submit path this adapter uses is defined there,
 not in ERPNext.
 
+## One Frappe transport, two ERPNext roles
+
+This document covers ERPNext in both of its roles, and they are different Sites with different
+owners:
+
+| | Customer Site | Agency Site |
+| --- | --- | --- |
+| Whose books | One customer, one Site, one or more legal Companies (ADR-0003) | The agency's own |
+| Client | `ErpNextClient` | `AgencyErpNext` over the shared `FrappeClient` |
+| What the platform does there | Reads the document, creates a draft, submits after approval, reads the document and its GL back to verify the accounting effect | Creates drafts of agency `Customer`, `Quotation`, `Project`, `Task`, `Timesheet`, `Sales Invoice` and `Payment Entry`. It never submits an agency document: that goes through the approval path |
+| Credentials | One service account per customer, in OpenBao under that customer's path | One integration credential for the agency Site, in OpenBao at `secret/data/platform/agency-frappe` |
+
+The resource routes, the count route, submission and the strict envelope validation live once, in
+`integrations/frappe/client.py`, and both clients inherit them. The GL contract below is specific to
+`ErpNextClient` and stays there.
+
+Agency operations are deliberately typed and narrow. Every value the platform cannot know (a naming
+series, a selling price list, the receivable account, exchange rates) is supplied by the caller and
+refused when missing, because inventing one would write a real document into the agency's books under
+a guess. Each create is a draft; there is no submit method on `AgencyErpNext`.
+
 ## Two access paths to the same Site
 
 ERPNext is both our system of record and the customer's accounting application (ADR-0010). Two

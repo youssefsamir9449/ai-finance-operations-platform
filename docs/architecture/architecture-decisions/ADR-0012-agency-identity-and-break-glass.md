@@ -4,6 +4,10 @@
 - Date: 2026-12-11
 - Relates to: ADR-0010 (four identity classes), ADR-0011 (posting authority)
 
+> **Note (ADR-0015).** Fuorix is retired from the selected architecture. Where this record names
+> it as part of the stack, read the native Frappe stack: Frappe CRM for the agency's sales CRM and
+> the agency's own ERPNext for its operational and accounting records.
+
 ## Context
 
 The agency operates several identity stores that it does not share: its own platform identity, Fuorix,

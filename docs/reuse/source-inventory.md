@@ -7,7 +7,7 @@ the tip of the default branch at review time (2026-12-11).
 
 | # | Repository | Role | Default branch | Pinned commit | Licence | Language |
 | --- | --- | --- | --- | --- | --- | --- |
-| 1 | `ahmadshahzadl/agency-ops` (Fuorix) | Agency operations | `main` | `4237e223377564f1bc3fbbc4e944d259ea48608d` | GPL-3.0 | Python / TypeScript |
+| 1 | `ahmadshahzadl/agency-ops` (Fuorix) | Agency operations — **retired, see ADR-0015** | `main` | `4237e223377564f1bc3fbbc4e944d259ea48608d` | GPL-3.0 | Python / TypeScript |
 | 2 | `euron-sde-team/euron-open-agent-os` | Agent runtime | `main` | `5b5545edb03871171eaaa1dc78fed252e7c5cf87` | MIT | Python / TypeScript |
 | 3 | `frappe/erpnext` | Accounting system of record | `develop` | `58f9eef4af9a05a9a37e20d095716f0da49e7edf` | GPL-3.0 | Python |
 | 4 | `frappe/press` | Site infrastructure | `develop` | `f8fd8382f5e10ab9a50f1d3f56d161ff3375da46` | AGPL-3.0 | Python |
@@ -23,10 +23,12 @@ the tip of the default branch at review time (2026-12-11).
 
 ## What was inspected, per repository
 
-### 1. Fuorix (`ahmadshahzadl/agency-ops`) — GPL-3.0 — **provisional**
+### 1. Fuorix (`ahmadshahzadl/agency-ops`) — GPL-3.0 — **evaluated, then retired**
 
-Provisional as a core dependency: see ADR-0014 for the capability comparison against Frappe CRM and
-ERPNext, the three genuine gaps, and why the finance path must not depend on it.
+Retired from the selected architecture by ADR-0015. This entry is kept as the record of what was
+read when the dependency was considered, because it is the evidence behind the capability comparison
+in ADR-0014 and the decision to replace it with Frappe CRM and the agency's own ERPNext. Nothing
+here is an active dependency, and no Fuorix code was ever copied into this repository.
 
 - `backend/app/main.py`: FastAPI app, 36 routers mounted under `app.api.v1`.
 - `backend/app/api/v1/*.py`: `auth`, `clients`, `projects`, `tasks`, `quotes`, `agreements`,

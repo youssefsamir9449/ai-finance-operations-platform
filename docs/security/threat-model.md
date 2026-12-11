@@ -38,7 +38,7 @@ reach customer financial data and accounting systems.
 | T9 | Evidence tampering | Hash-linked append-only chain; evidence export to object storage | implemented at unit level |
 | T10 | Supply-chain or licence contamination | No upstream code copied; licence register per dependency; API-only consumption of copyleft systems | implemented (documented) |
 | T11 | Agent scope expansion through role inheritance | No role inheritance across customers; tool scope minted per run; a run cannot extend its own scope | designed; Euron-side behaviour unverified |
-| T12 | Audit trail split across systems | Correlation id propagated to Fuorix, Temporal, Euron, ERPNext and evidence | implemented in code paths; not exercised across live systems |
+| T12 | Audit trail split across systems | Correlation id propagated to the agency Frappe Site, Temporal, Euron, ERPNext and evidence | implemented in code paths; not exercised across live systems |
 | T13 | Document parser compromise (malicious PDF) | Isolated conversion service with resource limits and timeouts | designed; service not built |
 | T14 | Operator reads customer data | Platform stores no document bytes and no balances; access to object storage is separately authorized and audited | designed |
 | T15 | Customer account compromise (credential stuffing, phishing, shared password) | Individual accounts per user, no shared logins, ERPNext password policy and session controls, disable-user flow clears sessions | designed; ERPNext mechanisms read in source, not configured or tested |

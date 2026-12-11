@@ -7,7 +7,7 @@ way. The rule from ADR-0006 applies: no GPL-3.0, AGPL-3.0 or MPL-2.0 code enters
 
 | System | Reuse method | What we take | What we deliberately do not take |
 | --- | --- | --- | --- |
-| Fuorix | Deploy unmodified; call `/api/v1` | Customers, projects, operational tasks, agreements as references | Its invoice/payment model as accounting; its RBAC as our authorization; its frontend |
+| ~~Fuorix~~ (**retired**, ADR-0015) | Was: deploy unmodified and call `/api/v1` | Nothing now. Its roles are covered natively: Frappe CRM for leads, contacts, organizations and deals, agency ERPNext for quotations, projects, tasks, timesheets, invoices and payments | Its invoice/payment model as accounting; its RBAC as our authorization; its frontend. Not deployed, not called, not required |
 | Euron | Deploy unmodified; call `/api/v1` | Agent definitions, runs, budgets, tool approvals, run history | Its project boundary as proof of isolation; its run state as finance process state |
 | ERPNext | Deploy unmodified, one Site per customer; call REST | The whole accounting domain | Any schema, controller or report code; any balance copy |
 | Frappe Press | Deploy unmodified; call `/api/method/press.api.*` | Site lifecycle, backups, monitoring | Bench/server/database management logic; Press state as our state |

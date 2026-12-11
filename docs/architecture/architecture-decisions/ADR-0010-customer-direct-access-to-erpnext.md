@@ -4,6 +4,10 @@
 - Date: 2026-12-11
 - Extends: ADR-0003 (one Site per customer), ADR-0008 (Press stays internal), ADR-0005 (approvals)
 
+> **Note (ADR-0015).** Fuorix is retired from the selected architecture. Where this record names
+> it as part of the stack, read the native Frappe stack: Frappe CRM for the agency's sales CRM and
+> the agency's own ERPNext for its operational and accounting records.
+
 ## Context
 
 ADR-0003 established one independently provisioned ERPNext Site and database per customer, with the

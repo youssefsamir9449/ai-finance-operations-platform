@@ -251,7 +251,7 @@ There is no identity provider in this deployment, so **the correction operation 
 production**. `UnavailableIdentityVerifier` refuses every assertion, and no activity exposes an
 unauthenticated correction endpoint. Gate A13 covers the identity provider.
 
-**What is mocked.** Every adapter is a fake: ERPNext, Euron, Fuorix, OpenBao and Docling. The mock
+**What is mocked.** Every adapter is a fake: ERPNext, Euron, OpenBao and Docling. The mock
 proves the control flow and the refusal paths, not that ERPNext, Euron or Docling behave as modelled.
 The document path stops at a typed boundary: extraction produces `ExtractedDocument`,
 `normalise_invoice` produces `NormalizedInvoice` with per-field evidence, and a required field that

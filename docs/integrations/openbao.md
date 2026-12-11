@@ -5,9 +5,9 @@ Upstream: `openbao/openbao`, reviewed at commit `c04f585653d7bf9769b7c7c39487239
 
 ## Role in the platform
 
-OpenBao holds every secret the platform uses: per-customer ERPNext API credentials, Fuorix service
-credentials, Euron project API keys, banking connector secrets, storage credentials and the
-platform's own service credentials. Secrets never appear in application configuration files,
+OpenBao holds every secret the platform uses: per-customer ERPNext API credentials, the agency
+Frappe Site's integration credential, Euron project API keys, banking connector secrets, storage
+credentials and the platform's own service credentials. Secrets never appear in application configuration files,
 repository content, logs or agent prompts.
 
 ## What was verified
@@ -23,7 +23,7 @@ repository content, logs or agent prompts.
 secret/data/customers/{customer_id}/erpnext        {api_key, api_secret, site_url}
 secret/data/customers/{customer_id}/euron          {api_key, project_id}
 secret/data/customers/{customer_id}/banking/{ref}  {connector credentials}
-secret/data/platform/fuorix                        {base_url, username, password}
+secret/data/platform/agency-frappe                 {base_url, api_key, api_secret}
 secret/data/platform/storage                       {access_key, secret_key, bucket}
 ```
 

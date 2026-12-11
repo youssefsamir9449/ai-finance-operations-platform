@@ -173,12 +173,17 @@ whether a financial transaction may be posted.
 
 ```sql
 create table customer_scope (
-  customer_id      text primary key,
-  display_name     text not null,
-  fuorix_client_id text not null,
-  euron_project_id text not null,
-  erpnext_site     text not null,
-  created_at       timestamptz not null default now()
+  customer_id       text primary key,
+  display_name      text not null,
+  euron_project_id  text not null,
+  erpnext_site      text not null,
+  -- agency-side references (ADR-0015): the records stay in Frappe CRM and the agency ERPNext
+  crm_organization  text,
+  crm_contact       text,
+  crm_deal          text,
+  erpnext_customer  text,
+  agency_project    text,
+  created_at        timestamptz not null default now()
 );
 
 create table legal_entity (
