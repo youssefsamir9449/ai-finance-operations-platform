@@ -93,6 +93,23 @@ class IdempotencyStore(Protocol):
 
     def mark_uncertain(self, key: str, *, detail: str) -> IdempotencyRecord: ...
 
+    def transition(
+        self,
+        key: str,
+        *,
+        expected: tuple[OperationState, ...],
+        state: OperationState,
+        detail: str = "",
+        remote_ref: str | None = None,
+    ) -> IdempotencyRecord | None:
+        """Move the record only if it is still in one of `expected` states.
+
+        Returns None when the record was not in an expected state, which is how a stale attempt
+        learns that another worker already finished the operation: it must not overwrite a terminal
+        state, and it must not invalidate an operation that is still in progress.
+        """
+        ...
+
     def get(self, key: str) -> IdempotencyRecord | None: ...
 
 
@@ -155,6 +172,25 @@ class InMemoryIdempotencyStore:
 
     def get(self, key: str) -> IdempotencyRecord | None:
         return self.records.get(key)
+
+    def transition(
+        self,
+        key: str,
+        *,
+        expected: tuple[OperationState, ...],
+        state: OperationState,
+        detail: str = "",
+        remote_ref: str | None = None,
+    ) -> IdempotencyRecord | None:
+        record = self.records.get(key)
+        if record is None or record.state not in expected:
+            return None
+        return self._replace(
+            key,
+            state=state,
+            detail=detail or record.detail,
+            remote_ref=record.remote_ref if remote_ref is None else remote_ref,
+        )
 
 
 @dataclass(frozen=True)
@@ -225,26 +261,50 @@ class IdempotentWriter:
                 f"{key} was recorded as failed ({record.detail}); a new attempt needs a new key"
             )
 
+        if record.state is OperationState.PENDING and not created_now and not self._expired(record):
+            raise OperationInProgress(
+                f"{key} is held by another attempt; creating again could duplicate the document"
+            )
+
         if record.state is OperationState.UNCERTAIN or (
-            record.state is OperationState.PENDING and self._expired(record)
+            record.state is OperationState.PENDING and not created_now
         ):
+            # An expired claim is not permission to create again: the earlier attempt may have
+            # created the document and died before recording it. Reconciliation is the only way
+            # forward, and a reconciliation that does not find the document is not proof that it was
+            # never created, so the operation stays blocked instead of being retried.
             found = self._reconcile(key, reconcile)
             if found is not None:
-                self.store.complete(key, remote_ref=found)
+                self._transition(
+                    key,
+                    expected=(OperationState.PENDING, OperationState.UNCERTAIN),
+                    state=OperationState.SUCCEEDED,
+                    remote_ref=found,
+                    detail="reconciled against the remote side",
+                )
                 return WriteResult(
                     remote_ref=found,
                     created=False,
                     reused=True,
                     detail="reconciled against the remote side",
                 )
-            if record.state is OperationState.UNCERTAIN:
-                raise UncertainOperation(
-                    f"{key} has an unknown remote outcome and could not be reconciled "
-                    f"({record.detail}); creating again could duplicate the document"
+            if record.state is OperationState.PENDING:
+                self._transition(
+                    key,
+                    expected=(OperationState.PENDING,),
+                    state=OperationState.UNCERTAIN,
+                    detail=(
+                        "an earlier attempt claimed this key and did not record an outcome; "
+                        "reconciliation found nothing, which does not prove the write did not happen"
+                    ),
                 )
-        elif record.state is OperationState.PENDING and not created_now:
-            raise OperationInProgress(
-                f"{key} is held by another attempt; creating again could duplicate the document"
+                raise UncertainOperation(
+                    f"{key} was claimed by an earlier attempt that did not finish, and reconciliation "
+                    "could not establish its outcome; creating again could duplicate the document"
+                )
+            raise UncertainOperation(
+                f"{key} has an unknown remote outcome and could not be reconciled "
+                f"({record.detail}); creating again could duplicate the document"
             )
 
         if find_existing is not None:
@@ -273,6 +333,26 @@ class IdempotentWriter:
             raise
         self.store.complete(key, remote_ref=remote_ref)
         return WriteResult(remote_ref=remote_ref, created=True)
+
+    def _transition(
+        self,
+        key: str,
+        *,
+        expected: tuple[OperationState, ...],
+        state: OperationState,
+        detail: str = "",
+        remote_ref: str | None = None,
+    ) -> None:
+        """A conditional transition; losing the race is a refusal, not a silent overwrite."""
+        updated = self.store.transition(
+            key, expected=expected, state=state, detail=detail, remote_ref=remote_ref
+        )
+        if updated is None:
+            current = self.store.get(key)
+            raise OperationInProgress(
+                f"{key} changed state while this attempt was running "
+                f"(now {current.state.value if current else 'missing'}); refusing to overwrite it"
+            )
 
     def _reconcile(
         self, key: str, reconcile: Callable[[], str | None] | None

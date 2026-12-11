@@ -130,6 +130,49 @@ class SqlIdempotencyStore:
             connection.close()
         return _record(row) if row is not None else None
 
+    def transition(
+        self,
+        key: str,
+        *,
+        expected: tuple[OperationState, ...],
+        state: OperationState,
+        detail: str = "",
+        remote_ref: str | None = None,
+    ) -> IdempotencyRecord | None:
+        """Compare-and-set: the WHERE clause carries the states this attempt is allowed to move from."""
+        if not expected:  # pragma: no cover - the writer always names its expected states
+            raise IdempotencyStoreUnavailable("a transition must name the states it may move from")
+        placeholders = ", ".join("?" for _ in expected)
+        assignments = ["state = ?", "updated_at = ?"]
+        values: list[object] = [state.value, datetime.now(tz=timezone.utc).isoformat()]
+        if detail:
+            assignments.append("detail = ?")
+            values.append(detail)
+        if remote_ref is not None:
+            assignments.append("remote_ref = ?")
+            values.append(remote_ref)
+        values.append(key)
+        values.extend(item.value for item in expected)
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            cursor = connection.execute(
+                f"UPDATE external_operations SET {', '.join(assignments)} "
+                f"WHERE idempotency_key = ? AND state IN ({placeholders})",
+                tuple(values),
+            )
+            row = connection.execute(
+                "SELECT * FROM external_operations WHERE idempotency_key = ?", (key,)
+            ).fetchone()
+            connection.execute("COMMIT")
+        except sqlite3.Error as exc:
+            raise IdempotencyStoreUnavailable(f"the idempotency transition failed: {exc}") from exc
+        finally:
+            connection.close()
+        if cursor.rowcount == 0 or row is None:
+            return None
+        return _record(row)
+
     def _update(
         self,
         key: str,
