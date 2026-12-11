@@ -35,6 +35,7 @@ from finance_platform.domain.idempotency import (
 from finance_platform.integrations.base import PermanentError
 from finance_platform.integrations.frappe.client import (
     ROUTE_PARAMS,
+    DoctypeProbe,
     FrappeClient,
     _normalise_url,
     resource_route,
@@ -607,13 +608,13 @@ class FrappeCrmClient(FrappeClient):
         return self.get_deal(result.remote_ref)
 
     # -- readiness -------------------------------------------------------
+    def doctype_probes(self) -> tuple[DoctypeProbe, ...]:
+        """Every CRM DocType with the reason it is or is not readable."""
+        return tuple(self.probe_doctype(doctype) for doctype in CRM_REQUIRED_DOCTYPES)
+
     def missing_doctypes(self) -> tuple[str, ...]:
         """The CRM DocTypes this credential cannot read on this Site."""
-        return tuple(
-            doctype
-            for doctype in CRM_REQUIRED_DOCTYPES
-            if not self.doctype_available(doctype)
-        )
+        return tuple(probe.doctype for probe in self.doctype_probes() if not probe.available)
 
     # -- internals -------------------------------------------------------
     def _first_name(self, doctype: str, filters: Sequence[Sequence[Any]]) -> str | None:

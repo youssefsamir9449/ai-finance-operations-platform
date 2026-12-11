@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 from finance_platform.api import app as app_module
 from finance_platform.api.app import create_app
 from finance_platform.config import Environment, Settings
-from finance_platform.integrations.base import MalformedResponse
+from finance_platform.integrations.base import CapabilityReason, MalformedResponse
 from finance_platform.integrations.frappe.client import FrappeClient
 from finance_platform.integrations.readiness import (
     CapabilityCheck,
@@ -214,9 +214,12 @@ def _client(handler) -> FrappeClient:  # type: ignore[no-untyped-def]
 
 
 def test_a_two_hundred_with_a_null_body_is_not_a_readable_doctype():
+    """A malformed answer is its own reason now, and it is still never a readable DocType."""
     client = _client(lambda _request: httpx.Response(200, json={"data": None}))
-    with pytest.raises(MalformedResponse):
-        client.doctype_available("CRM Lead")
+    probe = client.probe_doctype("CRM Lead")
+    assert probe.available is False
+    assert probe.reason is CapabilityReason.MALFORMED
+    assert client.doctype_available("CRM Lead") is False
 
 
 def test_a_two_hundred_with_an_html_page_is_not_a_readable_doctype():
@@ -228,9 +231,12 @@ def test_a_two_hundred_with_an_html_page_is_not_a_readable_doctype():
 
 
 def test_a_two_hundred_with_a_data_object_is_not_a_readable_doctype():
+    """Same: the reason names the malformed answer instead of raising past the caller."""
     client = _client(lambda _request: httpx.Response(200, json={"data": {"name": "CRM-LEAD-1"}}))
-    with pytest.raises(MalformedResponse):
-        client.doctype_available("CRM Lead")
+    probe = client.probe_doctype("CRM Lead")
+    assert probe.available is False
+    assert probe.reason is CapabilityReason.MALFORMED
+    assert client.doctype_available("CRM Lead") is False
 
 
 def test_a_valid_empty_list_proves_the_doctype_is_readable():

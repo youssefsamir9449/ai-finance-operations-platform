@@ -21,8 +21,9 @@ from __future__ import annotations
 import asyncio
 import inspect
 from dataclasses import dataclass, field
-from typing import Protocol
+from typing import Any, Protocol
 
+from finance_platform.integrations.base import CapabilityReason
 from finance_platform.config import (
     READINESS_UNVERIFIED,
     IntegrationState,
@@ -46,19 +47,34 @@ from finance_platform.security.authorization import (
 from finance_platform.security.context import ActorContext, ActorKind, Permission
 
 
+#: What each reason means for a readiness answer. Nothing maps to a ready state except an answer.
+REASON_STATES: dict[CapabilityReason, ReadinessState] = {
+    CapabilityReason.AVAILABLE: ReadinessState.HEALTHY,
+    CapabilityReason.NOT_INSTALLED: ReadinessState.CAPABILITY_UNAVAILABLE,
+    CapabilityReason.PERMISSION_DENIED: ReadinessState.PERMISSION_DENIED,
+    CapabilityReason.AUTHORIZATION_UNAVAILABLE: ReadinessState.AUTHORIZATION_UNAVAILABLE,
+    CapabilityReason.MALFORMED: ReadinessState.MALFORMED_RESPONSE,
+    CapabilityReason.TIMEOUT: ReadinessState.SERVICE_UNAVAILABLE,
+    CapabilityReason.SERVICE_UNAVAILABLE: ReadinessState.SERVICE_UNAVAILABLE,
+    CapabilityReason.NOT_ESTABLISHED: ReadinessState.NOT_ESTABLISHED,
+    CapabilityReason.NOT_PROBED: ReadinessState.NOT_PROBED,
+}
+
+
 @dataclass(frozen=True)
 class CapabilityCheck:
-    """One capability, and whether it was established."""
+    """One capability, whether it was established, and why not when it was not."""
 
     name: str
     available: bool
     detail: str = ""
+    reason: CapabilityReason = CapabilityReason.AVAILABLE
 
     @property
     def state(self) -> ReadinessState:
-        return (
-            ReadinessState.HEALTHY if self.available else ReadinessState.CAPABILITY_UNAVAILABLE
-        )
+        if self.available:
+            return ReadinessState.HEALTHY
+        return REASON_STATES.get(self.reason, ReadinessState.NOT_ESTABLISHED)
 
 
 @dataclass(frozen=True)
@@ -77,6 +93,16 @@ class CapabilityReport:
         return {
             check.name: ("available" if check.available else "missing")
             for check in self.checks
+        }
+
+    def reasons(self) -> dict[str, str]:
+        """Why each capability answered the way it did, for an operator reading /readyz."""
+        return {check.name: check.reason.value for check in self.checks}
+
+    def details(self) -> dict[str, str]:
+        """The same, with the detail line, which never carries a secret: the probes read metadata."""
+        return {
+            check.name: check.detail for check in self.checks if check.detail
         }
 
 
@@ -153,18 +179,9 @@ def check_agency_frappe(
     """
     checks: list[CapabilityCheck] = []
     if crm is not None:
-        checks.extend(
-            _checks("crm", CRM_REQUIRED_DOCTYPES, crm.missing_doctypes(), "CRM DocType")
-        )
+        checks.extend(_checks("crm", crm.doctype_probes(), "CRM DocType"))
     if agency is not None:
-        checks.extend(
-            _checks(
-                "agency_erpnext",
-                AGENCY_REQUIRED_DOCTYPES,
-                agency.missing_doctypes(),
-                "DocType",
-            )
-        )
+        checks.extend(_checks("agency_erpnext", agency.doctype_probes(), "DocType"))
     return CapabilityReport(tuple(checks))
 
 
@@ -175,34 +192,39 @@ def check_temporal(probe: TemporalProbe | None) -> CapabilityCheck:
             "temporal:connectivity",
             False,
             "no Temporal connectivity probe was configured, so reachability was not established",
+            reason=CapabilityReason.NOT_PROBED,
         )
     try:
         probe.probe()
     except TemporalUnreachable as exc:
-        return CapabilityCheck("temporal:connectivity", False, str(exc)[:300])
+        return CapabilityCheck(
+            "temporal:connectivity", False, str(exc)[:300],
+            reason=CapabilityReason.SERVICE_UNAVAILABLE,
+        )
     except Exception as exc:  # noqa: BLE001 - an unexpected failure is still not a pass
         return CapabilityCheck(
             "temporal:connectivity",
             False,
             f"the Temporal probe failed: {type(exc).__name__}: {exc}"[:300],
+            reason=CapabilityReason.NOT_ESTABLISHED,
         )
-    return CapabilityCheck("temporal:connectivity", True)
+    return CapabilityCheck("temporal:connectivity", True, reason=CapabilityReason.AVAILABLE)
 
 
 def _checks(
     prefix: str,
-    required: tuple[str, ...],
-    missing: tuple[str, ...],
+    probes: tuple[Any, ...],
     label: str,
 ) -> list[CapabilityCheck]:
-    absent = set(missing)
+    """One check per DocType, carrying the reason the probe recorded."""
     return [
         CapabilityCheck(
-            name=f"{prefix}:{doctype}",
-            available=doctype not in absent,
-            detail="" if doctype not in absent else f"the {label} is not readable",
+            name=f"{prefix}:{probe.doctype}",
+            available=probe.available,
+            detail=probe.detail,
+            reason=probe.reason,
         )
-        for doctype in required
+        for probe in probes
     ]
 
 
@@ -272,6 +294,7 @@ def deployment_capabilities(
                     "agency_frappe:probe",
                     False,
                     f"the agency Site probe could not be taken: {type(exc).__name__}: {exc}"[:300],
+                    reason=CapabilityReason.NOT_ESTABLISHED,
                 )
             )
     if settings.temporal.state() is IntegrationState.CONFIGURED:
@@ -322,6 +345,8 @@ def deployment_readiness(
         states=base.states,
         required_missing=base.required_missing,
         capabilities=CapabilityReport(capabilities_only).as_dict(),
+        capability_reasons=CapabilityReport(capabilities_only).reasons(),
+        capability_details=CapabilityReport(capabilities_only).details(),
         capability_missing=tuple(check.name for check in capabilities_only if not check.available),
         dependencies=dependencies,
         dependency_missing=dependency_missing,

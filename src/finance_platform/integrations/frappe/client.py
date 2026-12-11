@@ -28,11 +28,14 @@ from urllib.parse import quote, unquote
 from pydantic import SecretStr
 
 from finance_platform.integrations.base import (
+    AuthenticationError,
+    CapabilityReason,
     ForbiddenError,
     HttpAdapter,
     MalformedResponse,
     NotFoundError,
     PermanentError,
+    TransientError,
     document_list,
     json_body,
 )
@@ -130,6 +133,16 @@ ROUTE_AUTHORIZATION: dict[str, str] = {
 
 def _normalise_url(value: str) -> str:
     return (value or "").strip().rstrip("/").lower()
+
+
+@dataclass(frozen=True)
+class DoctypeProbe:
+    """One DocType, whether it is readable, and the reason when it is not."""
+
+    doctype: str
+    available: bool
+    reason: CapabilityReason
+    detail: str = ""
 
 
 class FrappeClient(HttpAdapter):
@@ -394,6 +407,55 @@ class FrappeClient(HttpAdapter):
         return {}
 
     # -- capability probe ------------------------------------------------
+    def probe_doctype(self, doctype: str) -> "DoctypeProbe":
+        """Whether this credential can read the DocType, and why not when it cannot.
+
+        The distinctions are the point. A 404 is the app not being installed; a 403 is this credential
+        being refused a DocType the Site has; an authorization that cannot be established is a
+        platform-side problem; a timeout or a 5xx is the Site being unavailable; a 2xx that is not the
+        resource-list envelope is a malformed answer. None of them is a pass, and none of them is
+        reported as another.
+        """
+        path = f"/api/resource/{quote(doctype)}"
+        try:
+            response = self.request(
+                "GET",
+                path,
+                params={"limit_page_length": 1, "fields": '["name"]'},
+                idempotent=True,
+                operation=f"probe {doctype}",
+            )
+        except AuthenticationError:
+            # A rejected credential is not a fact about one DocType: it is the deployment's
+            # credential being wrong, and a per-DocType answer would hide that. It propagates.
+            raise
+        except NotFoundError:
+            return DoctypeProbe(doctype, False, CapabilityReason.NOT_INSTALLED,
+                                "the DocType is not installed on this Site")
+        except ForbiddenError:
+            return DoctypeProbe(doctype, False, CapabilityReason.PERMISSION_DENIED,
+                                "this credential may not read the DocType")
+        except AuthorizationError as exc:
+            return DoctypeProbe(doctype, False, CapabilityReason.AUTHORIZATION_UNAVAILABLE,
+                                f"the probe could not be authorized: {exc}"[:300])
+        except TransientError as exc:
+            reason = (
+                CapabilityReason.TIMEOUT
+                if "timeout" in type(exc).__name__.lower() or "timed out" in str(exc).lower()
+                else CapabilityReason.SERVICE_UNAVAILABLE
+            )
+            return DoctypeProbe(doctype, False, reason, f"the Site did not answer: {exc}"[:300])
+        except MalformedResponse as exc:
+            return DoctypeProbe(doctype, False, CapabilityReason.MALFORMED,
+                                f"the answer was malformed: {exc}"[:300])
+        try:
+            body = json_body(response, service=self.service, operation=f"probe {doctype}")
+            document_list(body, service=self.service, operation=f"probe {doctype}")
+        except MalformedResponse as exc:
+            return DoctypeProbe(doctype, False, CapabilityReason.MALFORMED,
+                                f"the answer was malformed: {exc}"[:300])
+        return DoctypeProbe(doctype, True, CapabilityReason.AVAILABLE)
+
     def doctype_available(self, doctype: str) -> bool:
         """Whether this credential can read the DocType at all.
 
@@ -412,20 +474,7 @@ class FrappeClient(HttpAdapter):
         What it proves is narrow: the endpoint answered, the credential authenticated, and the
         DocType is readable. It says nothing about write or submit permission.
         """
-        path = f"/api/resource/{quote(doctype)}"
-        try:
-            response = self.request(
-                "GET",
-                path,
-                params={"limit_page_length": 1, "fields": '["name"]'},
-                idempotent=True,
-                operation=f"probe {doctype}",
-            )
-        except (NotFoundError, ForbiddenError):
-            return False
-        body = json_body(response, service=self.service, operation=f"probe {doctype}")
-        document_list(body, service=self.service, operation=f"probe {doctype}")
-        return True
+        return self.probe_doctype(doctype).available
 
     def supports_field(self, doctype: str, fieldname: str) -> bool:
         """Whether this Site can return and filter on `fieldname` for `doctype`.
@@ -462,4 +511,4 @@ def _same_authority(left: OperationAuthorizer, right: OperationAuthorizer) -> bo
     return True
 
 
-__all__ = ["API_VERSIONS", "FrappeClient", "UnsupportedOperation"]
+__all__ = ["API_VERSIONS", "DoctypeProbe", "FrappeClient", "UnsupportedOperation"]
