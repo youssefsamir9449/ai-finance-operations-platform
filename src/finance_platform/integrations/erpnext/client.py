@@ -327,9 +327,11 @@ class ErpNextClient(FrappeClient):
 
     def _operation_for(self, route: ErpRoute) -> str | None:
         return {
-            "list": self.READ_OPERATION, "get": self.READ_OPERATION, "create": self.WRITE_OPERATION,
+            "list": self.GL_READ_OPERATION if route.doctype == "GL Entry" else self.READ_OPERATION,
+            "get": self.READ_OPERATION, "create": self.WRITE_OPERATION,
             "update": self.WRITE_OPERATION, "count": self.GL_READ_OPERATION,
-            "submit": self.SUBMIT_OPERATION, "precision": self.GL_READ_OPERATION, "probe": self.READ_OPERATION,
+            "submit": self.SUBMIT_OPERATION, "precision": self.GL_READ_OPERATION,
+            "probe": self.GL_READ_OPERATION if route.doctype == "GL Entry" else self.READ_OPERATION,
         }[route.operation]
 
     def _require_company(self, doctype: str, operation: str) -> str:
@@ -429,6 +431,23 @@ class ErpNextClient(FrappeClient):
 
         params["fields"] = json.dumps(list(PROBE_FIELDS))
         params["limit_page_length"] = 1
+    @staticmethod
+    def _is_one_name_row_request(params: Mapping[str, Any]) -> bool:
+        """Recognize the GL completeness probe, which is filtered and paginated separately.
+
+        This is not the metadata probe: GL uses its ordinary Company/voucher filters and an offset,
+        but intentionally requests only the name column to check for a row beyond the reported count.
+        """
+        raw_fields = params.get("fields")
+        try:
+            fields = json.loads(raw_fields) if isinstance(raw_fields, str) else raw_fields
+        except ValueError:
+            return False
+        raw_limit = params.get("limit_page_length")
+        limit_is_one = (isinstance(raw_limit, int) and not isinstance(raw_limit, bool) and raw_limit == 1)
+        limit_is_one = limit_is_one or (isinstance(raw_limit, str) and raw_limit.strip() == "1")
+        return fields == list(PROBE_FIELDS) and limit_is_one
+
 
     def _check_company_list(self, response: Any, *, doctype: str, operation: str) -> None:
         """Reject readable foreign rows, but leave malformed envelopes to the response contract.
@@ -450,7 +469,7 @@ class ErpNextClient(FrappeClient):
             if row.get("company") != company:
                 raise ErpRequestRefused(
                     operation,
-                    f"row {index} is missing Company attribution or belongs to another Company",
+                    f"row {index} is missing company attribution or belongs to another Company",
                 )
 
     def _check_precision_parameters(self, params: Mapping[str, Any], operation: str) -> None:
@@ -505,12 +524,18 @@ class ErpNextClient(FrappeClient):
             route = ErpRoute("probe", route.doctype)
             label = f"probe {route.doctype}"
             self._check_probe_shape(supplied, label)
+        elif route.operation == "list" and route.doctype == "GL Entry" and self._is_one_name_row_request(supplied):
+            route = ErpRoute("probe", route.doctype)
+            label = f"probe {route.doctype}"
+            unknown = set(supplied) - self.ROUTE_PARAMS["list"]
+            if unknown:
+                raise ErpRequestRefused(label, f"unapproved GL probe parameters: {sorted(unknown)}")
         else:
             unknown = set(supplied) - self.ROUTE_PARAMS[route.operation]
             if unknown:
                 raise ErpRequestRefused(label, f"unapproved query parameters: {sorted(unknown)}")
 
-        if route.operation in {"list", "count"}:
+        if route.operation in {"list", "count", "probe"}:
             _check_json_list(supplied.get("filters"), "filters", label)
         if route.operation == "list":
             _check_json_list(supplied.get("fields"), "fields", label)
