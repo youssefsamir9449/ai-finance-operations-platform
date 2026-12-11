@@ -61,6 +61,9 @@ class ApprovalRequest:
     approval_id: str
     process_id: str
     customer_id: str
+    site: str
+    legal_entity: str
+    company: str
     subject_ref: str
     payload: Mapping[str, Any]
     payload_hash: str
@@ -129,6 +132,9 @@ class ApprovalGate:
         *,
         process_id: str,
         customer_id: str,
+        site: str,
+        legal_entity: str,
+        company: str,
         subject_ref: str,
         payload: Any,
         requested_by: str,
@@ -140,6 +146,9 @@ class ApprovalGate:
             approval_id=new_id("apr"),
             process_id=process_id,
             customer_id=customer_id,
+            site=site,
+            legal_entity=legal_entity,
+            company=company,
             subject_ref=subject_ref,
             payload=dict(payload) if isinstance(payload, Mapping) else {"payload": payload},
             payload_hash=payload_hash(payload),
@@ -201,16 +210,42 @@ class ApprovalGate:
         self.store.put(decided)
         return decided
 
-    def verify_for_submission(self, state: ApprovalState | None, current_payload: Any) -> None:
-        """Raise unless the approval is satisfied and still matches this payload."""
+    def verify_for_submission(
+        self,
+        state: ApprovalState | None,
+        current_payload: Any,
+        *,
+        process_id: str | None = None,
+        customer_id: str | None = None,
+        site: str | None = None,
+        legal_entity: str | None = None,
+    ) -> None:
+        """Raise unless this approval covers exactly this payload, for this scope."""
         if state is None:
             raise ApprovalRequired("no approval record for this submission")
+        request = state.request
+        if process_id is not None and request.process_id != process_id:
+            raise ApprovalRequired("the approval belongs to a different process")
+        if customer_id is not None and request.customer_id != customer_id:
+            raise ApprovalRequired("the approval belongs to a different customer")
+        if site is not None and request.site != site:
+            raise ApprovalRequired("the approval belongs to a different ERPNext Site")
+        if legal_entity is not None and request.legal_entity != legal_entity:
+            raise ApprovalRequired("the approval belongs to a different legal entity")
         if state.status is ApprovalStatus.EXPIRED:
             raise ApprovalExpired("approval expired before submission")
+        if state.status is ApprovalStatus.SUPERSEDED:
+            raise ApprovalRequired("approval was superseded by a newer one")
+        if state.status is ApprovalStatus.REJECTED:
+            raise ApprovalRequired("approval was rejected")
         if state.status is not ApprovalStatus.APPROVED:
             raise ApprovalRequired(f"approval is {state.status.value}, not approved")
+        if state.record is None or state.record.decision is not ApprovalDecision.APPROVED:
+            raise ApprovalRequired("no recorded approval decision")
+        if state.record.approver_id == request.requested_by:
+            raise NotAuthorizedToApprove("the approver is the preparer")
         current = payload_hash(current_payload)
-        if current != state.request.payload_hash:
+        if current != request.payload_hash:
             raise PayloadChanged(
                 "the payload changed after approval; a new approval is required"
             )

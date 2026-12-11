@@ -83,6 +83,9 @@ class FakeErpNextSite:
     requests: list[tuple[str, str]] = field(default_factory=list)
     submit_fails: bool = False
     skip_gl_entries: bool = False
+    lose_response_after_submit: bool = False
+    read_fails: bool = False
+    submit_calls: int = 0
     _counter: int = 0
 
     def client(self) -> httpx.Client:
@@ -102,6 +105,8 @@ class FakeErpNextSite:
         if path == "/api/resource/Purchase Invoice" and method == "POST":
             return self._create(body)
         if path.startswith("/api/resource/Purchase Invoice/"):
+            if self.read_fails:
+                return httpx.Response(503, text="unavailable")
             name = path.rsplit("/", 1)[-1]
             if name not in self.documents:
                 return httpx.Response(404, json={"exc_type": "DoesNotExistError"})
@@ -133,10 +138,19 @@ class FakeErpNextSite:
         return httpx.Response(404, json={"exc_type": "NotFound", "path": path})
 
     def _submit(self, name: str) -> httpx.Response:
+        self.submit_calls += 1
         if self.submit_fails:
             return httpx.Response(500, json={"exc_type": "TimeoutError"})
         if name not in self.documents:
             return httpx.Response(404, json={"exc_type": "DoesNotExistError"})
+        if self.documents[name].get("docstatus") == 2:
+            return httpx.Response(
+                417,
+                json={
+                    "exc_type": "ValidationError",
+                    "_server_messages": '["{\"message\": \"Document is cancelled\"}"]',
+                },
+            )
         self.documents[name]["docstatus"] = 1
         if not self.skip_gl_entries:
             total = Decimal(str(self.documents[name].get("grand_total", "0")))
@@ -156,6 +170,9 @@ class FakeErpNextSite:
                     "is_cancelled": 0,
                 },
             ]
+        if self.lose_response_after_submit:
+            # the document was submitted, but the client never sees the response
+            raise httpx.ReadTimeout("response lost", request=None)  # type: ignore[arg-type]
         return httpx.Response(200, json={"message": self.documents[name]})
 
     def _create(self, body: dict[str, Any]) -> httpx.Response:

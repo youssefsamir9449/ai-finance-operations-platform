@@ -22,12 +22,14 @@ def test_workflow_exposes_approval_signals_and_state_query():
     assert "approve" in definition.signals
     assert "reject" in definition.signals
     assert "state" in definition.queries
+    assert "decision" in definition.queries
 
 
 def test_every_activity_the_workflow_calls_is_decorated():
     expected = {
         "resolve_binding",
         "extract_document",
+        "normalise_invoice",
         "analyse_with_agent",
         "validate_rules",
         "build_payload",
@@ -35,6 +37,7 @@ def test_every_activity_the_workflow_calls_is_decorated():
         "confirm_approval",
         "create_draft",
         "draft_payload_hash",
+        "verify_draft_matches_approval",
         "submit_document",
         "verify_posting",
         "record_evidence",

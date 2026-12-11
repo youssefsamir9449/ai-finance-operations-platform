@@ -31,6 +31,9 @@ def request(gate):
     return gate.request(
         process_id="proc-1",
         customer_id="cust-a",
+        site="acme.frappe.test",
+        legal_entity="ATL",
+        company="Acme Trading LLC",
         subject_ref="Purchase Invoice:SUP-1:INV-1",
         payload=PAYLOAD,
         requested_by="client-finance-agent",
@@ -146,6 +149,9 @@ def test_expired_approval_cannot_be_decided():
     state = gate.request(
         process_id="proc-1",
         customer_id="cust-a",
+        site="acme.frappe.test",
+        legal_entity="ATL",
+        company="Acme Trading LLC",
         subject_ref="x",
         payload=PAYLOAD,
         requested_by="preparer",
@@ -160,3 +166,38 @@ def test_expired_approval_cannot_be_decided():
             approver_kind=ActorKind.HUMAN_APPROVER,
             payload_hash_seen=state.request.payload_hash,
         )
+
+
+def test_an_approval_cannot_be_reused_for_another_process_or_customer():
+    gate = make_gate()
+    state = request(gate)
+    approved = gate.decide(
+        state,
+        decision=ApprovalDecision.APPROVED,
+        approver_id="youssef",
+        approver_kind=ActorKind.HUMAN_APPROVER,
+        payload_hash_seen=state.request.payload_hash,
+    )
+    for kwargs in (
+        {"process_id": "proc-2"},
+        {"customer_id": "cust-b"},
+        {"site": "beta.frappe.test"},
+        {"legal_entity": "BTL"},
+    ):
+        with pytest.raises(Exception):
+            gate.verify_for_submission(approved, PAYLOAD, **kwargs)
+
+
+def test_a_superseded_approval_cannot_be_used():
+    gate = make_gate()
+    state = request(gate)
+    approved = gate.decide(
+        state,
+        decision=ApprovalDecision.APPROVED,
+        approver_id="youssef",
+        approver_kind=ActorKind.HUMAN_APPROVER,
+        payload_hash_seen=state.request.payload_hash,
+    )
+    superseded = gate.supersede(approved, by_approval_id="apr-new")
+    with pytest.raises(Exception):
+        gate.verify_for_submission(superseded, PAYLOAD)

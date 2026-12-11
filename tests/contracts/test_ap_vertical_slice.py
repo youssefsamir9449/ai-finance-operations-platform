@@ -15,6 +15,7 @@ from finance_platform.domain.approvals import ApprovalGate, ApprovalRequired, Pa
 from finance_platform.domain.finance_processes.ap_invoice import (
     APInvoiceRequest,
     ApprovalSignal,
+    Decision,
     DocumentReceipt,
     InvoiceLine,
     ProcessState,
@@ -76,7 +77,7 @@ def build(site: FakeErpNextSite | None = None, **overrides):
     acts = APInvoiceActivities(
         registry=registry(),
         extractor=FakeExtractor(),
-        euron=FakeEuron(),
+        euron_factory=lambda customer_id: (FakeEuron(), "client-finance-agent"),
         erpnext_factory=lambda binding: ErpNextClient(
             "https://erp.example.test",
             api_key="key",
@@ -125,6 +126,7 @@ def approve(acts, payload: SupplierInvoicePayload, *, hash_override: str | None 
         approval_id=info.approval_id,
         approver_id="youssef",
         payload_hash=hash_override or info.payload_hash,
+        decision=Decision.APPROVED,
     )
     return info, acts.confirm_approval(request(), payload, signal)
 
@@ -153,16 +155,20 @@ def test_full_slice_reaches_a_verified_posting():
         req,
         payload,
         ApprovalSignal(
-            approval_id=info.approval_id, approver_id="youssef", payload_hash=info.payload_hash
+            approval_id=info.approval_id,
+            approver_id="youssef",
+            payload_hash=info.payload_hash,
+            decision=Decision.APPROVED,
         ),
     )
 
     draft = acts.create_draft(req, payload)
     assert draft.created is True
-    assert acts.draft_payload_hash(req, payload, draft.document_name) == info.payload_hash
+    assert acts.verify_draft_matches_approval(req, payload, draft.document_name) == "matches"
 
     submitted = acts.submit_document(req, payload, draft.document_name)
     assert submitted.docstatus == 1
+    assert submitted.status == "submitted"
 
     verification = acts.verify_posting(req, payload, draft.document_name)
     assert verification.verified is True
@@ -197,7 +203,12 @@ def test_no_submit_without_a_matching_approval():
         acts.confirm_approval(
             req,
             payload,
-            ApprovalSignal(approval_id="apr-does-not-exist", approver_id="youssef", payload_hash="x"),
+            ApprovalSignal(
+                approval_id="apr-does-not-exist",
+                approver_id="youssef",
+                payload_hash="x",
+                decision=Decision.APPROVED,
+            ),
         )
     submits = [r for r in site.requests if "frappe.client.submit" in r[1]]
     assert submits == []
@@ -220,6 +231,7 @@ def test_changing_the_payload_after_approval_blocks_submission():
                 approval_id=info.approval_id,
                 approver_id="youssef",
                 payload_hash=payload_hash(changed.to_erpnext_document()),
+                decision=Decision.APPROVED,
             ),
         )
 
@@ -233,12 +245,15 @@ def test_draft_that_differs_from_the_approved_payload_is_caught():
         req,
         payload,
         ApprovalSignal(
-            approval_id=info.approval_id, approver_id="youssef", payload_hash=info.payload_hash
+            approval_id=info.approval_id,
+            approver_id="youssef",
+            payload_hash=info.payload_hash,
+            decision=Decision.APPROVED,
         ),
     )
     draft = acts.create_draft(req, payload)
     site.documents[draft.document_name]["items"][0]["amount"] = "999.00"
-    assert acts.draft_payload_hash(req, payload, draft.document_name) != info.payload_hash
+    assert acts.verify_draft_matches_approval(req, payload, draft.document_name) != "matches"
 
 
 def test_submitted_without_gl_entries_is_a_failed_verification():
@@ -250,7 +265,10 @@ def test_submitted_without_gl_entries_is_a_failed_verification():
         req,
         payload,
         ApprovalSignal(
-            approval_id=info.approval_id, approver_id="youssef", payload_hash=info.payload_hash
+            approval_id=info.approval_id,
+            approver_id="youssef",
+            payload_hash=info.payload_hash,
+            decision=Decision.APPROVED,
         ),
     )
     draft = acts.create_draft(req, payload)
@@ -260,7 +278,8 @@ def test_submitted_without_gl_entries_is_a_failed_verification():
     assert "no GL entries" in verification.detail
 
 
-def test_submit_failure_then_read_back_recovery():
+def test_submit_transport_failure_reads_back_and_reports_a_draft():
+    """A lost response is not a failure: the activity reads the document and says what happened."""
     site = FakeErpNextSite(submit_fails=True)
     acts, _ = build(site)
     req = request()
@@ -270,22 +289,142 @@ def test_submit_failure_then_read_back_recovery():
         req,
         payload,
         ApprovalSignal(
-            approval_id=info.approval_id, approver_id="youssef", payload_hash=info.payload_hash
+            approval_id=info.approval_id,
+            approver_id="youssef",
+            payload_hash=info.payload_hash,
+            decision=Decision.APPROVED,
         ),
     )
     draft = acts.create_draft(req, payload)
 
-    from finance_platform.integrations.base import TransientError
-
-    with pytest.raises(TransientError):
-        acts.submit_document(req, payload, draft.document_name)
-    # the document is still a draft: a read-back tells the truth
+    outcome = acts.submit_document(req, payload, draft.document_name)
+    assert outcome.status == "still_draft"
+    assert outcome.docstatus == 0
     assert site.documents[draft.document_name]["docstatus"] == 0
 
     site.submit_fails = False
-    submitted = acts.submit_document(req, payload, draft.document_name)
-    assert submitted.docstatus == 1
+    retried = acts.submit_document(req, payload, draft.document_name)
+    assert retried.status == "submitted"
+    assert retried.docstatus == 1
     assert acts.verify_posting(req, payload, draft.document_name).verified is True
+
+
+def test_submit_that_succeeded_but_lost_its_response_is_not_resubmitted():
+    """ERPNext submits, the response never arrives: read-back proves it, nothing is submitted twice."""
+    site = FakeErpNextSite(lose_response_after_submit=True)
+    acts, _ = build(site)
+    req = request()
+    payload = acts.build_payload(req)
+    info = acts.request_approval(req, payload)
+    acts.confirm_approval(
+        req,
+        payload,
+        ApprovalSignal(
+            approval_id=info.approval_id,
+            approver_id="youssef",
+            payload_hash=info.payload_hash,
+            decision=Decision.APPROVED,
+        ),
+    )
+    draft = acts.create_draft(req, payload)
+
+    outcome = acts.submit_document(req, payload, draft.document_name)
+    assert outcome.status == "already_submitted"
+    assert outcome.docstatus == 1
+    assert site.submit_calls == 1, "the document must not be submitted twice"
+    assert acts.verify_posting(req, payload, draft.document_name).verified is True
+
+
+def test_read_back_failure_after_submit_is_ambiguous_not_success():
+    site = FakeErpNextSite(submit_fails=True, read_fails=True)
+    acts, _ = build(site)
+    req = request()
+    payload = acts.build_payload(req)
+    info = acts.request_approval(req, payload)
+    acts.confirm_approval(
+        req,
+        payload,
+        ApprovalSignal(
+            approval_id=info.approval_id,
+            approver_id="youssef",
+            payload_hash=info.payload_hash,
+            decision=Decision.APPROVED,
+        ),
+    )
+    draft = acts.create_draft(req, payload)
+    outcome = acts.submit_document(req, payload, draft.document_name)
+    assert outcome.status == "ambiguous"
+    assert outcome.docstatus == -1
+
+
+def test_cancelled_document_is_reported_as_a_discrepancy():
+    site = FakeErpNextSite()
+    acts, _ = build(site)
+    req = request()
+    payload = acts.build_payload(req)
+    info = acts.request_approval(req, payload)
+    acts.confirm_approval(
+        req,
+        payload,
+        ApprovalSignal(
+            approval_id=info.approval_id,
+            approver_id="youssef",
+            payload_hash=info.payload_hash,
+            decision=Decision.APPROVED,
+        ),
+    )
+    draft = acts.create_draft(req, payload)
+    site.documents[draft.document_name]["docstatus"] = 2
+    outcome = acts.submit_document(req, payload, draft.document_name)
+    assert outcome.status == "cancelled"
+
+
+def test_a_rejection_never_creates_a_draft():
+    acts, site = build()
+    req = request()
+    payload = acts.build_payload(req)
+    info = acts.request_approval(req, payload)
+    confirmed = acts.confirm_approval(
+        req,
+        payload,
+        ApprovalSignal(
+            approval_id=info.approval_id,
+            approver_id="youssef",
+            payload_hash=info.payload_hash,
+            decision=Decision.REJECTED,
+        ),
+    )
+    assert confirmed is False
+    assert site.requests == [], "a rejection must not touch ERPNext"
+    assert acts._evidence_log(req).records[-1].detail["decision"] == "rejected"
+
+
+def test_a_conflicting_second_decision_cannot_rewrite_the_record():
+    acts, _site = build()
+    req = request()
+    payload = acts.build_payload(req)
+    info = acts.request_approval(req, payload)
+    acts.confirm_approval(
+        req,
+        payload,
+        ApprovalSignal(
+            approval_id=info.approval_id,
+            approver_id="youssef",
+            payload_hash=info.payload_hash,
+            decision=Decision.REJECTED,
+        ),
+    )
+    with pytest.raises(Exception):
+        acts.confirm_approval(
+            req,
+            payload,
+            ApprovalSignal(
+                approval_id=info.approval_id,
+                approver_id="someone-else",
+                payload_hash=info.payload_hash,
+                decision=Decision.APPROVED,
+            ),
+        )
 
 
 def test_a_second_run_reuses_the_draft_instead_of_duplicating():

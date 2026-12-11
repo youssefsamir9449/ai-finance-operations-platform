@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Protocol
 
 from temporalio import activity
+from temporalio.exceptions import ApplicationError
 
 from finance_platform.domain.approvals import (
     ApprovalDecision,
@@ -19,8 +20,14 @@ from finance_platform.domain.approvals import (
     ApprovalStatus,
 )
 from finance_platform.domain.evidence import EvidenceLog
+from finance_platform.domain.finance_processes.extraction import (
+    ExtractionIncomplete,
+    NormalizedInvoice,
+    normalise_extraction,
+)
 from finance_platform.domain.finance_processes.ap_invoice import (
     AgentAnalysis,
+    Decision,
     APInvoiceRequest,
     ApprovalInfo,
     ApprovalSignal,
@@ -29,11 +36,12 @@ from finance_platform.domain.finance_processes.ap_invoice import (
     ExtractedDocument,
     PostingVerification,
     SiteBindingInfo,
-    SubmittedInfo,
+    SubmitOutcome,
     SupplierInvoicePayload,
     ValidationResult,
     ValidationSummary,
     approval_subject,
+    draft_matches_approval,
     erpnext_material_projection,
 )
 from finance_platform.domain.ids import idempotency_key, payload_hash
@@ -43,7 +51,7 @@ from finance_platform.domain.policies import (
     ValidationPolicy,
     validate_supplier_invoice,
 )
-from finance_platform.integrations.base import VerificationError
+from finance_platform.integrations.base import ExternalServiceError, TransientError, VerificationError
 from finance_platform.integrations.erpnext.client import ErpNextClient
 from finance_platform.integrations.euron.client import AgentRun, EuronClient
 from finance_platform.logging import get_logger
@@ -65,13 +73,12 @@ class APInvoiceActivities:
 
     registry: ClientRegistry
     extractor: Extractor
-    euron: EuronClient
+    euron_factory: Callable[[str], tuple[EuronClient, str]]
     erpnext_factory: Callable[[SiteBindingInfo], ErpNextClient]
     approvals: ApprovalGate
     store: ObjectStore
     validation_context: Callable[[APInvoiceRequest], ValidationContext] = lambda _r: ValidationContext()
     policy: ValidationPolicy = field(default_factory=ValidationPolicy)
-    agent_id: str = "client-finance-agent"
     _evidence: dict[str, EvidenceLog] = field(default_factory=dict)
 
     # -- helpers ---------------------------------------------------------
@@ -99,6 +106,16 @@ class APInvoiceActivities:
 
     def _erpnext(self, request: APInvoiceRequest) -> ErpNextClient:
         return self.erpnext_factory(self._binding(request))
+
+    def _euron(self, request: APInvoiceRequest) -> tuple[EuronClient, str]:
+        """Resolve this customer's own Euron project client and agent, never a shared default."""
+        record = self.registry.get(request.customer_id)
+        client, agent_id = self.euron_factory(request.customer_id)
+        if agent_id not in record.euron.agent_ids:
+            raise VerificationError(
+                f"agent {agent_id} is not provisioned for customer {request.customer_id}"
+            )
+        return client, agent_id
 
     # -- activities ------------------------------------------------------
     @activity.defn
@@ -128,16 +145,53 @@ class APInvoiceActivities:
         return extraction
 
     @activity.defn
+    def normalise_invoice(
+        self, request: APInvoiceRequest, extraction: ExtractedDocument
+    ) -> NormalizedInvoice:
+        """Turn extraction output into typed finance fields, or refuse and send it to a human."""
+        declared = {
+            "supplier_ref": request.supplier_ref,
+            "supplier_invoice_number": request.supplier_invoice_number,
+            "invoice_date": request.invoice_date.isoformat(),
+            "currency": request.currency,
+            "net_total": format(request.net_total, "f"),
+            "tax_total": format(request.tax_total, "f"),
+            "grand_total": format(request.grand_total, "f"),
+        }
+        try:
+            normalised = normalise_extraction(extraction, declared=declared)
+        except ExtractionIncomplete as exc:
+            self._evidence_log(request).append(
+                "extraction_incomplete",
+                source_system=extraction.engine,
+                source_ref=extraction.source_sha256,
+                payload_hash=payload_hash({"error": str(exc)}),
+                detail={"detail": str(exc)},
+            )
+            raise ApplicationError(
+                str(exc), type="ExtractionIncomplete", non_retryable=True
+            ) from exc
+        self._evidence_log(request).append(
+            "extraction_normalised",
+            source_system=extraction.engine,
+            source_ref=extraction.source_sha256,
+            payload_hash=payload_hash(normalised.__dict__ | {"fields": [f.field for f in normalised.fields]}),
+            detail={"engine_version": extraction.engine_version, "fields": len(normalised.fields)},
+        )
+        return normalised
+
+    @activity.defn
     def analyse_with_agent(self, request: APInvoiceRequest) -> AgentAnalysis:
         """One bounded run. The agent reads; it never decides and never computes money."""
-        key = idempotency_key("euron", request.process_id, self.agent_id)
+        client, agent_id = self._euron(request)
+        key = idempotency_key("euron", request.customer_id, request.process_id, agent_id)
         task = (
             "Review this supplier invoice for anomalies a finance reviewer should see. "
             "Do not compute totals, tax or amounts: they are validated deterministically. "
             "Return findings and open questions only."
         )
-        run: AgentRun = self.euron.start_agent_run(
-            self.agent_id,
+        run: AgentRun = client.start_agent_run(
+            agent_id,
             task=task,
             idempotency_key=key,
             input_payload={
@@ -223,11 +277,14 @@ class APInvoiceActivities:
         state = self.approvals.request(
             process_id=request.process_id,
             customer_id=request.customer_id,
+            site=payload.site,
+            legal_entity=payload.legal_entity,
+            company=payload.company,
             subject_ref=(
                 f"{PURCHASE_INVOICE}:{payload.supplier_ref}:"
                 f"{payload.supplier_invoice_number}"
             ),
-            payload=approval_subject(payload),
+            payload=approval_subject(payload, process_id=request.process_id),
             requested_by=request.prepared_by,
             required_role=request.required_approver_role,
         )
@@ -254,23 +311,41 @@ class APInvoiceActivities:
         state: ApprovalState | None = self.approvals.store.get(decision.approval_id)
         if state is None:
             raise VerificationError("approval record not found")
+        recorded = (
+            ApprovalDecision.APPROVED
+            if decision.decision is Decision.APPROVED
+            else ApprovalDecision.REJECTED
+        )
         if state.status is ApprovalStatus.PENDING:
             state = self.approvals.decide(
                 state,
-                decision=ApprovalDecision.APPROVED,
+                decision=recorded,
                 approver_id=decision.approver_id,
                 approver_kind=ActorKind.HUMAN_APPROVER,
                 payload_hash_seen=decision.payload_hash,
                 comment=decision.comment,
                 acknowledged_warnings=decision.acknowledged_warnings,
             )
-        self.approvals.verify_for_submission(state, approval_subject(payload))
+        elif state.record is not None and state.record.decision is not recorded:
+            # A conflicting second decision cannot rewrite what was recorded.
+            raise VerificationError("approval already carries a different decision")
+
         self._evidence_log(request).append(
             "approval_recorded",
             source_system="platform",
             source_ref=state.request.approval_id,
             payload_hash=state.request.payload_hash,
-            detail={"approver": decision.approver_id},
+            detail={"approver": decision.approver_id, "decision": recorded.value},
+        )
+        if recorded is ApprovalDecision.REJECTED:
+            return False
+        self.approvals.verify_for_submission(
+            state,
+            approval_subject(payload, process_id=request.process_id),
+            process_id=request.process_id,
+            customer_id=request.customer_id,
+            site=payload.site,
+            legal_entity=payload.legal_entity,
         )
         return state.status is ApprovalStatus.APPROVED
 
@@ -294,13 +369,13 @@ class APInvoiceActivities:
             "draft_created",
             source_system="erpnext",
             source_ref=name,
-            payload_hash=payload_hash(approval_subject(payload)),
+            payload_hash=payload_hash(approval_subject(payload, process_id=request.process_id)),
             detail={"created": result.created, "site": payload.site},
         )
         return DraftInfo(
             document_name=name,
             doctype=PURCHASE_INVOICE,
-            payload_hash=payload_hash(approval_subject(payload)),
+            payload_hash=payload_hash(approval_subject(payload, process_id=request.process_id)),
             created=result.created,
         )
 
@@ -313,22 +388,88 @@ class APInvoiceActivities:
         return payload_hash(erpnext_material_projection(document))
 
     @activity.defn
-    def submit_document(
+    def verify_draft_matches_approval(
         self, request: APInvoiceRequest, payload: SupplierInvoicePayload, document_name: str
-    ) -> SubmittedInfo:
-        client = self._erpnext(request)
-        client.submit_document(PURCHASE_INVOICE, document_name)
-        document = client.get_document(PURCHASE_INVOICE, document_name)
-        docstatus = int(document.get("docstatus", 0))
+    ) -> str:
+        """Return 'matches' or the first material difference found on the stored draft."""
+        document = self._erpnext(request).get_document(PURCHASE_INVOICE, document_name)
+        ok, detail = draft_matches_approval(payload, document)
         self._evidence_log(request).append(
-            "submitted",
+            "draft_compared",
             source_system="erpnext",
             source_ref=document_name,
-            payload_hash=payload_hash(approval_subject(payload)),
-            detail={"docstatus": docstatus},
+            payload_hash=payload_hash(document),
+            detail={"match": ok, "detail": detail},
         )
-        return SubmittedInfo(
-            document_name=document_name, doctype=PURCHASE_INVOICE, docstatus=docstatus
+        return "matches" if ok else detail
+
+    @activity.defn
+    def submit_document(
+        self, request: APInvoiceRequest, payload: SupplierInvoicePayload, document_name: str
+    ) -> SubmitOutcome:
+        """Submit, then establish what actually happened by reading the document back.
+
+        A lost response is not a failure and not a success: the document is the evidence. A draft
+        that still matches the approved snapshot may be retried under the same business identity;
+        anything else stops for a human.
+        """
+        client = self._erpnext(request)
+        transport_error: str | None = None
+        try:
+            client.submit_document(PURCHASE_INVOICE, document_name)
+        except ExternalServiceError as exc:
+            # Any submit failure is resolved by reading the document, not by guessing.
+            transport_error = str(exc)
+
+        try:
+            document = client.get_document(PURCHASE_INVOICE, document_name)
+        except ExternalServiceError as exc:
+            outcome = SubmitOutcome(
+                status="ambiguous",
+                doctype=PURCHASE_INVOICE,
+                document_name=document_name,
+                docstatus=-1,
+                detail=f"submit unconfirmed and read-back failed: {exc}",
+            )
+            self._record_submit(request, document_name, outcome)
+            return outcome
+
+        docstatus = int(document.get("docstatus", 0))
+        if docstatus == 1:
+            status = "already_submitted" if transport_error else "submitted"
+            detail = "response lost; document is submitted" if transport_error else "submitted"
+        elif docstatus == 0:
+            ok, why = draft_matches_approval(payload, document)
+            status = "still_draft" if ok else "ambiguous"
+            detail = (
+                "submit did not take effect; draft still matches the approved snapshot"
+                if ok
+                else f"draft no longer matches the approval: {why}"
+            )
+        elif docstatus == 2:
+            status, detail = "cancelled", "document is cancelled"
+        else:
+            status, detail = "ambiguous", f"unexpected docstatus {docstatus}"
+
+        outcome = SubmitOutcome(
+            status=status,
+            doctype=PURCHASE_INVOICE,
+            document_name=document_name,
+            docstatus=docstatus,
+            detail=detail,
+        )
+        self._record_submit(request, document_name, outcome)
+        return outcome
+
+    def _record_submit(
+        self, request: APInvoiceRequest, document_name: str, outcome: SubmitOutcome
+    ) -> None:
+        self._evidence_log(request).append(
+            "submit_attempted",
+            source_system="erpnext",
+            source_ref=document_name,
+            payload_hash=payload_hash(outcome.model_dump()),
+            detail={"status": outcome.status, "docstatus": outcome.docstatus},
         )
 
     @activity.defn
@@ -375,7 +516,7 @@ class APInvoiceActivities:
             "process_completed",
             source_system="platform",
             source_ref=verification.document_name,
-            payload_hash=payload_hash(approval_subject(payload)),
+            payload_hash=payload_hash(approval_subject(payload, process_id=request.process_id)),
             detail={"verified": verification.verified, "site": payload.site},
         )
         chain.verify()

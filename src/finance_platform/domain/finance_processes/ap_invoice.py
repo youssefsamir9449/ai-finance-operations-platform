@@ -31,6 +31,9 @@ class ProcessState(str, Enum):
     VALIDATION_FAILED = "validation_failed"
     APPROVAL_EXPIRED = "approval_expired"
     APPROVAL_INVALIDATED = "approval_invalidated"
+    SUBMISSION_AMBIGUOUS = "submission_ambiguous"
+    NEEDS_REVIEW = "needs_review"
+    DISCREPANCY = "discrepancy"
     FAILED_VERIFICATION = "failed_verification"
 
 
@@ -78,8 +81,56 @@ class SupplierInvoicePayload(BaseModel):
     tax_account: str | None = None
     document_sha256: str
 
+    def approval_snapshot(self, *, process_id: str) -> dict[str, Any]:
+        """The canonical object a human approves.
+
+        It binds identity (customer, process, Site, legal entity, Company), the document, the
+        supplier, every monetary value, every accounting-relevant item field, the tax rows and the
+        purchase-order reference. Hashing a subset of this would let a material change slip through
+        an approval.
+        """
+        return {
+            "schema": "approval-snapshot/v2",
+            "process_id": process_id,
+            "customer_id": self.customer_id,
+            "site": self.site,
+            "legal_entity": self.legal_entity,
+            "company": self.company,
+            "doctype": "Purchase Invoice",
+            "supplier_ref": self.supplier_ref,
+            "supplier_invoice_number": self.supplier_invoice_number,
+            "invoice_date": self.invoice_date.isoformat(),
+            "due_date": self.due_date.isoformat() if self.due_date else None,
+            "currency": self.currency,
+            "net_total": money_str(self.net_total),
+            "tax_total": money_str(self.tax_total),
+            "grand_total": money_str(self.grand_total),
+            "purchase_order_ref": self.purchase_order_ref,
+            "document_sha256": self.document_sha256,
+            "items": [
+                {
+                    "description": line.description,
+                    "quantity": qty_str(line.quantity),
+                    "unit_price": money_str(line.unit_price),
+                    "net_amount": money_str(line.net_amount),
+                    "tax_rate": qty_str(line.tax_rate),
+                    "tax_amount": money_str(line.tax_amount),
+                    "expense_account": line.expense_account,
+                    "cost_center": line.cost_center,
+                }
+                for line in self.lines
+            ],
+            "taxes": [
+                {
+                    "account_head": self.tax_account,
+                    "rate": qty_str(rate),
+                }
+                for rate in sorted({line.tax_rate for line in self.lines if line.tax_rate > 0})
+            ],
+        }
+
     def to_erpnext_document(self) -> dict[str, Any]:
-        """The document sent to ERPNext. Its canonical hash is the approval subject."""
+        """The document sent to ERPNext. Its canonical projection is the approval subject."""
         document: dict[str, Any] = {
             "doctype": "Purchase Invoice",
             "company": self.company,
@@ -184,14 +235,42 @@ class APInvoiceRequest(BaseModel):
     required_approver_role: str | None = None
 
 
+class Decision(str, Enum):
+    APPROVED = "approved"
+    REJECTED = "rejected"
+
+
 class ApprovalSignal(BaseModel):
+    """A human decision arriving from the authenticated approval interface.
+
+    ``decision`` is explicit: the workflow must never infer it, and a rejection must never be able
+    to travel down the approval path.
+    """
+
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     approval_id: str
     approver_id: str
     payload_hash: str
+    decision: Decision
     comment: str | None = None
     acknowledged_warnings: tuple[str, ...] = ()
+
+
+class SubmitOutcome(BaseModel):
+    """What a submit attempt actually established, including the ambiguous cases."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    status: str  # submitted | already_submitted | still_draft | ambiguous | cancelled
+    doctype: str
+    document_name: str
+    docstatus: int
+    detail: str = ""
+
+    @property
+    def posted(self) -> bool:
+        return self.status in ("submitted", "already_submitted") and self.docstatus == 1
 
 
 class ValidationResult(BaseModel):
@@ -289,6 +368,7 @@ def erpnext_material_projection(document: Mapping[str, Any]) -> dict[str, Any]:
             "rate": money_str(row.get("rate", 0)),
             "amount": money_str(row.get("amount", 0)),
             "expense_account": str(row.get("expense_account") or ""),
+            "cost_center": str(row.get("cost_center") or ""),
         }
         for row in document.get("items", []) or []
     ]
@@ -319,9 +399,38 @@ def erpnext_material_projection(document: Mapping[str, Any]) -> dict[str, Any]:
     return projection
 
 
-def approval_subject(payload: "SupplierInvoicePayload") -> dict[str, Any]:
-    """The exact object a human approves: the material projection of the ERPNext document."""
-    return erpnext_material_projection(payload.to_erpnext_document())
+def approval_subject(payload: "SupplierInvoicePayload", *, process_id: str) -> dict[str, Any]:
+    """The exact object a human approves: the canonical snapshot, not a document subset."""
+    return payload.approval_snapshot(process_id=process_id)
+
+
+def draft_matches_approval(
+    payload: "SupplierInvoicePayload", draft: Mapping[str, Any]
+) -> tuple[bool, str]:
+    """Compare an ERPNext draft's stored material fields against the approved snapshot."""
+    snapshot = payload.approval_snapshot(process_id="")
+    projection = erpnext_material_projection(draft)
+    if money_str(draft.get("grand_total", 0)) != snapshot["grand_total"]:
+        return False, "grand_total differs"
+    if str(draft.get("currency", "")).upper() != snapshot["currency"]:
+        return False, "currency differs"
+    if str(draft.get("supplier", "")) != snapshot["supplier_ref"]:
+        return False, "supplier differs"
+    if str(draft.get("company", "")) != snapshot["company"]:
+        return False, "company differs"
+    if str(draft.get("bill_no", "")) != snapshot["supplier_invoice_number"]:
+        return False, "supplier invoice number differs"
+    approved_items = [
+        (i["item_name"], i["qty"], i["rate"], i["amount"], i["expense_account"], i["cost_center"])
+        for i in projection["items"]
+    ]
+    expected_items = [
+        (i["description"], i["quantity"], i["unit_price"], i["net_amount"], i["expense_account"], i["cost_center"] or "")
+        for i in snapshot["items"]
+    ]
+    if approved_items != expected_items:
+        return False, "item lines differ"
+    return True, "matches"
 
 
 def payload_of(request: APInvoiceRequest, *, site: str, company: str) -> SupplierInvoicePayload:

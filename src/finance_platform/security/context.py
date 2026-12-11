@@ -1,7 +1,8 @@
 """The authorization context every operation carries.
 
-Enforcement lives here and in the integration gateway. An agent's instructions are never the
-control: the actor context is derived from the caller's identity and re-checked per operation.
+Least privilege is the default: a role grants only what its job needs, and an explicit grant can add
+only what that role kind is allowed to hold. A grant can never widen customer scope and can never
+bypass separation of duties.
 """
 
 from __future__ import annotations
@@ -24,20 +25,22 @@ class Permission(str, Enum):
     SUBMIT_TO_ERPNEXT = "submit_to_erpnext"
     APPROVE_TRANSACTION = "approve_transaction"
     REVIEW_EVIDENCE = "review_evidence"
-    MANAGE_CUSTOMER_CONFIG = "manage_customer_config"
+    CUSTOMER_ADMINISTRATION = "customer_administration"
+    INTERNAL_OPERATIONS = "internal_operations"
 
 
-#: The baseline permission set per actor kind. Two separations are structural:
-#: a client finance agent can never submit, and a risk & quality agent can never prepare or post.
+#: Baseline permissions per role kind. Deliberately small.
+#:
+#: * a client finance agent prepares and never approves or submits;
+#: * a human approver approves and does not prepare or submit its own work;
+#: * a service account submits through the gateway and never approves;
+#: * a risk & quality agent reviews and never prepares or submits;
+#: * a company agent holds no customer-facing permission by default.
 ROLE_PERMISSIONS: dict[ActorKind, frozenset[Permission]] = {
     ActorKind.HUMAN_APPROVER: frozenset(
         {
             Permission.READ_CUSTOMER_DOCUMENTS,
-            Permission.PREPARE_TRANSACTION,
-            Permission.SUBMIT_TO_ERPNEXT,
             Permission.APPROVE_TRANSACTION,
-            Permission.REVIEW_EVIDENCE,
-            Permission.MANAGE_CUSTOMER_CONFIG,
         }
     ),
     ActorKind.CLIENT_FINANCE_AGENT: frozenset(
@@ -61,6 +64,19 @@ ROLE_PERMISSIONS: dict[ActorKind, frozenset[Permission]] = {
     ),
 }
 
+#: What an explicit grant may add, per role kind. Anything else is refused at construction.
+GRANTABLE: dict[ActorKind, frozenset[Permission]] = {
+    ActorKind.HUMAN_APPROVER: frozenset(
+        {Permission.REVIEW_EVIDENCE, Permission.CUSTOMER_ADMINISTRATION}
+    ),
+    ActorKind.CLIENT_FINANCE_AGENT: frozenset(),
+    ActorKind.RISK_QUALITY_AGENT: frozenset(),
+    ActorKind.COMPANY_AGENT: frozenset(
+        {Permission.INTERNAL_OPERATIONS, Permission.READ_CUSTOMER_DOCUMENTS}
+    ),
+    ActorKind.SERVICE_ACCOUNT: frozenset(),
+}
+
 #: Permissions that also require the legal entity to be inside the actor's assigned set.
 _ENTITY_SCOPED: frozenset[Permission] = frozenset(
     {
@@ -79,6 +95,10 @@ class CrossCustomerAccess(AuthorizationError):
     """The actor is not bound to the customer this operation targets."""
 
 
+class InvalidGrant(AuthorizationError):
+    """An explicit grant asked for a permission this role kind may never hold."""
+
+
 @dataclass(frozen=True)
 class ActorContext:
     actor_id: str
@@ -88,9 +108,17 @@ class ActorContext:
     granted: frozenset[Permission] = frozenset()
     attributes: dict[str, str] = field(default_factory=dict)
 
+    def __post_init__(self) -> None:
+        disallowed = self.granted - GRANTABLE[self.kind]
+        if disallowed:
+            raise InvalidGrant(
+                f"{self.kind.value} cannot be granted "
+                + ", ".join(sorted(p.value for p in disallowed))
+            )
+
     @property
     def permissions(self) -> frozenset[Permission]:
-        """Baseline role permissions plus explicit grants, never a subtraction."""
+        """Baseline for the role plus grants that role is allowed to hold."""
         return ROLE_PERMISSIONS[self.kind] | self.granted
 
     def can(self, permission: Permission) -> bool:
@@ -147,11 +175,7 @@ def build_tool_scope(
     site: str,
     operations: tuple[str, ...],
 ) -> ToolScope:
-    """Authorize the actor for this customer and mint a per-run scope.
-
-    The scope carries no credentials and no wildcard: an operation not listed is refused by the
-    gateway even if the agent asks for it.
-    """
+    """Authorize the actor for this customer and mint a per-run scope."""
     authorize(actor, Permission.READ_CUSTOMER_DOCUMENTS, customer_id=customer_id)
     if not site:
         raise AuthorizationError("a tool scope requires an explicit ERPNext Site")
