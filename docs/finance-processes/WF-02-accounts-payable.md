@@ -26,7 +26,7 @@ purchase-order-driven three-way matching against live receipts, and period close
 | 9 | Create draft | activity | ERPNext | Purchase Invoice in draft (`docstatus = 0`) |
 | 10 | Re-check approval and draft | deterministic | platform | approval is live for this workflow, process, customer, Site and legal entity, and the draft reproduces the approved canonical snapshot |
 | 11 | Authorize and submit | activity | platform + ERPNext | approval revalidated at the boundary, claimed for one posting operation, then submitted; outcome is `submitted`, `already_submitted`, `still_draft`, `ambiguous` or `cancelled` |
-| 12 | Verify | activity | platform + ERPNext | document read-back + balanced GL entries |
+| 12 | Verify | activity | platform + ERPNext | document read-back, then the expected accounting effect compared against the GL entries ERPNext created |
 | 13 | Record evidence | activity | platform | hash-linked evidence chain |
 
 ## Deterministic validation rules
@@ -116,8 +116,9 @@ reports what the Site actually holds:
 2. No draft is submitted without an approval whose payload hash matches.
 3. Changing a material field after approval blocks the submit and requires a new approval.
 4. The submit step is never retried blindly; a timeout triggers a read-back.
-5. A document with `docstatus = 1` but no GL entries is reported as `failed_verification`, not as
-   posted.
+5. A document with `docstatus = 1` but no GL entries, or with entries that do not match the expected
+   accounting effect, is reported as `failed_verification`, not as posted. A balanced journal with the
+   wrong expense, payable or tax account, the wrong direction, party, cost centre or project fails.
 6. The evidence chain verifies (hash links intact) and contains one record per step with the same
    correlation id.
 7. A second run for the same supplier invoice number does not create a second draft.
@@ -129,6 +130,25 @@ and a cancelled document is a discrepancy. Criterion 4 is covered by
 `tests/contracts/test_erpnext_adapter.py` and by the recovery cases above. The security matrix in
 `tests/security/test_posting_authorization.py` covers ownership, identity, payload integrity, the
 posting boundary and verification, and asserts zero ERPNext submit calls on every denied path.
+
+## The accounting effect
+
+Submission verification compares the GL entries ERPNext created against the postings the approved
+snapshot implies, derived from the pinned controller
+(`erpnext@58f9eef`, `purchase_invoice/services/gl_composer.py`): a creditor credit to the payable
+account with party type Supplier, one debit per item expense account with its cost centre and project,
+and one debit or credit per tax row by its add/deduct treatment. Rows are merged the way ERPNext
+merges them, cancelled entries are excluded, and a one-minor-unit difference per key is the documented
+FX rounding tolerance. Anything the platform cannot reconcile (returns, stock, withholding, discounts,
+valuation taxes, missing payable or tax accounts) fails closed. This verifies one document the platform
+submitted; it is not reconciliation, which stays a separate gate for human Posting Authority.
+
+## The document is the input
+
+`normalise_invoice` reads the supported fields from the document and builds the payload from them. A
+claim in the request that the document contradicts is an `ExtractionConflict` and stops the flow for a
+human; a field the document does not state is usable only if the claim is literally present. A human
+correction is the only route for an unsupported value, and it records the person and the reason.
 
 **What is mocked.** Every adapter is a fake: ERPNext, Euron, Fuorix, OpenBao and Docling. The mock
 proves the control flow and the refusal paths, not that ERPNext, Euron or Docling behave as modelled.

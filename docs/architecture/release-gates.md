@@ -116,6 +116,7 @@ never opens before reconciliation works**, and never merely because an ERPNext r
 | C8 | Security tests prove posting permission cannot bypass the authorization policy | design-only |
 | C9 | The grace-window behaviour is tested: delayed visibility is not reported as missing | design-only |
 | C10 | Approvals are single-use authorizations, revalidated at the submission boundary, with replay and concurrency protection verified against a real Site | mock-tested only |
+| C11 | The expected accounting effect is verified against the GL entries a real Site creates, including tax distribution, payable posting and dimensions | mock-tested only (ERPNext-shaped records) |
 
 ## Gate D — Break-glass readiness
 

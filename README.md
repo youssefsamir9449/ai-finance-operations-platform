@@ -84,7 +84,8 @@ state of every piece. Anything not listed as implemented has no runtime behaviou
 | Adapter contracts for Fuorix, Euron, ERPNext, Frappe Press, Docling, OpenBao | implemented as typed HTTP clients, tested against mocked transports only |
 | Temporal workflow and activities for the AP invoice process | implemented, exercised against a mocked activity layer; not run against a live Temporal cluster in CI |
 | Submit boundary: gateway scope check, boundary revalidation, atomic single-use claim, then read-back after every outcome | implemented, tested against mocks |
-| Document normalisation with per-field evidence and a typed extraction boundary | implemented, unit tested; **not calibrated on a real PDF** |
+| Expected accounting effect verified against the GL entries ERPNext created (accounts, side, amounts, party, dimensions) | implemented, tested against ERPNext-shaped records; **not run against a real Site** |
+| Document normalisation: the document is the authority for supported fields, conflicts and gaps stop the flow, human corrections are attributable | implemented, unit tested; **the field reader is a labelled parser, not validated on a real corpus** |
 | Live connections to Fuorix, Euron, ERPNext, Press, Docling, OpenBao | **not configured, never executed** |
 | Postgres schema, row-level security, evidence persistence | designed in docs, **not implemented** |
 | HTTP approval interface for humans | domain service only; HTTP surface lands with the vertical slice |

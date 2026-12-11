@@ -107,7 +107,9 @@ Goal: a real supplier invoice becomes a validated payload.
 4. Duplicate detection against the Site's existing purchase invoices.
 
 Exit criteria: three real supplier invoices extract and validate, with at least one deliberately
-failing a rule and stopping before any ERPNext write.
+failing a rule and stopping before any ERPNext write. The field reader is a labelled parser today; a
+validated parser on a real corpus is part of this phase, and until it exists the boundary fails closed
+into human review rather than guessing.
 
 ## Phase 3 — Approval interface
 

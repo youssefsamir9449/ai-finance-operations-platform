@@ -78,6 +78,10 @@ than in prose:
   record, so two activities cannot consume one approval for different operations. The same operation
   may reclaim its own claim after an ambiguous result; a different operation or a different document
   cannot.
+- **The accounting effect is verified, not assumed.** After submission the GL entries ERPNext created
+  are compared against the postings the approved snapshot implies, account by account, side by side,
+  with party and dimensions. A balanced journal with the wrong accounts fails. This is verification of
+  one document, not reconciliation of the ledger.
 - **Failures are states, not guesses.** Posting outcomes are `posted`, `outcome_unknown` or `failed`.
   An unreadable read-back is `outcome_unknown`, never success and never failure.
 

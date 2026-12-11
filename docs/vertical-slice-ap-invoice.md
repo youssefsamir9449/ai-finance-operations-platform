@@ -15,14 +15,14 @@ of it exists today.
 | --- | --- | --- |
 | Document receipt | `APInvoiceActivities.receive_document` (storage contract) | in-memory fake |
 | Docling extraction | `DoclingAdapter` protocol + service/library adapters | fake extractor |
-| Normalisation | `domain/finance_processes/extraction.py`: typed fields with per-field evidence; an uncorroborated required field raises `ExtractionIncomplete` | unit tests |
+| Normalisation | `domain/finance_processes/extraction.py`: the document is the authority for the supported fields, with per-field evidence; a contradiction raises `ExtractionConflict`, a missing field `ExtractionIncomplete`, and a human correction is the only route for an unsupported value | unit + contract tests |
 | Field mapping and validation | `domain/policies.py` (pure, deterministic) | unit tests, real `Decimal` arithmetic |
 | Bounded agent analysis | `EuronClient.start_agent_run` + schema validation of the result | mocked HTTP transport |
 | Approval | `domain/approvals.py`: single-use authorization with a compare-and-set lifecycle, bound to customer, process, workflow instance, Site, legal entity, Company and a canonical snapshot | unit + contract + security tests |
 | Approver identity | `security/identity.py`: verifier protocol, refusing production verifier, explicit test verifier | unit + security tests; **no provider exists** |
 | Draft creation | `ErpNextClient.create_draft` | mocked HTTP transport |
 | Submit after approval | `submit_document`: gateway scope check, boundary revalidation, atomic claim, `ErpNextClient.submit`, read-back after every outcome | mocked HTTP transport |
-| Read-back verification | `ErpNextClient.verify_posted` (docstatus + GL entries) | mocked HTTP transport |
+| Read-back verification | `verify_posting`: docstatus plus the expected accounting effect (`domain/gl.py`) compared against the GL entries ERPNext created | unit + contract tests, ERPNext-shaped records |
 | Evidence | `domain/evidence.py` hash-linked chain | unit + contract tests |
 | Orchestration | `temporal/workflows/ap_invoice.py` | not executed against a Temporal server |
 
@@ -92,9 +92,9 @@ receive_document ──▶ extract_document ──▶ normalise_invoice ──�
 ## What a reviewer should not conclude
 
 - That the platform can talk to ERPNext. It cannot, until a Site exists.
-- That extraction works on real invoices. It has not seen one. The document path stops at a typed
-  boundary: extraction returns text and structure, normalisation corroborates declared fields against
-  that text, and nothing has been calibrated on a real PDF.
+- That extraction works on real invoices. It has not seen one. The reader is a labelled-field parser
+  over Docling text: it handles the layouts the tests describe and refuses everything else. A validated
+  parser on a real corpus is still a requirement, not a claim.
 - That the workflow runs. It has never been scheduled.
 - That the approver is authenticated in production. The mechanism exists and is enforced, but there is
   no identity provider: the production verifier refuses every assertion, so no approval can be recorded
