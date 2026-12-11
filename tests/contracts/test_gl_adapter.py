@@ -194,6 +194,28 @@ def test_a_row_of_another_company_with_the_same_number_is_excluded():
 
 
 @pytest.mark.parametrize("missing", ["company", "voucher_type", "voucher_no"])
+
+def test_a_site_ignoring_the_company_filter_cannot_return_foreign_gl_rows():
+    acts, site = build()
+    req, payload, info, draft = submitted(acts, site)
+    original = site.handle
+
+    def ignore_company_filter(request_: httpx.Request) -> httpx.Response:
+        response = original(request_)
+        if is_rows(request_):
+            body = json.loads(response.content)
+            if body.get("data"):
+                foreign = dict(body["data"][0])
+                foreign.update({"name": "gle-foreign-company", "company": "Acme Foods LLC"})
+                body["data"] = [foreign]
+                return httpx.Response(200, json=body)
+        return response
+
+    site.handle = ignore_company_filter  # type: ignore[assignment]
+    with pytest.raises(GLResultIncomplete, match="company") :
+        client(site).gl_entries(draft.document_name, company=COMPANY, voucher_type=VOUCHER_TYPE)
+    assert any(path == "/api/resource/GL Entry" for _method, path in site.requests)
+
 def test_a_gl_read_without_its_scope_fails_closed(missing):
     site = FakeErpNextSite()
     erp = client(site)
