@@ -1,0 +1,161 @@
+# Release gates
+
+Gates are ordered by dependency. A gate closes only when every condition is met **and evidenced**; a
+gate never opens because a role, a permission or a provider exists. Labels used throughout:
+
+`accepted decision` · `initial-launch requirement` · `future capability` · `pre-launch gate` ·
+`implemented` · `unit-tested` · `integration-tested` · `live-verified`
+
+Today every gate is open. Nothing in this repository is `integration-tested` or `live-verified`
+against a real external system.
+
+## Gate A — Initial customer launch (Viewer only)
+
+| # | Condition | State |
+| --- | --- | --- |
+| A1 | An isolated ERPNext Site and database per customer, with its own URL | design-only |
+| A2 | Individual customer accounts, no shared logins | design-only |
+| A3 | Read-only roles: no `create`, `write`, `submit`, `cancel`, `delete`, `amend`, `import` | design-only |
+| A4 | No public-file exposure of customer documents (private files only) | design-only |
+| A5 | Service credentials separate from every human identity | design-only (adapter pattern exists, unit-tested) |
+| A6 | Agency employee permissions individually assigned and auditable, per Site and Company | design-only |
+| A7 | No cross-customer access, tested | design-only |
+| A8 | Backup and restore tested for that Site | design-only |
+| A9 | Data location documented for every in-scope system for that customer | design-only (inventory defined in ADR-0013) |
+| A10 | **Service-by-service regional availability assessment for the actual first deployment target**, completed before a provider and region are committed to and before any infrastructure commitment to a customer | design-only |
+| A11 | **Qualified legal review completed** before any customer-facing contractual commitment about residency, localisation, cross-border transfer, retention or deletion | design-only; not started |
+| A12 | **Durable approval persistence**: approvals and posting claims survive restart and coordinate across workers, with compare-and-set transitions and an atomic create-or-get on a uniqueness constraint | design-only (in-memory store only, marked non-durable; it now offers `create_or_get`, but a process-local lock is not durability) |
+| A13 | **Authenticated approver identity**: a configured identity provider resolves assertions into principal claims; the platform verifier refuses everything until then | design-only (verifier protocol exists, no provider) |
+
+### Gate A10 — what the availability assessment must contain
+
+It is not enough to know that a region exists. The assessment covers what **the proposed deployment
+genuinely requires**, and it distinguishes required from optional:
+
+| Category | Required for a first deployment? |
+| --- | --- |
+| Compute | Required |
+| Block storage | Required |
+| Object storage | Required |
+| Virtual networking and VPC | Required |
+| Network security controls (security groups, ACLs, firewall) | Required |
+| Load balancing and ingress | Required |
+| DNS and TLS certificate handling | Required |
+| Key management and encryption | Required |
+| Backup and restore | Required |
+| Disaster recovery capability | Required |
+| Monitoring and observability (metrics, logs, traces for OpenTelemetry export) | Required |
+| Container or orchestration, if the deployment shape needs it | Decide per design, then treat as required |
+| Connectivity between components | Required |
+| Cloud Connect / cross-region or on-premises links | **Optional** — not required for a single-region first deployment |
+| Managed database service, managed queue, CDN, WAF | **Optional** — only if the design adopts them |
+
+For every **required** service the evidence records: provider, region identifier, exact service name,
+availability in that region, limitations and quotas, the official source URL, the date checked, and any
+workaround with its regional and security implications.
+
+**If a required service is unavailable in the chosen region, Gate A stays open** until a reviewed
+alternative is documented — a different region, a different provider, a different architecture, or an
+explicit accepted limitation signed off by the owner. A workaround that moves data to another geography
+is a residency decision (ADR-0013), not an infrastructure detail.
+
+### Gate A11 — legal review
+
+Required before any customer-facing contractual commitment about data residency, localisation,
+cross-border transfer, retention or deletion. The review considers the actual data flows and the
+ADR-0013 inventory: ERPNext Sites and databases, original and derived documents, object storage,
+evidence and audit records, PostgreSQL, Temporal history and payloads, Euron runs and agent logs,
+Docling processing and temporary files, OpenBao and its audit records, backups and DR copies, logs,
+traces and monitoring exports, LLM inference providers, sub-processors, and support and debugging
+access.
+
+It must cover cross-border processing and transfer obligations; whether localisation requirements apply
+to the customer's actual data categories; whether they reach backups, derived artifacts, logs and DR
+copies; retention versus deletion requests; what customer contracts must disclose about processing
+locations and sub-processors; and any approvals, licences or permits counsel identifies.
+
+**This repository gives no legal advice and draws no conclusion about Egyptian law.** No claim is made
+that hosting in Egypt makes anything compliant, that all accounting data is personal data, that the
+rules are the same for every customer or jurisdiction, or that any review has taken place. The review is
+an outstanding pre-contractual requirement, and its outcome is recorded against that customer's
+deployment and data-residency policy.
+
+## Gate B — Contributor access
+
+| # | Condition | State |
+| --- | --- | --- |
+| B1 | The exact permitted operations are defined in writing | design-only |
+| B2 | Server-side permissions verified for each of them | design-only |
+| B3 | Every change auditable to a person | design-only |
+| B4 | Direct API access cannot bypass the restrictions | design-only |
+| B5 | No ability to post, cancel or change the ledger | design-only |
+| B6 | A test proves a Contributor cannot submit, through the UI and through the API | design-only |
+
+## Gate C — Human Posting Authority
+
+This gate governs **a person with ERPNext submit rights acting in the ERPNext interface**, outside the
+platform's approval chain. It does not govern the platform's own service account, which submits only
+documents this platform created and a human approved, with a read-back and an evidence record (Phase 1
+in `docs/roadmap.md`, and Gate A5/A6 for the credential boundary). The two are different capabilities:
+the platform's posting is constrained by its own code and approval record, so reconciliation would be
+checking it against itself. Human posting has no such constraint, which is exactly why it cannot open
+until reconciliation exists.
+
+Cannot close until reconciliation (ADR-0011) is implemented and verified. **Human posting authority
+never opens before reconciliation works**, and never merely because an ERPNext role exists.
+
+| # | Condition | State |
+| --- | --- | --- |
+| C1 | Reconciliation implemented and covers manual UI postings and direct API postings | design-only |
+| C2 | Coverage includes cancellations, reversals, amendments and follow-on documents | design-only |
+| C3 | Every required posting matches a valid approval with the exact payload hash | design-only |
+| C4 | Unmatched and unexpected effects are detected, not silently ignored | design-only |
+| C5 | Missed events are recovered by independent periodic reconciliation | design-only |
+| C6 | Discrepancies are escalated and reviewed, with a resolution record | design-only |
+| C7 | Read-back and expected-ledger-effect verification are tested end to end | design-only |
+| C8 | Security tests prove posting permission cannot bypass the authorization policy | design-only |
+| C9 | The grace-window behaviour is tested: delayed visibility is not reported as missing | design-only |
+| C10 | Approvals are single-use authorizations, revalidated at the submission boundary, with replay and concurrency protection verified against a real Site | mock-tested only (request idempotency, context conflict and concurrent creation are covered in-process) |
+| C11 | The expected accounting effect is verified against the GL entries a real Site creates, including tax distribution, payable posting and dimensions | mock-tested only (ERPNext-shaped records, read through the real adapter with the complete field list, a count-proven paged read and the Site's own currency precision) |
+| C12 | The Company's configured monetary precision, the GL completeness proof and the cancelled-entry refusal are confirmed against a real Site, including a zero-decimal and a three-decimal Company, and the required Site-side precision extension (`finance_platform.api.get_company_gl_precision`) is installed with its dedicated role and Company scoping | design-only; the precedence is read from the pinned framework and the extension exists only as an adapter-side contract |
+
+## Gate D — Break-glass readiness
+
+| # | Condition | State |
+| --- | --- | --- |
+| D1 | JIT elevation path documented and exercised in a drill | design-only |
+| D2 | Sealed credential path documented, with retrieval alerting | design-only |
+| D3 | Activation alerts reach the owner | design-only |
+| D4 | Audit evidence retained outside the administered system | design-only |
+| D5 | Revocation verified: sessions killed **and** API keys deleted or rotated | design-only |
+| D6 | A post-incident review template exists | design-only |
+| D7 | A recovery path exists for identity-plane failure | design-only |
+
+## Gate E — Multi-region or on-premises expansion
+
+**Gate A verifies the first target. Gate E verifies each new one.** A region that passed Gate A is not
+thereby approved for the next customer, and a second region needs its own availability assessment,
+residency policy and legal position.
+
+| # | Condition | State |
+| --- | --- | --- |
+| E1 | Deployment target abstraction implemented (ADR-0013) | design-only |
+| E2 | Region and residency assessment complete for the target geography | design-only |
+| E3 | Service availability verified in that region, service by service | design-only |
+| E4 | Residency verified across the whole data plane, including backups, logs and processors | design-only |
+| E5 | Portability plan and its provider-specific dependencies documented per target | design-only |
+| E6 | On-premises management pattern chosen and its trust boundary documented | design-only |
+
+## Rules
+
+1. **No gate opens on a role, a permission, a provider or a document.** Each opens on evidence.
+2. **Human Posting Authority is last.** Reconciliation (Gate C) precedes it and is never treated as a
+   follow-up audit feature. Platform-controlled posting through the service account is a separate,
+   narrower capability and does not wait for reconciliation, because every document it can submit is
+   one the platform created and a named human approved against its exact payload.
+3. **Provider selection is never a prerequisite for portability.** The abstraction comes first.
+4. **A gate that cannot be evidenced stays open** and is reported as open, not as "in progress".
+5. **Customer Posting Authority stays disabled** until reconciliation works and Gate C closes. The
+   platform's own posting path is narrower: it can only submit a document the platform created and a
+   human approved against its exact payload, and it is disabled in this repository because the durable
+   approval store (A12) and the identity provider (A13) do not exist.

@@ -1,0 +1,170 @@
+"""A Frappe Site double: the DocType routes, envelopes and failures the adapters must survive.
+
+It is deliberately dumb about business rules. It answers the framework's routes, applies the filters
+it understands, and can be told to answer with a missing app, a permission failure, a validation
+failure, a timeout or a malformed envelope. What it never does is guess a default the real Site would
+apply, so a test cannot pass because the double filled in a field the adapter forgot to send.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from typing import Any, Callable
+from urllib.parse import unquote
+
+import httpx
+
+
+@dataclass
+class FakeFrappeSite:
+    """One Site, several DocTypes, and the failures a Site can produce."""
+
+    #: DocType -> rows. A row carries whatever the test put there.
+    rows: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    #: DocTypes whose app is not installed: the route answers 404.
+    missing: set[str] = field(default_factory=set)
+    #: DocTypes this credential may not read: the route answers 403.
+    forbidden: set[str] = field(default_factory=set)
+    #: Override a whole route by path suffix, for one-off failures.
+    overrides: dict[str, Callable[[httpx.Request], httpx.Response]] = field(default_factory=dict)
+    #: Status code the Site answers a create with, to simulate a validation failure.
+    create_status: int | None = None
+    create_error: str = ""
+    #: When set, every request raises a timeout instead of answering.
+    timeout: bool = False
+    #: Recorded (method, path, params, json) tuples, in order.
+    requests: list[tuple[str, str, dict[str, Any], Any]] = field(default_factory=list)
+    _counter: int = 0
+
+    # -- wiring ----------------------------------------------------------
+    def client(self) -> httpx.Client:
+        return httpx.Client(
+            base_url="https://agency.frappe.test",
+            transport=httpx.MockTransport(self.handle),
+        )
+
+    # -- request handling ------------------------------------------------
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        params = dict(request.url.params)
+        payload: Any = None
+        if request.content:
+            try:
+                payload = json.loads(request.content)
+            except ValueError:
+                payload = None
+        self.requests.append((request.method, request.url.path, params, payload))
+        if self.timeout:
+            raise httpx.TimeoutException("timed out", request=request)
+
+        for suffix, responder in self.overrides.items():
+            if request.url.path.endswith(suffix):
+                return responder(request)
+
+        path = request.url.path
+        if path.startswith("/api/v2/doctype/") and path.endswith("/count"):
+            doctype = unquote(path.split("/")[4])
+            guard = self._guard(doctype)
+            if guard is not None:
+                return guard
+            return httpx.Response(200, json={"data": len(self.rows.get(doctype, []))})
+
+        if path.startswith("/api/resource/"):
+            parts = [unquote(part) for part in path[len("/api/resource/") :].split("/") if part]
+            doctype = parts[0]
+            guard = self._guard(doctype)
+            if guard is not None:
+                return guard
+            if request.method == "GET" and len(parts) == 1:
+                return httpx.Response(200, json={"data": self._list(doctype, params)})
+            if request.method == "POST" and len(parts) == 1:
+                return self._create(doctype, payload or {})
+            if request.method == "GET" and len(parts) == 2:
+                return self._get(doctype, parts[1])
+            if request.method == "PUT" and len(parts) == 2:
+                return self._update(doctype, parts[1], payload or {})
+        return httpx.Response(404, json={"exc_type": "NotFound", "message": path})
+
+    # -- helpers ---------------------------------------------------------
+    def _guard(self, doctype: str) -> httpx.Response | None:
+        if doctype in self.missing:
+            return httpx.Response(
+                404,
+                json={
+                    "exc_type": "DoesNotExistError",
+                    "exception": f"DocType {doctype} not found",
+                },
+            )
+        if doctype in self.forbidden:
+            return httpx.Response(
+                403,
+                json={"exc_type": "PermissionError", "exception": f"No permission for {doctype}"},
+            )
+        return None
+
+    def _list(self, doctype: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        rows = list(self.rows.get(doctype, []))
+        raw = params.get("filters")
+        if raw:
+            filters = json.loads(raw) if isinstance(raw, str) else raw
+            for condition in filters:
+                fieldname, operator, value = condition[0], condition[1], condition[2]
+                if operator == "=":
+                    rows = [row for row in rows if str(row.get(fieldname, "")) == str(value)]
+                elif operator == "like":
+                    needle = str(value).strip("%")
+                    rows = [row for row in rows if needle in str(row.get(fieldname, ""))]
+                else:  # pragma: no cover - the adapters only use = and like
+                    raise AssertionError(f"the fake does not implement {operator}")
+        limit = int(params.get("limit_page_length", 20) or 20)
+        return rows[:limit]
+
+    def _create(self, doctype: str, payload: dict[str, Any]) -> httpx.Response:
+        if self.create_status is not None:
+            return httpx.Response(
+                self.create_status,
+                json={
+                    "_server_messages": json.dumps([json.dumps({"message": self.create_error})]),
+                    "exc_type": "ValidationError",
+                },
+            )
+        self._counter += 1
+        name = str(payload.get("name") or f"{doctype.replace(' ', '-').upper()}-{self._counter:04d}")
+        document = {**payload, "name": name}
+        self.rows.setdefault(doctype, []).append(document)
+        return httpx.Response(200, json={"data": document})
+
+    def _get(self, doctype: str, name: str) -> httpx.Response:
+        for row in self.rows.get(doctype, []):
+            if str(row.get("name")) == name:
+                return httpx.Response(200, json={"data": row})
+        return httpx.Response(
+            404, json={"exc_type": "DoesNotExistError", "exception": f"{doctype} {name} not found"}
+        )
+
+    def _update(self, doctype: str, name: str, payload: dict[str, Any]) -> httpx.Response:
+        for row in self.rows.get(doctype, []):
+            if str(row.get("name")) == name:
+                row.update(payload)
+                return httpx.Response(200, json={"data": row})
+        return httpx.Response(
+            404, json={"exc_type": "DoesNotExistError", "exception": f"{doctype} {name} not found"}
+        )
+
+    # -- assertions ------------------------------------------------------
+    def paths(self) -> list[str]:
+        return [path for _method, path, _params, _payload in self.requests]
+
+    def writes(self) -> list[tuple[str, str, Any]]:
+        return [
+            (method, path, payload)
+            for method, path, _params, payload in self.requests
+            if method in {"POST", "PUT", "DELETE"}
+        ]
+
+    def created(self, doctype: str) -> list[dict[str, Any]]:
+        return [
+            payload
+            for method, path, payload in self.writes()
+            if method == "POST" and path.endswith("/api/resource/" + doctype)
+        ]

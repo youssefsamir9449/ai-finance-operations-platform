@@ -1,0 +1,22 @@
+{
+  "provenance": {
+    "repository": "frappe/frappe",
+    "commit": "fcf94125c523f1eecbd84f5fa4d59233a096b2b9",
+    "path": "frappe/utils/number_format.py",
+    "symbol": "NUMBER_FORMAT_MAP",
+    "note": "Upstream maps each format to (decimal_separator, thousands_separator, precision). This fixture keeps only the precision, which is what the platform resolves."
+  },
+  "formats": {
+    "#,###.##": 2,
+    "#.###,##": 2,
+    "# ###.##": 2,
+    "# ###,##": 2,
+    "#'###.##": 2,
+    "#, ###.##": 2,
+    "#,##,###.##": 2,
+    "#,###.###": 3,
+    "#.###": 0,
+    "#,###": 0,
+    "#.########": 8
+  }
+}
