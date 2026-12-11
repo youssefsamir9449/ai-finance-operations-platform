@@ -84,6 +84,24 @@ than in prose:
   one document, not reconciliation of the ledger.
 - **Failures are states, not guesses.** Posting outcomes are `posted`, `outcome_unknown` or `failed`.
   An unreadable read-back is `outcome_unknown`, never success and never failure.
+- **A retry cannot inherit a decision.** Logical transaction identity (customer, Site, legal entity,
+  Company, process, workflow, doctype, subject, payload hash, canonical version) decides which
+  approval a request maps to. The authorization request context (preparer, requested amount, required
+  approver role, policy, immutable metadata) is fingerprinted and stored with it. An exact retry
+  returns the same approval; a retry that changes any of that context raises
+  `ApprovalContextConflict` instead of returning an authorization granted for something else. The
+  only route to different terms is a deliberate new generation, which supersedes the earlier one and
+  is refused once a posting is claimed or posted. Timestamps generated at creation are business facts
+  of the approval, not retry inputs.
+- **Creation is atomic.** The store's `create_or_get` is the single creation path, so two concurrent
+  requests for one logical approval cannot produce two active approvals, and two concurrent
+  conflicting requests produce one approval and one explicit conflict. The in-memory store's lock is
+  process-local; a durable store must do the same on a uniqueness constraint (Gate A12).
+- **A correction is not an approval.** `Permission.CORRECT_EXTRACTION` is a grantable permission, not
+  a role default, and `apply_human_correction` requires a verifier-authenticated principal, an
+  authentication method and time, the correction permission, a reason, and the customer, Site,
+  process and source-document SHA-256 the correction is bound to. With no identity provider in this
+  deployment, no production surface can call it.
 
 **What is not built yet.** There is no identity provider, so `UnavailableIdentityVerifier` refuses
 every assertion and no approval can be recorded in a deployment. There is no durable approval store:

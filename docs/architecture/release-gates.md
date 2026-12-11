@@ -24,7 +24,7 @@ against a real external system.
 | A9 | Data location documented for every in-scope system for that customer | design-only (inventory defined in ADR-0013) |
 | A10 | **Service-by-service regional availability assessment for the actual first deployment target**, completed before a provider and region are committed to and before any infrastructure commitment to a customer | design-only |
 | A11 | **Qualified legal review completed** before any customer-facing contractual commitment about residency, localisation, cross-border transfer, retention or deletion | design-only; not started |
-| A12 | **Durable approval persistence**: approvals and posting claims survive restart and coordinate across workers, with compare-and-set transitions | design-only (in-memory store only, marked non-durable) |
+| A12 | **Durable approval persistence**: approvals and posting claims survive restart and coordinate across workers, with compare-and-set transitions and an atomic create-or-get on a uniqueness constraint | design-only (in-memory store only, marked non-durable; it now offers `create_or_get`, but a process-local lock is not durability) |
 | A13 | **Authenticated approver identity**: a configured identity provider resolves assertions into principal claims; the platform verifier refuses everything until then | design-only (verifier protocol exists, no provider) |
 
 ### Gate A10 — what the availability assessment must contain
@@ -115,8 +115,9 @@ never opens before reconciliation works**, and never merely because an ERPNext r
 | C7 | Read-back and expected-ledger-effect verification are tested end to end | design-only |
 | C8 | Security tests prove posting permission cannot bypass the authorization policy | design-only |
 | C9 | The grace-window behaviour is tested: delayed visibility is not reported as missing | design-only |
-| C10 | Approvals are single-use authorizations, revalidated at the submission boundary, with replay and concurrency protection verified against a real Site | mock-tested only |
-| C11 | The expected accounting effect is verified against the GL entries a real Site creates, including tax distribution, payable posting and dimensions | mock-tested only (ERPNext-shaped records) |
+| C10 | Approvals are single-use authorizations, revalidated at the submission boundary, with replay and concurrency protection verified against a real Site | mock-tested only (request idempotency, context conflict and concurrent creation are covered in-process) |
+| C11 | The expected accounting effect is verified against the GL entries a real Site creates, including tax distribution, payable posting and dimensions | mock-tested only (ERPNext-shaped records, read through the real adapter with the complete field list, a count-proven paged read and the Site's own currency precision) |
+| C12 | The Company's configured monetary precision, the GL completeness proof and the cancelled-entry refusal are confirmed against a real Site, including a zero-decimal and a three-decimal Company | design-only; the source is read from the pinned framework, not from a live Site |
 
 ## Gate D — Break-glass readiness
 

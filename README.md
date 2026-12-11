@@ -84,8 +84,13 @@ state of every piece. Anything not listed as implemented has no runtime behaviou
 | Adapter contracts for Fuorix, Euron, ERPNext, Frappe Press, Docling, OpenBao | implemented as typed HTTP clients, tested against mocked transports only |
 | Temporal workflow and activities for the AP invoice process | implemented, exercised against a mocked activity layer; not run against a live Temporal cluster in CI |
 | Submit boundary: gateway scope check, boundary revalidation, atomic single-use claim, then read-back after every outcome | implemented, tested against mocks |
-| Expected accounting effect verified against the GL entries ERPNext created (accounts, side, amounts, party, dimensions) | implemented, tested against ERPNext-shaped records; **not run against a real Site** |
-| Document normalisation: the document is the authority for supported fields, conflicts and gaps stop the flow, human corrections are attributable | implemented, unit tested; **the field reader is a labelled parser, not validated on a real corpus** |
+| Expected accounting effect verified against the GL entries ERPNext created (accounts, side, amounts, party, dimensions) | implemented, tested against ERPNext-shaped records through the real adapter; **not run against a real Site** |
+| GL Entry contract: complete field list, mandatory identity fields, count-proven paged read, fail-closed on an incomplete set | implemented, unit and contract tested; the field list is read from the pinned doctype, not from a live Site |
+| Per-Company monetary precision resolved from the Site's Currency configuration, applied to expected and actual amounts, with a one-minor-unit FX tolerance | implemented, unit and contract tested; **not confirmed against a live Site** |
+| Cancelled GL entries refused on a submitted voucher instead of filtered out | implemented, unit and contract tested |
+| Normalized invoice travels between activities as a value; no instance memory, no request fallback, every payload field carries a recorded origin | implemented, contract tested over the real data converter |
+| Approval request idempotency: exact retry returns the same approval, a changed authorization context is an explicit conflict, creation is atomic | implemented, unit tested in-process; **a durable store is Gate A12** |
+| Document normalisation: the document is the authority for the supported fields and one labelled line-table layout, conflicts and gaps stop the flow, human corrections are bound to a verifier-authenticated principal | implemented, unit tested; **a labelled-field reader, not validated on a real corpus, and the correction surface is deliberately unavailable without an identity provider** |
 | Live connections to Fuorix, Euron, ERPNext, Press, Docling, OpenBao | **not configured, never executed** |
 | Postgres schema, row-level security, evidence persistence | designed in docs, **not implemented** |
 | HTTP approval interface for humans | domain service only; HTTP surface lands with the vertical slice |

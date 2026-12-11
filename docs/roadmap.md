@@ -72,6 +72,13 @@ Prerequisites for that exit, and the reason posting is disabled in this reposito
 approval store (Gate A12) and an authenticated approver identity (Gate A13). The code enforces both by
 refusing to post without them.
 
+That phase also carries the Site checks this round could only read from source: confirm every GL Entry
+field the adapter requests exists and comes back populated on the pinned version; confirm the API user
+may read `Currency`, `System Settings` and `frappe.client.get_count`; confirm the Company's
+`number_format` and `smallest_currency_fraction_value` agree, and verify one zero-decimal and one
+three-decimal Company; confirm that a cancelled voucher really presents the row pattern the cancellation
+policy refuses (Gate C12).
+
 ## Phase 1b — Customer direct access (pre-launch requirements, not implementation)
 
 ADR-0010 makes the customer's own ERPNext Site a product surface. None of this exists yet; every
