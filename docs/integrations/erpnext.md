@@ -118,6 +118,26 @@ A stored external id is not proof of posting. After a submit call the platform p
 Any failure produces `VerificationError`, and the process stops in a state that requires human
 attention. It never reports success on the basis of the submit response alone.
 
+## Posting lifecycle, actor recording and reconciliation hooks
+
+Verified at the pinned commits:
+
+| Fact | Where |
+| --- | --- |
+| `submit` and `cancel` are distinct permission types; `submit` additionally requires `meta.is_submittable` | `frappe/permissions.py` (ptype list, `has_permission`) |
+| Document actions check the corresponding permission server-side, on the UI and API paths alike | `frappe/model/document.py`, `frappe/api/v2.py::execute_doc_method` |
+| Submitting runs the document's `on_submit` hook; cancelling runs `on_cancel` | `frappe/model/document.py` (`run_post_save_methods`) |
+| A Purchase Invoice creates its GL entries in `on_submit` and reverses them in `on_cancel` | `erpnext/accounts/doctype/purchase_invoice/purchase_invoice.py` (`on_submit` → `make_gl_entries`, `on_cancel` → `make_gl_entries_on_cancel`) |
+| A `GL Entry` carries `voucher_type`, `voucher_no`, `voucher_detail_no`, `company`, `account`, `debit`, `credit`, `account_currency`, `party`, `cost_center`, `project`, `against_voucher_type`, `against_voucher`, `is_cancelled`, `posting_date`, `fiscal_year` | `erpnext/accounts/doctype/gl_entry/gl_entry.json` |
+| An amended document points back at its original | `frappe/model/document.py` (`amended_from`, validated on insert) |
+| Frappe records the document's owner, `modified` timestamp and version history per document | document fields and the Version log |
+
+**What this does not give us.** Frappe records *that* a document was submitted and by whom, but it does
+not tell us whether the submission came from our workflow or from a person in the UI. Document hooks and
+events are useful for prompt observation, and they are not a completeness guarantee: a missed event, a
+failed receiver or a direct database-level change leaves no reliable trace. That is why ADR-0011 pairs
+event-driven observation with a periodic sweep of ERPNext's own documents and GL entries.
+
 ## Idempotency
 
 ERPNext has no idempotency header. The platform therefore:

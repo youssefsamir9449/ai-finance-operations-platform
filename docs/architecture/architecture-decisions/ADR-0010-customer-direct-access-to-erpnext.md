@@ -113,6 +113,10 @@ platform evidence) is a gap, listed in the roadmap, not a capability that exists
 
 ### 7. What future customer write access would require
 
+*(The access tiers and the reconciliation contract that gate this are specified in ADR-0011, and the
+conditions are Gate C in `docs/architecture/release-gates.md`. The list below is the short form; ADR-0011
+is authoritative.)*
+
 Before any customer can create or submit in their own Site, all of the following are needed:
 
 1. A server-side permission design that distinguishes our-workflow postings from manual ones.

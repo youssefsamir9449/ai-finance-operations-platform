@@ -14,7 +14,7 @@ system's state; anything in the "must not" column is a defect if it appears ther
 | Docling | Parsing, layout, table and text extraction from documents | Business validation, invoice decisions, financial calculation | `DoclingAdapter` (service contract; library adapter for local use) | `integrations/docling` |
 | OpenBao | Secret values, rotation, revocation, secret-access audit | Business configuration, customer mapping | `OpenBaoClient` (KV v2) | `integrations/openbao` |
 | Object storage | Original documents and derived evidence bytes | Metadata authority, decisions | S3 API via the storage contract | `storage/` |
-| This platform | Finance process definitions, approval policy and snapshots, cross-system authorization context, client-to-Site and client-to-agent mappings, idempotency records, evidence metadata and correlation, integration health | Any of the above systems' authoritative state | — | — |
+| This platform | Finance process definitions, approval policy and snapshots, cross-system authorization context, client-to-Site and client-to-agent mappings, idempotency records, evidence metadata and correlation, integration health, **expected accounting effects and reconciliation results** | Any of the above systems' authoritative state. It does not own the ledger, and reconciliation never becomes a second one | — | — |
 
 ## The "never build" list
 
@@ -33,6 +33,7 @@ authorization system without a demonstrated need.
 | Fuorix has operational tasks; Temporal has process state | Fuorix holds the human-facing task ("chase this supplier for a corrected invoice"). Temporal holds the process instance state. A Fuorix task id may be referenced by a workflow; the workflow does not store task status as its own. |
 | Press has Site state; the platform needs to know which Site is whose | Press owns Site infrastructure state. The platform owns only the **mapping** (customer → Site name/URL → secret reference), marked as a reference to Press state, not a copy of it. Press is never the customer's entry point; the customer reaches the Site directly. |
 | ERPNext is both our system of record and the customer's application | Not a collision: one system, two access paths. The customer's path is governed by ERPNext's own users and permissions (read-only initially); our path is governed by the gateway and per-customer service credentials. Neither path writes accounting state the other owns. |
+| The platform reconciles accounting effects; ERPNext owns the ledger | Not a collision. ERPNext is the accounting authority; the platform **detects and compares** effects against its approvals (ADR-0011). It reads GL entries, never writes or corrects them, and never keeps a balance. |
 | Langfuse has agent traces; the audit trail needs traces | Langfuse may hold LLM traces for evaluation. The financial audit trail is ERPNext documents plus platform evidence records. If Langfuse is dropped, no audit requirement is lost. |
 | Docling produces extraction artifacts; the evidence store needs the extraction | The extraction output is a derived artifact, stored with its source document hash and the Docling version. It is evidence, not an accounting record. |
 

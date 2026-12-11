@@ -51,6 +51,33 @@ preparer, enforced in `domain/approvals.py` rather than only in this table.
 | Evidence read | Customer and process-instance scope |
 | Customer browser → ERPNext UI | **Not the platform.** ERPNext's own role permissions, `User Permission` scoping and document permission checks. This is the one path the gateway cannot see |
 
+## Agency identities, privilege and break-glass
+
+Agency staff are individually authenticated (ADR-0012). Their platform permissions and their ERPNext
+permissions on a customer Site are separate grants, assigned per Site and per authorised Company;
+working at the agency grants nothing by default.
+
+| Role class | Platform | ERPNext on a customer Site |
+| --- | --- | --- |
+| Delivery staff | Read the customers they serve | An individual account where assigned, read or prepare as the engagement requires |
+| Finance approver | Approve a payload | Read; no need to post |
+| Operations | Infrastructure and Press | None |
+| Security administrator | OpenBao policy, identity administration | None |
+| Break-glass | Time-limited, reason-bound elevation | Time-limited, Site-scoped, alerted |
+
+**Employee-to-Site check.** Every agency action on a customer Site resolves the employee's own ERPNext
+account on that Site. There is no shared agency account that can act on any Site, and no
+"administrator" identity used for routine work.
+
+**Human accounts versus service accounts.** A human is authenticated as themselves; a service account
+authenticates the platform. A platform service credential is never used by a person, and a person's
+credentials are never configured into an adapter.
+
+**API keys do not bypass roles.** `frappe/auth.py::validate_auth_via_api_keys` resolves an API key to a
+`User` record, so that user's roles and `User Permission` entries apply to the API call. A service
+account with a narrow role cannot exceed it through the API, and a customer's API key would carry the
+customer's own permissions.
+
 ## The boundary the platform does not own
 
 Everything above governs requests that reach the platform. A customer working inside their own
@@ -61,6 +88,10 @@ ADR-0010:
    read-only policy exists to prevent exactly that, and it must be verified server-side, not assumed.
 2. Manual postings made directly in a Site are outside the platform's approval record. Detecting them
    (reconciling GL entries against platform evidence) is a known gap, listed in the roadmap.
+
+Reconciliation (ADR-0011) is the detection control for anything that happens outside our workflows. It
+does not change authorization: it observes accounting effects and compares them to approvals, and it
+never grants or removes access.
 
 Euron tool approvals remain unrelated to both: they govern whether an agent may call a tool, never
 whether a financial transaction may be posted.

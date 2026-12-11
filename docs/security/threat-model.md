@@ -49,6 +49,17 @@ reach customer financial data and accounting systems.
 | T20 | Report or export leakage across Companies | Report-level role check (`Report.is_permitted`) plus doctype-level permissions; export path reviewed | designed |
 | T21 | Revoked user keeps access | Disabling the user clears sessions; any API key the user holds is rotated or removed separately | designed |
 | T22 | A customer or attacker calls the ERPNext API directly and bypasses the platform gateway | API keys resolve to a User, so role and User Permission checks apply; the gateway is not in that path, so ERPNext's permission layer is the control | designed |
+| T23 | A GL entry exists with no approval covering it | Independent reconciliation matches every in-scope posting to an approval (ADR-0011) | design-only; no engine exists |
+| T24 | A manual posting through the native UI bypasses the workflow | Read-only customer role prevents it; reconciliation detects it if it happens anyway | design-only |
+| T25 | Reconciliation misses or delays an event and calls a valid posting missing | Periodic sweep against ERPNext's own records as the completeness control; grace windows before absence becomes a discrepancy | design-only |
+| T26 | Reconciliation matches the wrong GL rows to an approval (wrong Company, wrong voucher) | Matching on customer, Site, Company, voucher, lifecycle state, approval id and payload hash, plus expected effect comparison | design-only |
+| T27 | An agency employee escalates their own privileges | Individual identities, per-Site grants, no universal administrator, audited changes (ADR-0012) | design-only |
+| T28 | Shared credentials hide who did what | No shared accounts; individual attribution required | design-only |
+| T29 | Break-glass abuse or an untraceable emergency change | Reason, MFA, time limit, activation alerting, independently retained evidence, post-incident review | design-only |
+| T30 | A revoked user keeps working through an API key | Disabling clears sessions but leaves `api_key`/`api_secret`; revocation procedure deletes or rotates them | design-only; the Frappe behaviour is verified in source |
+| T31 | Customer data leaves the approved geography | Per-customer deployment target and whole-data-plane residency inventory including backups, logs, processors and support paths (ADR-0013) | design-only |
+| T32 | An LLM or document-processing provider receives customer data outside the approved geography | Processing location is part of the residency policy; a provider without a regional endpoint is an explicit approved basis, not a default | design-only |
+| T33 | On-premises connectivity becomes a trust bridge into the platform | Not implemented; any future pattern must define its trust boundary before it is built | future capability |
 
 ## Threat-specific notes
 
@@ -79,6 +90,15 @@ executed against a real Site.
 workflows. The read-only role is the prevention; reconciliation of GL entries against platform
 evidence is the detection, and it does not exist yet. Neither the platform nor this document claims
 that manual postings are currently detected or controlled.
+
+**T23-T26, reconciliation.** The platform cannot currently distinguish an authorised posting from a
+manual one, and it has no engine that compares GL entries to approvals. Until that exists, the only
+prevention is the read-only customer role, and the only detection is a human noticing. This is why
+ADR-0011 makes reconciliation a precondition for Posting Authority rather than a later audit feature.
+
+**T31-T32, residency.** A residency promise is only as strong as the weakest connected service. Backups,
+observability exports, LLM inference and support access are the usual leaks, which is why they are
+listed explicitly in the ADR-0013 inventory.
 
 ## Residual risks accepted in the bootstrap
 

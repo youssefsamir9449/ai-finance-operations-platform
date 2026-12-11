@@ -80,6 +80,20 @@ The three agent roles are unchanged: Company Agents (agency operations, no autom
 customer financial data), Client Finance Agents (one customer, explicitly assigned legal entities),
 Risk & Quality Agents (review only, no preparation or posting).
 
+## Access paths and deployment location
+
+Three access paths reach a customer's accounting environment, and they are not interchangeable:
+
+| Path | Who | Control |
+| --- | --- | --- |
+| Human, direct | Customer users in their own Site; agency staff with an individual account on that Site | ERPNext permissions (ADR-0010) |
+| Service, through the gateway | The platform, with a per-customer service account | Gateway scope checks plus ERPNext permissions (ADR-0002, ADR-0012) |
+| Emergency | A named individual under break-glass, time-limited and alerted | Documented procedure plus audit (ADR-0012) |
+
+A customer's Site may also run in a region chosen for that customer (ADR-0013), so two customers can
+be identical in architecture and different in deployment target, region and residency policy. That does
+not change the model: still one Site per customer (ADR-0003), still direct customer access (ADR-0010).
+
 ## Trust boundaries
 
 - Between the internet and Fuorix/Press/ERPNext: their own authentication, TLS, and (for ERPNext)

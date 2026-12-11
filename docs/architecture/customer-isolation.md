@@ -61,6 +61,19 @@ The platform-side isolation controls that do exist (mapping, gateway scope check
 unit tested but protect only the platform's own API path. **The gateway does not protect a request
 made straight through the ERPNext UI.**
 
+## Four kinds of isolation
+
+| Kind | Question it answers | Where it is enforced | State |
+| --- | --- | --- | --- |
+| **Data isolation** | Can customer A's records be read by B? | Separate Site and database per customer | design-only |
+| **Human access isolation** | Can a person reach a Site or Company they are not assigned? | ERPNext accounts, roles, `User Permission` on Company | design-only |
+| **Operational access isolation** | Which agency employee may touch which Site? | Individually assigned ERPNext accounts per Site, no blanket access (ADR-0012) | design-only |
+| **Deployment isolation** | Where does the data physically live, and does it stay there? | Per-customer deployment target and region, whole-data-plane residency (ADR-0013) | design-only |
+
+Residency is part of isolation: backups, logs, evidence, document-processing locations and LLM
+providers are all in scope, not only the ERPNext database. A customer is not isolated if their data
+leaks into another geography through a backup bucket or a third-party processor.
+
 ## What isolation does not rely on
 
 - Euron project membership alone. The gateway re-checks the customer scope on every call, because
@@ -85,6 +98,9 @@ Tests 1, 2, 3 and 5 exist at unit level today (`tests/security/`). Test 4 needs 
 layer that is not built yet, and is listed as unresolved in `docs/roadmap.md`.
 
 ## Residual risks
+
+Per-customer deployment targets and residency policies (ADR-0013) are **design-only** and are tracked
+as Gate E in `docs/architecture/release-gates.md`.
 
 These are open decisions, and they are also **pre-launch requirements**: none of them is acceptable
 for a multi-customer launch as it stands.

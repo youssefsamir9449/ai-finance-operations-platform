@@ -24,6 +24,9 @@ reference preserved.
 | Derived extraction artifacts | Object storage + Docling output | object key, SHA-256 of source, Docling version, page/table counts | Marked derived |
 | Financial approval decisions and payload snapshots | This platform | immutable snapshot, payload hash, approver, timestamp, decision | The one financial record this platform owns |
 | Evidence and audit correlation | This platform (metadata) + ERPNext (accounting) | evidence chain records, correlation ids, read-back results | Append-only, hash-linked |
+| Expected accounting effect | This platform | a per-posting expectation derived from the approved payload, stored with the approval snapshot | An expectation, never a balance and never a ledger (ADR-0011) |
+| Reconciliation results and discrepancy records | This platform | per-posting state, comparison, observation source, resolution | Immutable; the accounting records themselves stay in ERPNext |
+| Deployment target and residency policy | This platform | references to infrastructure state plus the policy per customer | References only: no secret values, no infrastructure authority (ADR-0013) |
 | Secret values | OpenBao | secret path reference only | Never a value |
 | LLM traces | Langfuse (if adopted) | `langfuse_trace_id` reference | Optional; no audit dependency |
 | Integration health | This platform | per-dependency status, last check, error class | Operational metadata |
@@ -38,6 +41,8 @@ reference preserved.
    column.
 4. An approval snapshot is immutable. A correction is a new snapshot that supersedes the old one;
    the old one stays.
-5. The platform's database is designed for PostgreSQL with `customer_id` on every customer-scoped
+5. ERPNext stays the sole ledger. The platform's expected-effect representation is an assertion about a
+   posting, not a second set of books, and it is never summed into a balance.
+6. The platform's database is designed for PostgreSQL with `customer_id` on every customer-scoped
    table and row-level security policies keyed to the tenant set per transaction. The bootstrap
    does not yet ship that schema; it is specified in `docs/security/authorization-model.md`.

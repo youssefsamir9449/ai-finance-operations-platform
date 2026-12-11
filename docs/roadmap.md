@@ -3,6 +3,23 @@
 Ordered by what unblocks the first end-to-end finance process, not by what is easiest. Each phase
 ends with something verifiable.
 
+## Order of work, by gate
+
+Gates and their conditions live in `docs/architecture/release-gates.md`. The order below is by
+dependency, not by preference:
+
+1. **Reconciliation** (ADR-0011) — the precondition for any direct posting. Before anything else that
+   touches write access.
+2. **Privileged access and break-glass** (ADR-0012) — who may act, how it is attributed, how it is
+   revoked.
+3. **Deployment target abstraction** (ADR-0013) — one target per customer, references only.
+4. **Region and residency assessment** — service-by-service availability, whole-data-plane residency.
+5. **Site deployment and backup/restore verification** — Gate A's infrastructure half.
+6. **Contributor access** — Gate B, only after the permission and audit design.
+7. **Posting Authority** — Gate C, last, and only when reconciliation is implemented and verified.
+
+Provider selection is never a prerequisite for portability, and posting never precedes reconciliation.
+
 ## Phase 0 — Foundation (this pull request)
 
 Delivered: repository, product README, architecture and ownership documents, pinned source and
@@ -123,6 +140,10 @@ live criteria.
 | Customer-facing Press | Decided: internal only (ADR-0008) |
 | A second ERPNext UI | Decided: the customer uses ERPNext directly (ADR-0010) |
 | Customer write access | Later, separately controlled feature; read-only is the initial policy |
+| Reconciliation engine | Decided (ADR-0011) and specified; not implemented. A precondition for Posting Authority |
+| Break-glass runtime | Decided (ADR-0012) and specified; not implemented |
+| Deployment target implementation | Decided (ADR-0013); conceptual only, no schema and no code |
+| Provider selection | Not decided. Candidates recorded with dated primary sources only |
 | SSO for customer users | Not now; ERPNext identity mechanisms until separately approved |
 | A control-interface UI | The platform has no UI; the API and evidence are the product for now |
 | Fuorix webhooks | Fuorix has no general outbound event stream; polling until it does |
