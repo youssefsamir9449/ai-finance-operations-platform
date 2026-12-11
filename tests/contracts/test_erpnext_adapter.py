@@ -391,7 +391,9 @@ def test_ensure_draft_requests_explicit_lifecycle_and_company_projection_before_
     assert type(result.document["docstatus"]) is int and result.document["docstatus"] == 0
     assert result.document["company"] == "Acme Trading LLC"
     assert json.loads(site.query_requests[0]["fields"]) == ["name", "docstatus", "company"]
-    assert ["company", "=", "Acme Trading LLC"] in site.query_requests[0]["filters"] if isinstance(site.query_requests[0]["filters"], list) else ["company", "=", "Acme Trading LLC"] in json.loads(site.query_requests[0]["filters"])
+    assert ["company", "=", "Acme Trading LLC"] in json.loads(
+        site.query_requests[0]["filters"]
+    )
     assert [method for method, path in site.requests if method == "POST"] == ["POST"]
 
 
