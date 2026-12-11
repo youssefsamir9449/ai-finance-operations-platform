@@ -311,6 +311,206 @@ def test_purchase_invoice_payload_cannot_override_the_route_doctype():
     assert fake.requests == []
 
 
+# -- Purchase Invoice lifecycle is draft-only outside submit -------------
+def _override_json_response(fake, method: str, path: str, body: dict[str, Any]) -> None:
+    original = fake.handle
+
+    def handle(request_: httpx.Request) -> httpx.Response:
+        actual_path = request_.url.path.replace("%20", " ")
+        if request_.method == method and actual_path == path:
+            fake.requests.append((method, path))
+            fake.query_requests.append(dict(request_.url.params))
+            return httpx.Response(200, json=body)
+        return original(request_)
+
+    fake.handle = handle
+
+
+@pytest.mark.parametrize("docstatus", [1, 2, 0, True, "1", None])
+@pytest.mark.parametrize("typed", [True, False], ids=["typed", "direct"])
+def test_purchase_invoice_create_rejects_every_caller_docstatus_before_transport(docstatus, typed):
+    fake = site()
+    payload = {"company": "Acme Trading LLC", "supplier": "SUP-1", "docstatus": docstatus}
+    bound = client(fake, ScopedAuthorizer((WRITE,)))
+    with pytest.raises(ErpRequestRefused):
+        if typed:
+            bound.create_document("Purchase Invoice", payload)
+        else:
+            bound.request("POST", "/api/resource/Purchase Invoice", json=payload)
+    assert fake.requests == []
+
+
+@pytest.mark.parametrize("typed", [True, False], ids=["typed", "direct"])
+def test_purchase_invoice_create_rejects_nested_child_docstatus_before_transport(typed):
+    fake = site()
+    payload = {
+        "company": "Acme Trading LLC",
+        "supplier": "SUP-1",
+        "items": [{"item_code": "ITEM-1", "qty": 1, "docstatus": 1}],
+    }
+    bound = client(fake, ScopedAuthorizer((WRITE,)))
+    with pytest.raises(ErpRequestRefused):
+        if typed:
+            bound.create_document("Purchase Invoice", payload)
+        else:
+            bound.request("POST", "/api/resource/Purchase Invoice", json=payload)
+    assert fake.requests == []
+
+
+@pytest.mark.parametrize(
+    "response_status",
+    [1, 2, "missing", "malformed", True, False, 0.0, None],
+)
+@pytest.mark.parametrize("typed", [True, False], ids=["typed", "direct"])
+def test_purchase_invoice_create_requires_explicit_integer_draft_response(response_status, typed):
+    fake = site()
+    document = {
+        "name": "PI-RESP", "doctype": "Purchase Invoice", "company": "Acme Trading LLC",
+    }
+    if response_status != "missing":
+        document["docstatus"] = {"malformed": "draft"}.get(response_status, response_status)
+    _override_json_response(fake, "POST", "/api/resource/Purchase Invoice", {"data": document})
+    bound = client(fake, ScopedAuthorizer((WRITE,)))
+    with pytest.raises(ErpRequestRefused):
+        if typed:
+            bound.create_document("Purchase Invoice", {"company": "Acme Trading LLC"})
+        else:
+            bound.request(
+                "POST", "/api/resource/Purchase Invoice",
+                json={"company": "Acme Trading LLC", "supplier": "SUP-1"},
+            )
+    assert [method for method, _ in fake.requests] == ["POST"]
+
+
+def test_purchase_invoice_create_succeeds_only_with_explicit_draft_status_and_company():
+    fake = site()
+    created = client(fake, ScopedAuthorizer((WRITE,))).create_document(
+        "Purchase Invoice", {"company": "Acme Trading LLC", "supplier": "SUP-1"}
+    )
+    assert created["company"] == "Acme Trading LLC"
+    assert type(created["docstatus"]) is int and created["docstatus"] == 0
+    assert [method for method, _ in fake.requests] == ["POST"]
+
+
+@pytest.mark.parametrize("docstatus", [0, 1, 2, True, "1", None])
+@pytest.mark.parametrize("typed", [True, False], ids=["typed", "direct"])
+def test_purchase_invoice_update_rejects_caller_docstatus_before_any_request(docstatus, typed):
+    fake = site()
+    fake.documents["PI-1"] = {
+        "name": "PI-1", "doctype": "Purchase Invoice", "company": "Acme Trading LLC", "docstatus": 0,
+    }
+    payload = {"remarks": "not permitted", "docstatus": docstatus}
+    bound = client(fake, ScopedAuthorizer((READ, WRITE)))
+    with pytest.raises(ErpRequestRefused):
+        if typed:
+            bound.update_document("Purchase Invoice", "PI-1", payload)
+        else:
+            bound.request("PUT", "/api/resource/Purchase Invoice/PI-1", json=payload)
+    assert fake.requests == []
+
+
+@pytest.mark.parametrize("typed", [True, False], ids=["typed", "direct"])
+def test_purchase_invoice_update_rejects_nested_child_docstatus_before_any_request(typed):
+    fake = site()
+    fake.documents["PI-1"] = {
+        "name": "PI-1", "doctype": "Purchase Invoice", "company": "Acme Trading LLC", "docstatus": 0,
+    }
+    payload = {"items": [{"name": "ROW-1", "docstatus": 1}]}
+    bound = client(fake, ScopedAuthorizer((READ, WRITE)))
+    with pytest.raises(ErpRequestRefused):
+        if typed:
+            bound.update_document("Purchase Invoice", "PI-1", payload)
+        else:
+            bound.request("PUT", "/api/resource/Purchase Invoice/PI-1", json=payload)
+    assert fake.requests == []
+
+
+@pytest.mark.parametrize(
+    "existing_status",
+    [1, 2, "missing", "malformed", True, False, 0.0, None],
+)
+@pytest.mark.parametrize("typed", [True, False], ids=["typed", "direct"])
+def test_purchase_invoice_update_requires_existing_document_to_be_exact_draft(existing_status, typed):
+    fake = site()
+    document = {"name": "PI-1", "doctype": "Purchase Invoice", "company": "Acme Trading LLC"}
+    if existing_status != "missing":
+        document["docstatus"] = {"malformed": "draft"}.get(existing_status, existing_status)
+    fake.documents["PI-1"] = document
+    bound = client(fake, ScopedAuthorizer((READ, WRITE)))
+    with pytest.raises(ErpRequestRefused):
+        if typed:
+            bound.update_document("Purchase Invoice", "PI-1", {"remarks": "draft update"})
+        else:
+            bound.request(
+                "PUT", "/api/resource/Purchase Invoice/PI-1", json={"remarks": "draft update"}
+            )
+    assert [method for method, _ in fake.requests] == ["GET"]
+
+
+@pytest.mark.parametrize("response_status", [1, 2, "missing", "malformed", True, False, 0.0, None])
+@pytest.mark.parametrize("typed", [True, False], ids=["typed", "direct"])
+def test_purchase_invoice_update_requires_explicit_draft_response(response_status, typed):
+    fake = site()
+    fake.documents["PI-1"] = {
+        "name": "PI-1", "doctype": "Purchase Invoice", "company": "Acme Trading LLC", "docstatus": 0,
+    }
+    response = {
+        "name": "PI-1", "doctype": "Purchase Invoice", "company": "Acme Trading LLC",
+    }
+    if response_status != "missing":
+        response["docstatus"] = {"malformed": "draft"}.get(response_status, response_status)
+    _override_json_response(fake, "PUT", "/api/resource/Purchase Invoice/PI-1", {"data": response})
+    bound = client(fake, ScopedAuthorizer((READ, WRITE)))
+    with pytest.raises(ErpRequestRefused):
+        if typed:
+            bound.update_document("Purchase Invoice", "PI-1", {"remarks": "draft update"})
+        else:
+            bound.request(
+                "PUT", "/api/resource/Purchase Invoice/PI-1", json={"remarks": "draft update"}
+            )
+    assert [method for method, _ in fake.requests] == ["GET", "PUT"]
+
+
+def test_purchase_invoice_draft_update_succeeds_and_preserves_identity_and_company():
+    fake = site()
+    fake.documents["PI-1"] = {
+        "name": "PI-1", "doctype": "Purchase Invoice", "company": "Acme Trading LLC", "docstatus": 0,
+    }
+    updated = client(fake, ScopedAuthorizer((READ, WRITE))).update_document(
+        "Purchase Invoice", "PI-1", {"remarks": "draft update"}
+    )
+    assert updated["name"] == "PI-1"
+    assert updated["company"] == "Acme Trading LLC"
+    assert type(updated["docstatus"]) is int and updated["docstatus"] == 0
+    assert [method for method, _ in fake.requests] == ["GET", "PUT"]
+
+
+@pytest.mark.parametrize("permissions", [(WRITE,), (READ, WRITE), (READ, WRITE, GL, SUBMIT)])
+@pytest.mark.parametrize("operation", ["create", "update"])
+@pytest.mark.parametrize("typed", [True, False], ids=["typed", "direct"])
+def test_no_permission_set_can_change_purchase_invoice_lifecycle_through_generic_writes(
+    permissions, operation, typed
+):
+    fake = site()
+    fake.documents["PI-1"] = {
+        "name": "PI-1", "doctype": "Purchase Invoice", "company": "Acme Trading LLC", "docstatus": 0,
+    }
+    bound = client(fake, ScopedAuthorizer(permissions))
+    payload = {"company": "Acme Trading LLC", "docstatus": 1} if operation == "create" else {"docstatus": 1}
+    with pytest.raises(ErpRequestRefused):
+        if operation == "create":
+            if typed:
+                bound.create_document("Purchase Invoice", payload)
+            else:
+                bound.request("POST", "/api/resource/Purchase Invoice", json=payload)
+        else:
+            if typed:
+                bound.update_document("Purchase Invoice", "PI-1", payload)
+            else:
+                bound.request("PUT", "/api/resource/Purchase Invoice/PI-1", json=payload)
+    assert fake.requests == []
+
+
 # -- a boundary that grants nothing sends nothing ------------------------
 @pytest.mark.parametrize(("method", "path", "body"), ROUTES)
 def test_a_deny_all_customer_client_refuses_every_route(method: str, path: str, body: Any):

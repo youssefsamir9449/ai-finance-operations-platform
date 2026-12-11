@@ -87,8 +87,8 @@ CUSTOMER_DOCTYPE_POLICY: Mapping[str, CustomerDocTypePolicy] = MappingProxyType(
         }),
         response_checks=MappingProxyType({
             "list": "company_rows", "probe": "metadata_name_only",
-            "get": "document_identity_company", "create": "document_company",
-            "update": "owned_update", "submit": "owned_submit",
+            "get": "document_identity_company", "create": "draft_document_company",
+            "update": "owned_draft_update", "submit": "owned_submit",
         }),
         company_scoped=True,
     ),
@@ -487,6 +487,42 @@ class ErpNextClient(FrappeClient):
         if policy.company_scoped and document.get("company") != self._require_company(doctype, operation):
             raise ErpRequestRefused(operation, "the response Company does not match the immutable binding")
 
+    @staticmethod
+    def _reject_caller_docstatus(value: Any, operation: str) -> None:
+        """Reject lifecycle control at every depth, including child-table row payloads."""
+        visited: set[int] = set()
+
+        def inspect(item: Any) -> None:
+            if isinstance(item, Mapping):
+                marker = id(item)
+                if marker in visited:
+                    return
+                visited.add(marker)
+                for key, child in item.items():
+                    if isinstance(key, str) and key.casefold() == "docstatus":
+                        raise ErpRequestRefused(
+                            operation, "docstatus is platform-controlled and cannot be supplied by callers"
+                        )
+                    inspect(child)
+            elif isinstance(item, (list, tuple)):
+                marker = id(item)
+                if marker in visited:
+                    return
+                visited.add(marker)
+                for child in item:
+                    inspect(child)
+
+        inspect(value)
+
+    @staticmethod
+    def _check_draft_docstatus(document: Mapping[str, Any], operation: str) -> None:
+        """Require explicit integer Draft status; bools, floats and missing values are not Draft."""
+        status = document.get("docstatus")
+        if type(status) is not int or status != 0:
+            raise ErpRequestRefused(
+                operation, "the Purchase Invoice is not explicitly in Draft status (docstatus 0)"
+            )
+
     def _check_probe_shape(self, params: dict[str, Any], operation: str) -> None:
         """Constrain the metadata probe to one name column and exactly one requested row."""
         if set(params) != PROBE_PARAMS:
@@ -663,16 +699,17 @@ class ErpNextClient(FrappeClient):
                 raise ErpRequestRefused(label, "Company-scoped writes require a document object")
             if "doctype" in json and json.get("doctype") != route.doctype:
                 raise ErpRequestRefused(label, "the document body DocType cannot override the route DocType")
-        if response_check == "document_company":
+            if response_check in {"draft_document_company", "owned_draft_update"}:
+                self._reject_caller_docstatus(json, label)
+        if response_check == "draft_document_company":
             if not isinstance(json, Mapping) or json.get("company") != self.company:
                 raise ErpRequestRefused(label, "Company-scoped create requires explicit matching Company")
         if route.operation == "update" and scoped and "company" in json and json.get("company") != self.company:
             raise ErpRequestRefused(label, "update cannot assign another Company")
-        if response_check == "owned_update":
-            if not isinstance(json, Mapping):
-                raise ErpRequestRefused(label, "Company-scoped update requires a partial document object")
+        if response_check == "owned_draft_update":
             current = self.get_document(route.doctype, route.name)
             self._check_document_identity(current, doctype=route.doctype, name=route.name, operation=label)
+            self._check_draft_docstatus(current, label)
         if response_check == "owned_submit":
             current = self.get_document(route.doctype, route.name)
             self._check_document_identity(current, doctype=route.doctype, name=route.name, operation=label)
@@ -683,11 +720,15 @@ class ErpNextClient(FrappeClient):
             verb, canonical_path, params=supplied or None, json=outbound_json,
             idempotent=bool(idempotent and safe_read), operation=operation, allow_reauth=allow_reauth,
         )
-        if response_check in {"document_company", "document_identity_company", "owned_update"}:
+        if response_check in {
+            "draft_document_company", "document_identity_company", "owned_update", "owned_draft_update"
+        }:
             document = self._response_document(response, label)
             self._check_document_company(document, doctype=route.doctype, operation=label)
-            if response_check in {"document_identity_company", "owned_update"}:
+            if response_check in {"document_identity_company", "owned_update", "owned_draft_update"}:
                 self._check_document_identity(document, doctype=route.doctype, name=route.name, operation=label)
+            if response_check in {"draft_document_company", "owned_draft_update"}:
+                self._check_draft_docstatus(document, label)
         elif response_check == "company_rows":
             self._check_company_list(response, doctype=route.doctype, operation=label)
         return response

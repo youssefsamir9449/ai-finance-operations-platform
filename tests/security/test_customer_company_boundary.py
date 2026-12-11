@@ -124,9 +124,10 @@ def test_create_requires_matching_company_and_checks_response():
 
 def test_update_reads_and_validates_owner_before_put():
     site = FakeErpNextSite()
-    site.documents["PI-A"] = {"name": "PI-A", "company": A}
+    site.documents["PI-A"] = {"name": "PI-A", "doctype": "Purchase Invoice", "company": A, "docstatus": 0}
     updated = make(site).update_document("Purchase Invoice", "PI-A", {"remarks": "ok"})
     assert updated["remarks"] == "ok"
+    assert updated["docstatus"] == 0
     assert methods(site, "GET") == ["/api/resource/Purchase Invoice/PI-A"]
     assert methods(site, "PUT") == ["/api/resource/Purchase Invoice/PI-A"]
 
