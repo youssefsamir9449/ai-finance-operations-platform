@@ -55,6 +55,9 @@ widened the other - and a route with no declared parameters is refused. A
 caller who reaches the sending method directly is decided by the same authority: a boundary that grants
 nothing sends nothing, and a read grant does not authorize a write. The typed methods keep their own
 authorization as the first check; the boundary check is the same authority, never a weaker one.
+For customer `GL Entry`, this includes individual resource GETs as well as list, count and the
+one-name completeness probe: each is a GL read at the request boundary. Non-GL document reads and
+the non-GL metadata probe require document-read. A GL-read grant never substitutes for submit.
 
 **2b. An update must establish ownership, and the limit of that is stated.** A Company-scoped update
 reads the target document through the authorized, Company-checked path before the `PUT` and refuses a
