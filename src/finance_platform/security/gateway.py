@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from finance_platform.domain.integration_mappings import ClientRegistry, LegalEntity
+from finance_platform.domain.integration_mappings import ClientRegistry, LegalEntity, MappingError
 from finance_platform.security.context import (
     ActorContext,
     AuthorizationError,
@@ -57,14 +57,24 @@ class IntegrationGateway:
         site_base_url: str = "",
     ) -> LegalEntity:
         """Return the authoritative Company mapping, never a caller-supplied Company string."""
-        record = self._registry.get(customer_id)
+        try:
+            record = self._registry.get(customer_id)
+        except MappingError as exc:
+            raise ScopeViolation(
+                f"customer {customer_id!r} has no trusted ERPNext Site binding"
+            ) from exc
         if record.site.site_name != site:
             raise ScopeViolation("the Site does not belong to this customer")
         if record.site.secret_path != credential_ref:
             raise ScopeViolation("the credential reference is not this customer's")
         if site_base_url and record.site.base_url.rstrip("/") != site_base_url.rstrip("/"):
             raise ScopeViolation("the Site URL does not match this customer's registry binding")
-        return record.site.resolve_entity(legal_entity)
+        try:
+            return record.site.resolve_entity(legal_entity)
+        except MappingError as exc:
+            raise ScopeViolation(
+                f"legal entity {legal_entity!r} is not assigned to this customer's Site"
+            ) from exc
 
     def authorize(self, request: GatewayRequest) -> ToolScope:
         scope = self._scopes.get(request.run_id)
