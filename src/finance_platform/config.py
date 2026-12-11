@@ -279,6 +279,9 @@ class Settings(BaseSettings):
     #: Where the durable idempotency records live. Required outside local development: without it
     #: external writes are refused rather than performed without a record.
     idempotency_db_path: str | None = None
+    #: Where the durable approval records live. Required outside local development: without it an
+    #: approval cannot be recorded, and a submission cannot be authorized.
+    approvals_db_path: str | None = None
 
     agency_frappe: AgencyFrappeSettings = Field(default_factory=AgencyFrappeSettings)
     euron: EuronSettings = Field(default_factory=EuronSettings)
@@ -360,6 +363,11 @@ class Settings(BaseSettings):
                 problems.append(
                     "no durable idempotency store is configured: external writes would have no "
                     "record and are refused"
+                )
+            if not self.approvals_db_path:
+                problems.append(
+                    "no durable approval store is configured: a financial approval could not be "
+                    "recorded and a submission could not be authorized"
                 )
 
         report = self.readiness()

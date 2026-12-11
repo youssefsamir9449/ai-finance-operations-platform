@@ -1,0 +1,451 @@
+"""The durable approval store: one row per approval, one winner per claim, nothing lost on restart.
+
+The in-memory store coordinates nothing across processes and loses everything on restart, which is why
+Gate A12 is open until a durable one exists. These tests hold the durable store to the properties the
+gate names: the approval survives the store being closed and reopened, a concurrent claim has one
+winner, a replay cannot consume the same approval twice, an interrupted transition cannot reset it, and
+storage that cannot answer refuses rather than reporting that there is nothing to find.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+import threading
+from datetime import timedelta
+from pathlib import Path
+
+import pytest
+
+from finance_platform.domain.approvals import (
+    ApprovalNotFound,
+    ApprovalStatus,
+    ApprovalStoreUnavailable,
+    ConcurrentModification,
+    InMemoryApprovalStore,
+    InvalidApproval,
+    InvalidTransition,
+    is_legal_transition,
+)
+from finance_platform.storage.sql_approvals import SqlApprovalStore
+from tests.harness import NOW, decide, service
+
+from tests.unit.test_approvals import identity
+
+
+@pytest.fixture()
+def store(tmp_path: Path) -> SqlApprovalStore:
+    return SqlApprovalStore(tmp_path / "approvals.sqlite3")
+
+
+def requested(store: SqlApprovalStore):  # type: ignore[no-untyped-def]
+    """A pending approval, created through the service the worker would use."""
+    svc = service(store=store)  # type: ignore[arg-type]
+    return svc, svc.request(
+        identity=identity(),
+        financial={
+            "doctype": "Purchase Invoice",
+            "header": {"company": "Acme Trading LLC", "supplier": "SUP-1", "bill_no": "INV-1"},
+            "items": [{"expense_account": "Expenses - ATL", "amount": "100.00"}],
+            "taxes": [],
+            "totals": {"net_total": "100.00", "tax_total": "14.00", "grand_total": "114.00"},
+        },
+        requested_by="client-finance-agent",
+        amount=__import__("decimal").Decimal("114.00"),
+    )
+
+
+def approved(store: SqlApprovalStore):  # type: ignore[no-untyped-def]
+    svc, state = requested(store)
+    decided = decide(svc, state)
+    return svc, decided
+
+
+# -- the store is durable, and the store is the one the service uses ----
+def test_the_store_declares_itself_durable_and_the_in_memory_one_does_not(store):
+    assert store.durable is True
+    assert InMemoryApprovalStore.durable is False
+
+
+def test_an_approval_survives_the_store_being_closed_and_reopened(tmp_path):
+    path = tmp_path / "approvals.sqlite3"
+    first = SqlApprovalStore(path)
+    svc, state = requested(first)
+    reopened = SqlApprovalStore(path)
+    restored = reopened.get(state.approval_id)
+    assert restored is not None
+    assert restored.status is ApprovalStatus.PENDING
+    assert restored.request.payload_hash == state.request.payload_hash
+    assert restored.request.snapshot == dict(state.request.snapshot)
+    assert restored.request.identity.customer_id == "cust-a"
+    assert restored.request.identity.process_id == "proc-1"
+    assert restored.request.expires_at == state.request.expires_at
+    assert svc is not None
+
+
+def test_a_decision_survives_reopening_with_its_approver_and_payload(store):
+    svc, decided = approved(store)
+    reopened = SqlApprovalStore(Path(store.path))
+    restored = reopened.get(decided.approval_id)
+    assert restored is not None
+    assert restored.status is ApprovalStatus.APPROVED
+    assert restored.record is not None
+    assert restored.record.approver_id == "youssef"
+    assert restored.record.payload_hash_seen == decided.request.payload_hash
+    assert restored.record.decision.value == "approved"
+    assert restored.version == decided.version
+
+
+def test_the_durable_store_keeps_every_field_the_gate_names(store):
+    svc, state = approved(store)
+    restored = store.get(state.approval_id)
+    assert restored.request.canonical_version == state.request.canonical_version
+    assert restored.request.context_hash == state.request.context_hash
+    assert restored.request.policy == dict(state.request.policy)
+    assert restored.request.authorization.requested_by == "client-finance-agent"
+    assert restored.request.generation == 0
+    assert restored.record.authorization
+
+
+# -- creation is atomic --------------------------------------------------
+def test_create_or_get_returns_the_existing_approval(store):
+    svc, state = requested(store)
+    again, created = store.create_or_get(state)
+    assert created is False
+    assert again.approval_id == state.approval_id
+
+
+def test_create_refuses_a_second_approval_with_the_same_id(store):
+    _svc, state = requested(store)
+    with pytest.raises(InvalidApproval):
+        store.create(state)
+
+
+def test_get_of_an_unknown_approval_is_none_not_an_error(store):
+    assert store.get("approval-does-not-exist") is None
+
+
+# -- compare-and-set, and the single-use claim ---------------------------
+def test_a_claim_moves_the_approval_once(store):
+    svc, state = approved(store)
+    claimed = store.compare_and_set(
+        state.approval_id,
+        expected_version=state.version,
+        expected=frozenset({ApprovalStatus.APPROVED}),
+        new_status=ApprovalStatus.POSTING_CLAIMED,
+        changes={
+            "claim": __import__("finance_platform.domain.approvals", fromlist=["PostingClaim"]).PostingClaim(
+                operation_id="op-1",
+                document_ref="PI-1",
+                claimed_by="posting-worker",
+                claimed_at=NOW,
+            )
+        },
+    )
+    assert claimed.status is ApprovalStatus.POSTING_CLAIMED
+    assert claimed.claim is not None
+    assert claimed.claim.operation_id == "op-1"
+
+
+def test_a_second_claim_on_the_same_version_is_refused(store):
+    svc, state = approved(store)
+    first = store.compare_and_set(
+        state.approval_id,
+        expected_version=state.version,
+        expected=frozenset({ApprovalStatus.APPROVED}),
+        new_status=ApprovalStatus.POSTING_CLAIMED,
+        changes={"detail": "first"},
+    )
+    with pytest.raises(ConcurrentModification):
+        store.compare_and_set(
+            state.approval_id,
+            expected_version=state.version,
+            expected=frozenset({ApprovalStatus.APPROVED}),
+            new_status=ApprovalStatus.POSTING_CLAIMED,
+            changes={"detail": "second"},
+        )
+    assert store.get(state.approval_id).detail == "first"
+    assert first.version == state.version + 1
+
+
+def test_concurrent_claims_have_exactly_one_winner(store):
+    svc, state = approved(store)
+    barrier = threading.Barrier(4)
+    winners: list[str] = []
+    refused: list[str] = []
+
+    def claim(index: int) -> None:
+        barrier.wait()
+        try:
+            store.compare_and_set(
+                state.approval_id,
+                expected_version=state.version,
+                expected=frozenset({ApprovalStatus.APPROVED}),
+                new_status=ApprovalStatus.POSTING_CLAIMED,
+                changes={"detail": f"attempt-{index}"},
+            )
+            winners.append(f"attempt-{index}")
+        except (ConcurrentModification, ApprovalStoreUnavailable):
+            refused.append(f"attempt-{index}")
+
+    threads = [threading.Thread(target=claim, args=(index,)) for index in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert len(winners) == 1, winners
+    assert len(refused) == 3, refused
+    assert store.get(state.approval_id).status is ApprovalStatus.POSTING_CLAIMED
+
+
+def test_a_posted_approval_cannot_be_claimed_again(store):
+    svc, state = approved(store)
+    claimed = store.compare_and_set(
+        state.approval_id,
+        expected_version=state.version,
+        expected=frozenset({ApprovalStatus.APPROVED}),
+        new_status=ApprovalStatus.POSTING_CLAIMED,
+        changes={"detail": "claimed"},
+    )
+    posted = store.compare_and_set(
+        state.approval_id,
+        expected_version=claimed.version,
+        expected=frozenset({ApprovalStatus.POSTING_CLAIMED}),
+        new_status=ApprovalStatus.POSTED,
+        changes={"detail": "posted"},
+    )
+    assert posted.status is ApprovalStatus.POSTED
+    with pytest.raises(ConcurrentModification):
+        store.compare_and_set(
+            state.approval_id,
+            expected_version=posted.version,
+            expected=frozenset({ApprovalStatus.APPROVED}),
+            new_status=ApprovalStatus.POSTING_CLAIMED,
+            changes={"detail": "replay"},
+        )
+
+
+def test_a_terminal_approval_cannot_move_at_all(store):
+    svc, state = approved(store)
+    rejected_store_state = store.get(state.approval_id)
+    assert rejected_store_state is not None
+    with pytest.raises(InvalidTransition):
+        store.compare_and_set(
+            state.approval_id,
+            expected_version=state.version,
+            expected=frozenset({ApprovalStatus.APPROVED}),
+            new_status=ApprovalStatus.PENDING,
+            changes={},
+        )
+
+
+def test_an_interrupted_transition_cannot_reset_the_approval(store):
+    """A worker that died mid-transition leaves the record where it was; nothing resets it."""
+    svc, state = approved(store)
+    before = store.get(state.approval_id)
+    with pytest.raises(ConcurrentModification):
+        store.compare_and_set(
+            state.approval_id,
+            expected_version=state.version - 1,
+            expected=frozenset({ApprovalStatus.APPROVED}),
+            new_status=ApprovalStatus.POSTING_CLAIMED,
+            changes={"detail": "stale worker"},
+        )
+    after = store.get(state.approval_id)
+    assert after.status is before.status
+    assert after.version == before.version
+
+
+def test_an_unknown_approval_cannot_be_transitioned(store):
+    with pytest.raises(ApprovalNotFound):
+        store.compare_and_set(
+            "missing",
+            expected_version=0,
+            expected=frozenset({ApprovalStatus.APPROVED}),
+            new_status=ApprovalStatus.POSTING_CLAIMED,
+            changes={},
+        )
+
+
+def test_a_transition_cannot_smuggle_in_a_field(store):
+    svc, state = approved(store)
+    with pytest.raises(InvalidTransition):
+        store.compare_and_set(
+            state.approval_id,
+            expected_version=state.version,
+            expected=frozenset({ApprovalStatus.APPROVED}),
+            new_status=ApprovalStatus.POSTING_CLAIMED,
+            changes={"payload_hash": "changed"},
+        )
+
+
+def test_the_lifecycle_is_one_answer_for_both_stores():
+    for current in ApprovalStatus:
+        for new in ApprovalStatus:
+            assert is_legal_transition(current, new) == (
+                new in {
+                    ApprovalStatus.PENDING: {
+                        ApprovalStatus.APPROVED,
+                        ApprovalStatus.REJECTED,
+                        ApprovalStatus.EXPIRED,
+                        ApprovalStatus.SUPERSEDED,
+                    },
+                    ApprovalStatus.APPROVED: {
+                        ApprovalStatus.POSTING_CLAIMED,
+                        ApprovalStatus.EXPIRED,
+                        ApprovalStatus.SUPERSEDED,
+                    },
+                    ApprovalStatus.POSTING_CLAIMED: {
+                        ApprovalStatus.POSTING_CLAIMED,
+                        ApprovalStatus.POSTED,
+                        ApprovalStatus.OUTCOME_UNKNOWN,
+                        ApprovalStatus.FAILED,
+                    },
+                    ApprovalStatus.OUTCOME_UNKNOWN: {
+                        ApprovalStatus.POSTED,
+                        ApprovalStatus.FAILED,
+                        ApprovalStatus.POSTING_CLAIMED,
+                    },
+                    ApprovalStatus.FAILED: {ApprovalStatus.POSTING_CLAIMED},
+                }.get(current, set())
+            )
+
+
+# -- the audit trail ----------------------------------------------------
+def test_every_transition_is_appended_in_order(store):
+    svc, state = approved(store)
+    claimed = store.compare_and_set(
+        state.approval_id,
+        expected_version=state.version,
+        expected=frozenset({ApprovalStatus.APPROVED}),
+        new_status=ApprovalStatus.POSTING_CLAIMED,
+        changes={"detail": "claimed"},
+    )
+    store.compare_and_set(
+        state.approval_id,
+        expected_version=claimed.version,
+        expected=frozenset({ApprovalStatus.POSTING_CLAIMED}),
+        new_status=ApprovalStatus.POSTED,
+        changes={"detail": "posted"},
+    )
+    history = store.history(state.approval_id)
+    assert [entry["to"] for entry in history] == [
+        "pending",
+        "approved",
+        "posting_claimed",
+        "posted",
+    ]
+    assert [entry["version"] for entry in history] == sorted(entry["version"] for entry in history)
+    assert history[-1]["detail"] == "posted"
+
+
+# -- the claim index ----------------------------------------------------
+def test_the_operation_index_finds_the_approval_holding_a_claim(store):
+    from finance_platform.domain.approvals import PostingClaim
+
+    svc, state = approved(store)
+    store.compare_and_set(
+        state.approval_id,
+        expected_version=state.version,
+        expected=frozenset({ApprovalStatus.APPROVED}),
+        new_status=ApprovalStatus.POSTING_CLAIMED,
+        changes={
+            "claim": PostingClaim(
+                operation_id="op-42",
+                document_ref="PI-1",
+                claimed_by="posting-worker",
+                claimed_at=NOW,
+            )
+        },
+    )
+    assert store.claim_for_operation("op-42") == state.approval_id
+    assert store.claim_for_operation("op-unknown") is None
+
+
+# -- storage that cannot answer ----------------------------------------
+def test_a_store_that_cannot_be_opened_refuses(tmp_path):
+    path = tmp_path / "nope" / "deeper" / "approvals.sqlite3"
+    with pytest.raises(ApprovalStoreUnavailable):
+        SqlApprovalStore(path)
+
+
+def test_a_read_that_fails_is_a_refusal_not_an_absence(store):
+    svc, state = requested(store)
+    Path(store.path).unlink()
+    with pytest.raises(ApprovalStoreUnavailable):
+        store.get(state.approval_id)
+
+
+def test_the_shipped_migration_creates_the_same_schema(tmp_path):
+    migration = Path(__file__).resolve().parents[2] / "migrations" / "0002_approvals.sql"
+    assert migration.exists(), "the approvals migration is missing"
+    connection = sqlite3.connect(tmp_path / "migrated.sqlite3")
+    try:
+        connection.executescript(migration.read_text())
+        tables = {
+            row[0]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+    finally:
+        connection.close()
+    assert {"approvals", "approval_transitions"} <= tables
+
+
+def test_the_expiry_is_recorded_so_a_stale_approval_can_be_refused(store):
+    state = service(store=store, ttl=timedelta(hours=1)).request(  # type: ignore[arg-type]
+        identity=identity(),
+        financial={
+            "doctype": "Purchase Invoice",
+            "header": {"company": "Acme Trading LLC", "supplier": "SUP-1", "bill_no": "INV-1"},
+            "items": [{"expense_account": "Expenses - ATL", "amount": "100.00"}],
+            "taxes": [],
+            "totals": {"net_total": "100.00", "tax_total": "14.00", "grand_total": "114.00"},
+        },
+        requested_by="client-finance-agent",
+        amount=__import__("decimal").Decimal("114.00"),
+    )
+    restored = SqlApprovalStore(store.path).get(state.approval_id)
+    assert restored.request.expires_at - restored.request.created_at == timedelta(hours=1)
+
+
+# -- the contention harness (C10 evidence that does not need a Site) ----
+def test_the_contention_harness_sees_exactly_one_winner(store):
+    from finance_platform.storage.approval_contention import run
+
+    svc, state = approved(store)
+    result = run(store, state, attempts=4)
+    assert result.single_winner is True
+    assert len(result.winners) == 1
+    assert len(result.refused) == 3
+    assert result.final_status == "posting_claimed"
+
+
+def test_the_contention_harness_reports_a_store_that_lets_two_win(store):
+    """A harness that could not tell a broken store from a working one would be no evidence at all."""
+    from finance_platform.domain.approvals import ApprovalState
+    from finance_platform.storage.approval_contention import run
+
+    class Permissive:
+        """A store whose compare-and-set refuses nothing, which is the failure C10 exists to catch."""
+
+        durable = True
+
+        def __init__(self, seed) -> None:  # type: ignore[no-untyped-def]
+            self._seed = seed
+
+        def get(self, approval_id):  # type: ignore[no-untyped-def]
+            return ApprovalState(
+                request=self._seed.request,
+                status=ApprovalStatus.POSTING_CLAIMED,
+                claim=None,
+                version=self._seed.version,
+            )
+
+        def compare_and_set(self, approval_id, **kw):  # type: ignore[no-untyped-def]
+            return self.get(approval_id)
+
+    svc, state = approved(store)
+    result = run(Permissive(state), state, attempts=3)
+    assert result.single_winner is False
+    assert len(result.winners) == 3

@@ -16,6 +16,10 @@ dependencies = [
     "pydantic-settings>=2.2",
     "httpx>=0.27",
     "temporalio>=1.5",
+    # Approver identity is a signed assertion; verifying one needs a crypto backend. It is a declared
+    # dependency rather than an optional one so a deployment cannot compose a verifier that silently
+    # cannot verify.
+    "cryptography>=42",
 ]
 
 [project.optional-dependencies]

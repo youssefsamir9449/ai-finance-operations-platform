@@ -84,6 +84,14 @@ class InvalidTransition(ApprovalError):
     pass
 
 
+class ApprovalStoreUnavailable(ApprovalError):
+    """The durable approval record could not be read or written, so nothing may be authorized.
+
+    Distinct from "no approval": a store that cannot answer must stop the posting, not report that
+    there was nothing to find.
+    """
+
+
 class InvalidApproval(ApprovalError):
     pass
 
@@ -180,6 +188,11 @@ _TRANSITIONS: dict[ApprovalStatus, frozenset[ApprovalStatus]] = {
     ApprovalStatus.EXPIRED: frozenset(),
     ApprovalStatus.SUPERSEDED: frozenset(),
 }
+
+def is_legal_transition(current: ApprovalStatus, new_status: ApprovalStatus) -> bool:
+    """Whether the lifecycle allows this move. The stores and the service share one answer."""
+    return new_status in _TRANSITIONS[current]
+
 
 #: Statuses in which an approval may authorize a submission attempt.
 SUBMITTABLE: frozenset[ApprovalStatus] = frozenset(
@@ -377,7 +390,7 @@ class InMemoryApprovalStore:
                     f"at version {expected_version}, found {current.status.value} at "
                     f"version {current.version}"
                 )
-            if new_status not in _TRANSITIONS[current.status]:
+            if not is_legal_transition(current.status, new_status):
                 raise InvalidTransition(
                     f"{current.status.value} -> {new_status.value} is not a legal transition"
                 )
