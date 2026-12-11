@@ -1005,11 +1005,27 @@ class ErpNextClient(FrappeClient):
             )
             if not existing:
                 return None
-            if len(existing) != 1:
+            if len(existing) > 1:
                 raise ErpRequestRefused(
                     f"adopt existing {doctype}",
-                    f"{len(existing)} matching {doctype} documents were found; refusing ambiguous adoption",
+                    f"multiple matching {doctype} documents were found; refusing ambiguous adoption",
                 )
+            if len(existing) == 1:
+                # A Site may impose a smaller page cap than requested. Inspect the next offset
+                # before treating one returned row as a unique business-identity match.
+                next_page = self.find_documents(
+                    doctype,
+                    match_filters,
+                    fields=["name", "docstatus"],
+                    limit=1,
+                    limit_start=1,
+                )
+                if next_page:
+                    raise ErpRequestRefused(
+                        f"adopt existing {doctype}",
+                        f"multiple matching {doctype} documents were found across list pages; "
+                        "refusing ambiguous adoption",
+                    )
 
             row = existing[0]
             name = row.get("name")
