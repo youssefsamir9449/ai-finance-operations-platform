@@ -124,7 +124,7 @@ Two boundaries exist and are separate objects, not one object with a nullable cu
 | --- | --- | --- |
 | Every Frappe client call | The platform operation the call performs, against the authorizer the client was composed with. The default authorizer is `DenyAll`, so an adapter built without an authorization dependency refuses before it builds a request | implemented, unit-tested |
 | The transport itself | An authorizer names the endpoint it is valid for (`transport_base_url`), and a client bound to it refuses to talk to any other URL. A bound client cannot be rebound to another authority, and the agency transport accepts only an agency boundary | implemented, unit-tested |
-| The agency transport's surface | Only the agency DocTypes are reachable through it, by any path: `request()` refuses a route that is not one of their `/api/resource` routes or the v2 count route. Every Company-scoped write must name the agency's Company, every Company-scoped **read** is filtered to it and its answer checked against it, and there is no submit operation at all | implemented, unit-tested |
+| The agency transport's surface | The transport's own methods are the only way to send: `request()` refuses a path outside the agency DocTypes' own routes **and** any call not made inside one of those methods, so there is no raw request path at all. Every Company-scoped write must name the agency's Company, every Company-scoped **read** is filtered to it and its answer checked against it, and there is no submit operation at all | implemented, unit-tested |
 | Document reads | The object key is attributed to a customer at read time; another customer's key, a malformed key, a traversing key or bytes that do not match the receipt's digest are refused before extraction | implemented, unit-tested |
 | Workflow activity | The authenticated principal behind the request's assertion, verified by the platform's identity verifier, then that principal's scope minted for this customer, Site and process, then the specific operation | implemented, unit-tested against mocked transports |
 | Integration gateway | Customer → Site binding, legal entity, credential reference, run, operation allowlist for the actor kind, and the actor-operation policy re-checked on every call | implemented, unit-tested |
@@ -156,10 +156,13 @@ Company's rows on the agency Site, a single-record read returned whatever the Si
 holding the transport could reach any URL through `request()`. Three things close that, and all three
 are in the transport rather than in the adapter above it:
 
-* **The raw path.** `request()` accepts only the agency DocTypes' `/api/resource` routes and the v2
-  count route for those DocTypes. An inherited generic method, an `/api/method/...` RPC, the v1 submit
-  RPC, a percent-encoded or traversing path and another DocType's route are refused before a request is
-  built, so there is no second way in.
+* **The raw path is closed.** `request()` accepts only the agency DocTypes' `/api/resource` routes and
+  the v2 count route, and only when the call comes from one of the transport's own methods. An
+  inherited generic method, an `/api/method/...` RPC, the v1 submit RPC, a percent-encoded or
+  traversing path and another DocType's route are refused; so is a direct `request()` to an allowed
+  route, because that would be an unfiltered list or a write with no Company check. The only other
+  call the transport makes is the readiness probe (`doctype_available`), which asks for one name
+  column, writes nothing and returns a boolean.
 * **The filters.** `find_documents` and `count_documents` add the agency Company themselves. A caller
   that supplies a Company filter is checked: a different Company, or an operator that would loosen the
   result (`!=`, `like`, `in`, `>`), is refused rather than merged.

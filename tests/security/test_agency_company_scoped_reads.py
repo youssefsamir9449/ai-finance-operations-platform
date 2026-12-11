@@ -274,12 +274,48 @@ def test_a_raw_request_cannot_reach_a_route_outside_the_agency_doctypes(path: st
         f"/api/resource/{SALES_INVOICE.replace(' ', '%20')}",
     ],
 )
-def test_a_raw_request_to_an_agency_route_is_allowed(path: str):
+def test_the_raw_request_path_is_closed_even_for_agency_routes(path: str):
+    """An allowed route reached directly would still be an unfiltered list or an unchecked write."""
     fake = site()
     fake.rows[QUOTATION] = [quotation("QUO-0001", AGENCY)]
-    response = transport(fake).request("GET", path, idempotent=True)
-    assert response.status_code == 200
-    assert fake.paths() == [unquote(path)]
+    with pytest.raises(AgencyRequestRefused):
+        transport(fake).request("GET", path, idempotent=True)
+    assert fake.requests == []
+
+
+def test_a_raw_write_cannot_create_a_record_for_another_company():
+    fake = site()
+    with pytest.raises(AgencyRequestRefused):
+        transport(fake).request(
+            "POST",
+            f"/api/resource/{QUOTATION}",
+            json={"company": OTHER_COMPANY, "party_name": "Acme Trading LLC"},
+        )
+    assert fake.requests == []
+
+
+def test_a_raw_list_cannot_skip_the_company_filter():
+    fake = site()
+    fake.rows[QUOTATION] = [
+        quotation("QUO-0001", AGENCY),
+        quotation("QUO-0002", OTHER_COMPANY),
+    ]
+    with pytest.raises(AgencyRequestRefused):
+        transport(fake).request("GET", f"/api/resource/{QUOTATION}")
+    assert fake.requests == []
+
+
+def test_the_readiness_probe_still_works_on_an_agency_doctype():
+    fake = site()
+    assert transport(fake).doctype_available(QUOTATION) is True
+    assert fake.paths() == [f"/api/resource/{QUOTATION}"]
+
+
+def test_the_readiness_probe_cannot_reach_another_doctype():
+    fake = site()
+    with pytest.raises(AgencyRequestRefused):
+        transport(fake).doctype_available("GL Entry")
+    assert fake.requests == []
 
 
 def test_the_transport_still_has_no_submit_operation():

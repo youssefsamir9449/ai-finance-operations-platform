@@ -27,6 +27,7 @@ when missing, never invented.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 from urllib.parse import unquote
@@ -114,6 +115,21 @@ class AgencySiteTransport(FrappeClient):
     ALLOWED_DOCTYPES = AGENCY_REQUIRED_DOCTYPES
     COMPANY_SCOPED_DOCTYPES = AGENCY_COMPANY_SCOPED_DOCTYPES
 
+    def __init__(self, *args: Any, **kw: Any) -> None:
+        #: How deep we are inside one of this transport's own validated methods. `request()` refuses
+        #: a call that is not inside one, so the typed methods are the only way to send anything.
+        self._scoped_depth = 0
+        super().__init__(*args, **kw)
+
+    @contextmanager
+    def _scoped(self, operation: str):  # type: ignore[no-untyped-def]
+        """Mark a call as coming from a method that has already enforced DocType and Company."""
+        self._scoped_depth += 1
+        try:
+            yield
+        finally:
+            self._scoped_depth -= 1
+
     @property
     def company(self) -> str:
         """The Company this transport may write for, from the authority it was composed with."""
@@ -182,17 +198,32 @@ class AgencySiteTransport(FrappeClient):
         return False
 
     def request(self, method, path, **kw):  # type: ignore[no-untyped-def]
+        """The lowest gate, and a closed one.
+
+        A path outside the agency DocTypes is refused, and so is any call that is not being made by
+        one of this transport's own methods. Those methods are where the DocType, the Company and the
+        read scoping are enforced; a raw `request()` would skip all three, so there is no raw path at
+        all. This is deliberately narrower than "allowed routes": an allowed route reached directly
+        would still be an unfiltered list or a write to another Company.
+        """
         if not self._permitted_path(path):
             raise AgencyRequestRefused(
                 f"{method} {path}",
                 "this transport only reaches the agency DocTypes it is composed for",
+            )
+        if self._scoped_depth == 0:
+            raise AgencyRequestRefused(
+                f"{method} {path}",
+                "the agency transport has no raw request path: reads and writes go through its own "
+                "methods, which enforce the DocType, the Company and the read scoping",
             )
         return super().request(method, path, **kw)
 
     # -- reads ------------------------------------------------------------
     def get_document(self, doctype: str, name: str) -> dict[str, Any]:
         self._check_doctype(doctype, f"get {doctype}")
-        document = super().get_document(doctype, name)
+        with self._scoped(f"get {doctype}"):
+            document = super().get_document(doctype, name)
         self._check_record_company(doctype, document, f"get {doctype}")
         return document
 
@@ -206,9 +237,10 @@ class AgencySiteTransport(FrappeClient):
                 # The field is fetched so the answer can be attributed, and removed again below, so
                 # a caller that did not ask for it does not receive it.
                 requested_fields = [*requested_fields, "company"]
-        rows = super().find_documents(
-            doctype, scoped_filters, fields=requested_fields, **kw
-        )
+        with self._scoped(f"list {doctype}"):
+            rows = super().find_documents(
+                doctype, scoped_filters, fields=requested_fields, **kw
+            )
         if doctype in self.COMPANY_SCOPED_DOCTYPES:
             for row in rows:
                 self._check_record_company(doctype, row, f"list {doctype}")
@@ -221,7 +253,8 @@ class AgencySiteTransport(FrappeClient):
         scoped = list(filters or [])
         if doctype in self.COMPANY_SCOPED_DOCTYPES:
             scoped = self._scoped_filters(scoped, f"count {doctype}")
-        return super().count_documents(doctype, scoped)
+        with self._scoped(f"count {doctype}"):
+            return super().count_documents(doctype, scoped)
 
     def _scoped_filters(self, filters, operation: str):  # type: ignore[no-untyped-def]
         """The caller's filters plus the agency Company, never a caller's Company.
@@ -271,12 +304,24 @@ class AgencySiteTransport(FrappeClient):
     def create_document(self, doctype: str, document) -> dict[str, Any]:  # type: ignore[no-untyped-def]
         self._check_doctype(doctype, f"create {doctype}")
         self._check_company(doctype, document, f"create {doctype}")
-        return super().create_document(doctype, document)
+        with self._scoped(f"create {doctype}"):
+            return super().create_document(doctype, document)
 
     def update_document(self, doctype: str, name: str, document) -> dict[str, Any]:  # type: ignore[no-untyped-def]
         self._check_doctype(doctype, f"update {doctype}")
         self._check_company(doctype, document, f"update {doctype}")
-        return super().update_document(doctype, name, document)
+        with self._scoped(f"update {doctype}"):
+            return super().update_document(doctype, name, document)
+
+    def doctype_available(self, doctype: str) -> bool:
+        """The readiness probe, on the agency DocTypes only.
+
+        It is a metadata probe: one name column, nothing written, and no row returned to a caller. It
+        is wrapped in the same scope as the typed reads so that it is the only other way to send.
+        """
+        self._check_doctype(doctype, f"probe {doctype}")
+        with self._scoped(f"probe {doctype}"):
+            return super().doctype_available(doctype)
 
 
 @dataclass(frozen=True)

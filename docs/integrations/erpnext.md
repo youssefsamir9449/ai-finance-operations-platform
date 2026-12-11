@@ -141,7 +141,7 @@ following are refused by the transport itself, before a request is built:
 | Refused at the transport | Because |
 | --- | --- |
 | Any DocType outside the agency set (`Customer`, `Quotation`, `Project`, `Task`, `Timesheet`, `Sales Invoice`, `Payment Entry`) | A generic call cannot reach a DocType the agency operations do not use |
-| Any raw path that is not one of those DocTypes' `/api/resource` routes or the v2 count route | `request()` is the lowest gate: an `/api/method/...` RPC, the v1 submit RPC, an encoded or traversing path and another DocType's route are all refused there |
+| Any raw path, including a valid one | `request()` is the lowest gate and it is closed: a path outside those DocTypes' `/api/resource` routes or the v2 count route is refused, and so is any call not made from inside one of the transport's own methods. An `/api/method/...` RPC, the v1 submit RPC, an encoded or traversing path, another DocType's route and a direct call to an allowed route are all refused |
 | A Company-scoped write that does not name the agency's own Company | The Company belongs to the transport, not to the caller |
 | A read of a Company-scoped record that belongs to another Company, or that names none | The record's Company is checked after the answer arrives, so a Site that ignores the filter cannot hand back a foreign row |
 | A caller Company filter that differs from the agency's, or that would loosen it (`!=`, `like`, `in`, `>`) | The filter is checked rather than trusted |

@@ -30,9 +30,12 @@ authority again (same boundary, Site, Company and customer) and nothing else. Th
 additionally accepts only an agency boundary.
 
 **2. The agency transport is the boundary, not a convenience.** It restricts itself to the agency
-DocTypes *by any path*: `request()` refuses a route that is not one of their `/api/resource` routes or
-the v2 count route, so an inherited generic method, an arbitrary `/api/method/...` RPC, the v1 submit
-RPC and a traversing or encoded path are refused before a request is built. It refuses any
+DocTypes and closes its raw path: `request()` refuses a route that is not one of their `/api/resource`
+routes or the v2 count route, and refuses any call not made from inside one of the transport's own
+methods. An inherited generic method, an arbitrary `/api/method/...` RPC, the v1 submit RPC, a
+traversing or encoded path, and a direct call to an otherwise valid route are all refused before a
+request is built, because an allowed route reached directly would still be an unfiltered list or a
+write with no Company check. It refuses any
 Company-scoped write that does not name the agency's Company, and it scopes its **reads** the same way:
 lists and counts carry the agency's Company, a caller Company filter is checked rather than trusted,
 and every returned Company-scoped record is checked against the agency's Company, because a filter is
