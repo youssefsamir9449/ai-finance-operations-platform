@@ -254,6 +254,10 @@ def test_the_metadata_probe_is_one_name_column_and_one_row():
         params={"fields": '["name"]', "limit_page_length": 1},
         idempotent=True,
     ).status_code == 200
+    outbound = fake.query_requests[-1]
+    assert __import__("json").loads(outbound["fields"]) == ["name"]
+    assert __import__("json").loads(outbound["filters"]) == [["company", "=", "Acme Trading LLC"]]
+    assert outbound["limit_page_length"] == "1"
     with pytest.raises(ErpRequestRefused):
         probe.request(
             "GET",
@@ -267,6 +271,102 @@ def test_the_metadata_probe_is_one_name_column_and_one_row():
             params={"fields": '["name"]', "limit_page_length": 100},
         )
 
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"limit_page_length": 1},
+        {"fields": '["name"]'},
+        {"fields": "not-json", "limit_page_length": 1},
+        {"fields": '["name", "company"]', "limit_page_length": 1},
+        {"fields": '["name"]', "limit_page_length": 2},
+        {"fields": '["name"]', "limit_page_length": 1, "filters": "[]"},
+    ],
+)
+def test_explicit_metadata_probe_rejects_missing_malformed_or_extra_parameters(params):
+    fake = site()
+    probe = client(fake, ScopedAuthorizer((READ,)))
+    with pytest.raises(ErpRequestRefused):
+        probe.request(
+            "GET", "/api/resource/Purchase Invoice", params=params,
+            operation="probe Purchase Invoice",
+        )
+    assert fake.requests == []
+
+
+def test_company_scoped_probe_without_binding_is_refused_before_transport():
+    fake = site()
+    unbound = ErpNextClient(
+        SITE, api_key="key", api_secret="secret",
+        authorizer=ScopedAuthorizer((READ,)), client=fake.client(),
+        sleep=lambda _s: None,
+    )
+    with pytest.raises(ErpRequestRefused):
+        unbound.request(
+            "GET", "/api/resource/Purchase Invoice",
+            params={"fields": '["name"]', "limit_page_length": 1},
+        )
+    assert fake.requests == []
+
+
+def test_gl_one_name_probe_keeps_one_column_and_enforces_the_company_filter():
+    fake = site()
+    bound = client(fake, ScopedAuthorizer((GL,)))
+    params = {
+        "fields": '["name"]',
+        "limit_page_length": 1,
+        "limit_start": 1,
+        "order_by": "name asc",
+        "filters": '[["voucher_no", "=", "PI-1"], ["voucher_type", "=", "Purchase Invoice"], ["company", "=", "Acme Trading LLC"]]',
+    }
+    bound.request("GET", "/api/resource/GL Entry", params=params, idempotent=True)
+    outbound = fake.query_requests[-1]
+    assert __import__("json").loads(outbound["fields"]) == ["name"]
+    assert __import__("json").loads(outbound["filters"])[-1] == ["company", "=", "Acme Trading LLC"]
+    assert "company" not in __import__("json").loads(outbound["fields"])
+
+
+def test_gl_list_requires_gl_read_not_document_read():
+    fake = site()
+    with pytest.raises(OperationNotPermitted):
+        client(fake, ScopedAuthorizer((READ,))).request(
+            "GET", "/api/resource/GL Entry",
+            params={"filters": "[]", "fields": '["name"]', "limit_page_length": 20},
+        )
+    assert fake.requests == []
+
+
+def test_company_scoped_create_rejects_an_invoice_payload_company_override():
+    fake = site()
+    bound = client(fake, ScopedAuthorizer((WRITE,)))
+    with pytest.raises(ErpRequestRefused):
+        bound.create_document(
+            "Purchase Invoice",
+            {"company": "Another Trading LLC", "supplier": "SUP-1"},
+        )
+    assert fake.requests == []
+
+
+@pytest.mark.parametrize(
+    ("attribute", "value"),
+    [
+        ("customer_id", "cust-b"),
+        ("site", "another.frappe.test"),
+        ("_base_url", "https://another.example.test"),
+        ("legal_entity", "OTHER"),
+        ("company", "Another Trading LLC"),
+        ("company_currency", "EUR"),
+        ("credential_ref", "customers/cust-b/erpnext"),
+    ],
+)
+def test_company_client_refuses_authority_that_disagrees_with_immutable_binding(attribute, value):
+    fake = site()
+    authority = ScopedAuthorizer((READ,))
+    setattr(authority, attribute, value)
+    with pytest.raises(AuthorizationError):
+        client(fake, authority)
+    assert fake.requests == []
 
 def test_the_metadata_probe_still_needs_a_read_operation():
     fake = site()
