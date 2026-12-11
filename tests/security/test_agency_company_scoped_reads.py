@@ -555,3 +555,97 @@ def _json_response(body: Any):  # type: ignore[no-untyped-def]
     import httpx
 
     return httpx.Response(200, json=body)
+
+
+# -- updates: ownership is established before the PUT --------------------
+def _owned(doctype: str, name: str, company: str) -> dict[str, Any]:
+    return {"name": name, "company": company, "status": "Open"}
+
+
+@pytest.mark.parametrize("doctype", sorted(AGENCY_COMPANY_SCOPED_DOCTYPES))
+def test_a_partial_update_of_an_agency_owned_document_is_allowed(doctype: str):
+    fake = site()
+    fake.rows[doctype] = [_owned(doctype, f"{doctype}-1", AGENCY)]
+    updated = site_client(fake).update_document(doctype, f"{doctype}-1", {"status": "Closed"})
+    assert updated["status"] == "Closed"
+    assert [method for method, _path, _params, _payload in fake.requests] == ["GET", "PUT"]
+
+
+@pytest.mark.parametrize("doctype", sorted(AGENCY_COMPANY_SCOPED_DOCTYPES))
+def test_a_partial_update_of_another_companys_document_is_refused_before_the_put(doctype: str):
+    fake = site()
+    fake.rows[doctype] = [_owned(doctype, f"{doctype}-1", OTHER_COMPANY)]
+    with pytest.raises(AgencyRequestRefused):
+        site_client(fake).update_document(doctype, f"{doctype}-1", {"status": "Closed"})
+    assert [method for method, _path, _params, _payload in fake.requests] == ["GET"]
+
+
+def test_an_update_of_a_document_that_names_no_company_is_refused_before_the_put():
+    fake = site()
+    fake.rows[PROJECT] = [{"name": "PROJ-0001", "project_name": "Unattributed"}]
+    with pytest.raises(AgencyRequestRefused):
+        site_client(fake).update_document(PROJECT, "PROJ-0001", {"status": "Closed"})
+    assert [method for method, _path, _params, _payload in fake.requests] == ["GET"]
+
+
+def test_an_update_whose_ownership_cannot_be_established_is_refused_before_the_put():
+    """A document the Site does not have cannot be shown to be the agency's, so nothing is sent."""
+    from finance_platform.integrations.base import NotFoundError
+
+    fake = site()
+    with pytest.raises(NotFoundError):
+        site_client(fake).update_document(PROJECT, "PROJ-MISSING", {"status": "Closed"})
+    assert [method for method, _path, _params, _payload in fake.requests] == ["GET"]
+
+
+def test_an_update_payload_cannot_assign_another_company():
+    fake = site()
+    fake.rows[PROJECT] = [_owned(PROJECT, "PROJ-0001", AGENCY)]
+    with pytest.raises(AgencyRequestRefused):
+        site_client(fake).update_document(
+            PROJECT, "PROJ-0001", {"company": OTHER_COMPANY, "status": "Closed"}
+        )
+    assert fake.requests == []
+
+
+def test_an_update_response_naming_another_company_is_rejected():
+    fake = site()
+    name = "PROJ-0001"
+    fake.rows[PROJECT] = [_owned(PROJECT, name, AGENCY)]
+
+    def responder(request):  # type: ignore[no-untyped-def]
+        if request.method == "PUT":
+            return _json_response({"data": _owned(PROJECT, name, OTHER_COMPANY)})
+        return _json_response({"data": _owned(PROJECT, name, AGENCY)})
+
+    fake.overrides[f"/api/resource/{PROJECT}/{name}"] = responder
+    with pytest.raises(AgencyRequestRefused):
+        site_client(fake).update_document(PROJECT, name, {"status": "Closed"})
+
+
+def test_an_update_response_without_a_company_is_rejected():
+    fake = site()
+    name = "PROJ-0001"
+    fake.rows[PROJECT] = [_owned(PROJECT, name, AGENCY)]
+
+    def responder(request):  # type: ignore[no-untyped-def]
+        if request.method == "PUT":
+            return _json_response({"data": {"name": name, "status": "Closed"}})
+        return _json_response({"data": _owned(PROJECT, name, AGENCY)})
+
+    fake.overrides[f"/api/resource/{PROJECT}/{name}"] = responder
+    with pytest.raises(AgencyRequestRefused):
+        site_client(fake).update_document(PROJECT, name, {"status": "Closed"})
+
+
+def test_a_create_response_naming_another_company_is_rejected():
+    fake = site()
+
+    def responder(_request):  # type: ignore[no-untyped-def]
+        return _json_response({"data": _owned(PROJECT, "PROJ-9999", OTHER_COMPANY)})
+
+    fake.overrides[f"/api/resource/{PROJECT}"] = responder
+    with pytest.raises(AgencyRequestRefused):
+        site_client(fake).create_document(
+            PROJECT, {"project_name": "Acme", "company": AGENCY, "naming_series": "PROJ-.####"}
+        )
