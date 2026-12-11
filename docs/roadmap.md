@@ -77,7 +77,10 @@ live criteria.
 
 1. Risk & Quality agent with review-only permissions, reviewing evidence independently.
 2. Second customer: prove isolation by attempting every cross-customer action in
-   `docs/architecture/customer-isolation.md`.
+   `docs/architecture/customer-isolation.md`. **Before that launch**, the three residual risks in
+   that document must be closed: a per-customer Temporal namespace, a per-customer object-storage
+   bucket (or per-customer keys) rather than key prefixes, and an enforced, audited per-customer
+   OpenBao policy.
 3. Postgres schema with row-level security; the projection for the control interface.
 4. OpenTelemetry export; Langfuse for LLM traces (optional).
 5. Secret rotation and offboarding runbooks, executed once each.
@@ -92,5 +95,6 @@ live criteria.
 | SeaweedFS | Any S3-compatible store satisfies the contract; no operational requirement yet |
 | Langfuse | Useful for LLM cost and quality, not required for the audit trail |
 | Multi-entity Sites | One company per Site until a customer needs several |
+| Customer-facing Press | Decided: internal only (ADR-0008) |
 | A control-interface UI | The platform has no UI; the API and evidence are the product for now |
 | Fuorix webhooks | Fuorix has no general outbound event stream; polling until it does |

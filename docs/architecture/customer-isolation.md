@@ -55,9 +55,19 @@ layer that is not built yet, and is listed as unresolved in `docs/roadmap.md`.
 
 ## Residual risks
 
+These are open decisions, and they are also **pre-launch requirements**: none of them is acceptable
+for a multi-customer launch as it stands.
+
 - **Shared Temporal namespace.** Process instances for all customers share one namespace and one
-  task queue in the bootstrap design. Isolation comes from workflow ids and activity-level
-  authorization, not from the namespace. A per-customer namespace is a possible later change; it is
-  recorded as an open decision, not implemented.
-- **Shared object-storage bucket.** Prefix isolation only, until per-customer keys are implemented.
-- **Single OpenBao instance.** Path-level policy per customer, not a separate seal per customer.
+  task queue. Isolation today comes from workflow ids and activity-level authorization, not from the
+  namespace. **A per-customer namespace (or per-customer cluster) is required before any
+  multi-customer launch.**
+- **Shared object-storage bucket.** Key prefixes are not isolation. **A per-customer bucket with
+  per-customer credentials, or per-customer encryption keys, is required before any multi-customer
+  launch.** Prefix-only separation is explicitly not accepted as the isolation control.
+- **Single OpenBao instance.** Path-level policy per customer, not a separate seal per customer. A
+  per-customer path policy is acceptable for launch only if the policy is enforced and audited; a
+  separate seal is the stronger option and remains open.
+
+The same three items appear in `docs/roadmap.md` as gate conditions, so they cannot be lost in a
+design note.
