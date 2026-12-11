@@ -463,6 +463,39 @@ def test_ensure_draft_refuses_matching_invoice_without_exact_integer_draft_statu
     assert len(site.documents) == 1
 
 
+def test_ensure_draft_detects_duplicates_when_site_caps_list_page_to_one():
+    site = FakeErpNextSite(purchase_invoice_page_cap=1)
+    for name in ("PI-FIRST", "PI-SECOND"):
+        site.documents[name] = {
+            "name": name,
+            "doctype": "Purchase Invoice",
+            "company": "Acme Trading LLC",
+            "docstatus": 0,
+            "bill_no": "INV-1",
+            "supplier": "SUP-1",
+        }
+    erp = client(site)
+    filters = [
+        ["bill_no", "=", "INV-1"],
+        ["supplier", "=", "SUP-1"],
+        ["company", "=", "Acme Trading LLC"],
+    ]
+
+    with pytest.raises(ErpRequestRefused, match="across list pages"):
+        erp.ensure_draft(
+            "Purchase Invoice", payload().to_erpnext_document(), match_filters=filters
+        )
+
+    assert len(site.query_requests) == 2
+    assert site.query_requests[1]["limit_start"] == "1"
+    assert len(site.documents) == 2
+    assert not [path for method, path in site.requests if method == "POST"]
+    assert not [
+        path for method, path in site.requests
+        if path.endswith("/PI-FIRST") or path.endswith("/PI-SECOND")
+    ]
+
+
 def test_ensure_draft_refuses_multiple_matching_invoices_without_choosing_one():
     site = FakeErpNextSite()
     for name in ("PI-FIRST", "PI-SECOND"):
