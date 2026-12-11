@@ -60,6 +60,42 @@ GL_MAX_ENTRIES = 2000
 #: The query parameters each customer-Site route may carry. It is this client's own policy: a
 #: parameter added for the agency or CRM boundary must never widen what a customer Site will accept,
 #: and a new route needs its parameters declared here deliberately.
+#: Company-bearing DocTypes used by the customer accounting workflow. New types require explicit assessment.
+COMPANY_SCOPED_DOCTYPES: frozenset[str] = frozenset({"Purchase Invoice", "GL Entry"})
+SUBMITTABLE_DOCTYPES: frozenset[str] = frozenset({"Purchase Invoice"})
+
+
+@dataclass(frozen=True)
+class ErpNextCompanyBinding:
+    """Immutable Company scope from a trusted Site/legal-entity registry result."""
+
+    customer_id: str
+    site: str
+    site_base_url: str
+    secret_path: str
+    legal_entity: str
+    company: str
+    currency: str
+
+    def __post_init__(self) -> None:
+        for label, value in (
+            ("customer", self.customer_id), ("Site", self.site), ("Site URL", self.site_base_url),
+            ("credential reference", self.secret_path), ("legal entity", self.legal_entity),
+            ("Company", self.company), ("Company currency", self.currency),
+        ):
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"an ERPNext Company binding requires an explicit {label}")
+
+    @classmethod
+    def from_site_binding(cls, binding: Any) -> "ErpNextCompanyBinding":
+        """Copy the authoritative SiteBindingInfo fields, never values from a financial payload."""
+        return cls(
+            customer_id=binding.customer_id, site=binding.site, site_base_url=binding.site_base_url,
+            secret_path=binding.secret_path, legal_entity=binding.legal_entity,
+            company=binding.company, currency=binding.company_currency,
+        )
+
+
 ERP_ROUTE_PARAMS: dict[str, frozenset[str]] = {
     "list": frozenset({"filters", "fields", "limit_page_length", "limit_start", "order_by"}),
     "count": frozenset({"filters"}),
@@ -93,61 +129,87 @@ class ErpRoute:
     name: str = ""
 
 
+def _canonical_erp_path(route: ErpRoute, *, api_version: str) -> str:
+    """Return the canonical path spelling for a parsed customer-Site route."""
+    doctype = quote(route.doctype, safe="")
+    name = quote(route.name, safe="")
+    if route.operation in {"list", "create", "probe"}:
+        return f"/api/resource/{doctype}"
+    if route.operation in {"get", "update"}:
+        return f"/api/resource/{doctype}/{name}"
+    if route.operation == "count":
+        return f"/api/v2/doctype/{doctype}/count"
+    if route.operation == "submit" and api_version == "v1":
+        return "/api/method/frappe.client.submit"
+    if route.operation == "submit" and api_version == "v2":
+        return f"/api/v2/document/{doctype}/{name}/method/submit"
+    if route.operation == "precision":
+        return f"/api/method/{PRECISION_METHOD}"
+    raise ValueError(f"no canonical path for {route.operation!r}")
+
+
 def erp_route(method: str, path: str, *, api_version: str) -> ErpRoute | None:
-    """Parse a customer-Site path, or None if it is not one of the routes below.
-
-    Everything a customer Site legitimately answers is named here and nothing else is: the resource
-    routes, the v2 count, the submit route for the configured API version, the one precision method,
-    and the metadata probe. A traversal, an absolute or protocol-relative URL, an arbitrary
-    `/api/method/...` RPC and the submit route of the other API version all return None.
-    """
-    verb = str(method or "").upper()
-    raw = str(path or "").strip()
-    if "://" in raw or raw.startswith("//"):
+    """Parse a canonical customer-Site path, refusing ambiguous spellings and normalization tricks."""
+    if not isinstance(method, str) or not isinstance(path, str):
         return None
-    segments = [segment for segment in unquote(raw).split("/") if segment]
-    if not segments or segments[0] != "api":
-        return None
-    if any(segment in {".", ".."} or "?" in segment or "#" in segment for segment in segments):
-        # A traversal or an embedded query in a segment is not a route this client builds, and a path
-        # it did not build is not one it will send.
-        return None
-    if len(segments) >= 2 and segments[1] == "resource":
-        if len(segments) == 3:
-            if verb == "GET":
-                return ErpRoute("list", segments[2])
-            if verb == "POST":
-                return ErpRoute("create", segments[2])
-        elif len(segments) == 4:
-            if verb == "GET":
-                return ErpRoute("get", segments[2], segments[3])
-            if verb == "PUT":
-                return ErpRoute("update", segments[2], segments[3])
-        return None
-    if len(segments) == 5 and segments[1] == "v2" and segments[2] == "doctype":
-        if segments[4] == "count" and verb == "GET":
-            return ErpRoute("count", segments[3])
-        return None
+    verb, raw = method.upper(), path
     if (
-        len(segments) == 7
-        and segments[1] == "v2"
-        and segments[2] == "document"
-        and segments[5] == "method"
-        and segments[6] == "submit"
-        and verb == "POST"
-        and api_version == "v2"
+        verb not in {"GET", "POST", "PUT"}
+        or not raw
+        or raw != raw.strip()
+        or not raw.startswith("/")
+        or raw.startswith("//")
+        or "//" in raw
+        or any(ch in raw for ch in ("?", "#", chr(92), chr(0)))
+        or any(ord(ch) < 32 for ch in raw)
     ):
-        return ErpRoute("submit", segments[3], segments[4])
-    if len(segments) == 3 and segments[1] == "method":
-        method_name = segments[2]
-        if verb == "POST" and api_version == "v1" and method_name == "frappe.client.submit":
-            return ErpRoute("submit")
-        if verb == "GET" and method_name == PRECISION_METHOD:
-            return ErpRoute("precision")
         return None
-    return None
+    try:
+        decoded = unquote(raw, errors="strict")
+    except UnicodeDecodeError:
+        return None
+    if "%" in decoded or any(ch in decoded for ch in ("?", "#", chr(92), chr(0))):
+        return None
+    if any(ord(ch) < 32 for ch in decoded):
+        return None
+    segments = decoded.split("/")[1:]
+    if not segments or any(not item or item in {".", ".."} for item in segments):
+        return None
+    if segments[0] != "api":
+        return None
 
-
+    route: ErpRoute | None = None
+    if len(segments) == 3 and segments[1] == "resource":
+        if verb == "GET":
+            route = ErpRoute("list", segments[2])
+        elif verb == "POST":
+            route = ErpRoute("create", segments[2])
+    elif len(segments) == 4 and segments[1] == "resource":
+        if verb == "GET":
+            route = ErpRoute("get", segments[2], segments[3])
+        elif verb == "PUT":
+            route = ErpRoute("update", segments[2], segments[3])
+    elif (
+        len(segments) == 5 and segments[1] == "v2"
+        and segments[2] == "doctype" and segments[4] == "count" and verb == "GET"
+    ):
+        route = ErpRoute("count", segments[3])
+    elif (
+        len(segments) == 7 and segments[1] == "v2"
+        and segments[2] == "document" and segments[5] == "method"
+        and segments[6] == "submit" and verb == "POST" and api_version == "v2"
+    ):
+        route = ErpRoute("submit", segments[3], segments[4])
+    elif len(segments) == 3 and segments[1] == "method":
+        if verb == "POST" and api_version == "v1" and segments[2] == "frappe.client.submit":
+            route = ErpRoute("submit")
+        elif verb == "GET" and segments[2] == PRECISION_METHOD:
+            route = ErpRoute("precision")
+    if route is None:
+        return None
+    if raw not in {_canonical_erp_path(route, api_version=api_version), decoded}:
+        return None
+    return route
 def _check_json_list(raw: Any, label: str, operation: str) -> None:
     """A JSON-encoded list parameter, or a refusal: a shape the boundary cannot read is not sent."""
     if raw is None:
@@ -206,9 +268,12 @@ class ErpNextClient(FrappeClient):
         api_secret: SecretStr | str,
         timeout: float = 20.0,
         api_version: str = "v2",
+        company_binding: ErpNextCompanyBinding | None = None,
         idempotency: IdempotencyStore | None = None,
         **kw: Any,
     ) -> None:
+        # FrappeClient invokes ensure_authorizer dynamically during construction.
+        self._company_binding = company_binding
         super().__init__(
             base_url,
             api_key=api_key,
@@ -219,96 +284,272 @@ class ErpNextClient(FrappeClient):
         )
         self._writer = IdempotentWriter(store=idempotency) if idempotency is not None else None
 
+    @property
+    def company_binding(self) -> ErpNextCompanyBinding | None:
+        return self._company_binding
+
+    @property
+    def company(self) -> str | None:
+        return self._company_binding.company if self._company_binding else None
+
+    @property
+    def company_currency(self) -> str | None:
+        return self._company_binding.currency.strip().upper() if self._company_binding else None
+
+    def ensure_authorizer(self, authorizer, *, allow_same_authority: bool = True) -> None:  # type: ignore[no-untyped-def]
+        """Require the authorizer to match the immutable registry-resolved legal entity."""
+        from finance_platform.security.authorization import AuthorizationBoundary, DenyAllAuthorizer
+        from finance_platform.security.context import AuthorizationError
+
+        if isinstance(authorizer, DenyAllAuthorizer):
+            super().ensure_authorizer(authorizer, allow_same_authority=allow_same_authority)
+            return
+        binding = self._company_binding
+        if binding is not None:
+            if getattr(authorizer, "boundary", None) is not AuthorizationBoundary.CUSTOMER:
+                raise AuthorizationError("a Company-bound customer ERPNext client requires a customer authority")
+            expected = {
+                "customer_id": binding.customer_id, "site": binding.site,
+                "transport_base_url": binding.site_base_url, "legal_entity": binding.legal_entity,
+                "company": binding.company, "company_currency": binding.currency.strip().upper(),
+                "credential_ref": binding.secret_path,
+            }
+            for attribute, value in expected.items():
+                if getattr(authorizer, attribute, None) != value:
+                    raise AuthorizationError(
+                        f"the customer authority {attribute} does not match the immutable Company binding"
+                    )
+        super().ensure_authorizer(authorizer, allow_same_authority=allow_same_authority)
+
     # -- the request boundary --------------------------------------------
     #: The query parameters each route may carry, declared in this module and nowhere else.
     ROUTE_PARAMS = ERP_ROUTE_PARAMS
 
     def _operation_for(self, route: ErpRoute) -> str | None:
-        """The platform operation a customer-Site route requires, or None for the metadata probe."""
         return {
-            "list": self.READ_OPERATION,
-            "get": self.READ_OPERATION,
-            "create": self.WRITE_OPERATION,
-            "update": self.WRITE_OPERATION,
-            "count": self.GL_READ_OPERATION,
-            "submit": self.SUBMIT_OPERATION,
-            "precision": self.GL_READ_OPERATION,
-            "probe": self.READ_OPERATION,
+            "list": self.READ_OPERATION, "get": self.READ_OPERATION, "create": self.WRITE_OPERATION,
+            "update": self.WRITE_OPERATION, "count": self.GL_READ_OPERATION,
+            "submit": self.SUBMIT_OPERATION, "precision": self.GL_READ_OPERATION, "probe": self.READ_OPERATION,
         }[route.operation]
 
-    def _check_probe_shape(self, params: Mapping[str, Any] | None, operation: str) -> None:
-        """The metadata probe is one name column and one row, or it is not the probe."""
-        supplied = dict(params or {})
-        if set(supplied) != PROBE_PARAMS:
+    def _require_company(self, doctype: str, operation: str) -> str:
+        if self._company_binding is None:
             raise ErpRequestRefused(
-                operation,
-                "the metadata probe carries exactly "
-                + ", ".join(sorted(PROBE_PARAMS))
-                + f", not {sorted(supplied)}",
+                operation, f"{doctype} is Company-scoped but this client has no verified Company binding"
             )
+        return self._company_binding.company
+
+    @staticmethod
+    def _filters_value(raw: Any, operation: str) -> list[Any]:
         try:
-            fields = json.loads(str(supplied.get("fields")))
+            value = json.loads(raw) if isinstance(raw, str) else raw
         except ValueError as exc:
-            raise ErpRequestRefused(operation, f"the probe field list is not JSON: {exc}") from exc
-        if list(fields) != list(PROBE_FIELDS):
-            raise ErpRequestRefused(
-                operation, f"the metadata probe asks for {PROBE_FIELDS}, not {fields!r}"
-            )
-        if str(supplied.get("limit_page_length")) != "1":
-            raise ErpRequestRefused(operation, "the metadata probe reads one row")
+            raise ErpRequestRefused(operation, f"the filters parameter is not valid JSON: {exc}") from exc
+        if value is None:
+            return []
+        if not isinstance(value, list):
+            raise ErpRequestRefused(operation, "Company-scoped filters must be a JSON list")
+        return value
 
-    def request(self, method, path, *, params=None, json=None, **kw):  # type: ignore[no-untyped-def]
-        """Send one request for a customer Site, or refuse it.
+    def _company_filters(self, params: dict[str, Any], *, doctype: str, operation: str) -> None:
+        company = self._require_company(doctype, operation)
+        filters = self._filters_value(params.get("filters", "[]"), operation)
+        checked: list[list[Any]] = []
+        saw_company = False
+        for condition in filters:
+            if not isinstance(condition, (list, tuple)) or len(condition) != 3:
+                raise ErpRequestRefused(operation, "Company filters must be three-part flat conditions")
+            field_name, operator, value = condition
+            if not isinstance(field_name, str) or not isinstance(operator, str):
+                raise ErpRequestRefused(operation, "filter fields and operators must be strings")
+            if field_name.casefold() == "company":
+                if field_name != "company" or saw_company:
+                    raise ErpRequestRefused(operation, "Company filter must use one canonical company field")
+                saw_company = True
+                if operator != "=" or value != company:
+                    raise ErpRequestRefused(operation, f"Company filter must be exactly company = {company!r}")
+            checked.append(list(condition))
+        if not saw_company:
+            checked.append(["company", "=", company])
+        params["filters"] = json.dumps(checked)
 
-        The typed methods authorize before they build a request; this is the same authority checked
-        where the request is actually built, so a caller holding the client cannot send a route the
-        typed methods would never have allowed - and cannot submit without the submit operation, read
-        GL entries with a plain document read, or reach an arbitrary RPC path.
+    def _include_company_field(self, params: dict[str, Any], operation: str) -> None:
+        raw = params.get("fields")
+        if raw is None:
+            return
+        try:
+            fields = json.loads(raw) if isinstance(raw, str) else raw
+        except ValueError as exc:
+            raise ErpRequestRefused(operation, f"the fields parameter is not valid JSON: {exc}") from exc
+        if not isinstance(fields, list) or any(not isinstance(field, str) for field in fields):
+            raise ErpRequestRefused(operation, "Company-scoped fields must be a JSON list of names")
+        if "company" not in fields:
+            params["fields"] = json.dumps([*fields, "company"])
+
+    @staticmethod
+    def _response_document(response: Any, operation: str) -> Mapping[str, Any]:
+        try:
+            body = response.json()
+        except (ValueError, AttributeError) as exc:
+            raise ErpRequestRefused(operation, "the Site returned a non-JSON document") from exc
+        if not isinstance(body, Mapping) or not isinstance(body.get("data"), Mapping):
+            raise ErpRequestRefused(operation, "the Site response did not contain a document object")
+        return body["data"]
+
+    def _check_document_identity(self, document: Mapping[str, Any], *, doctype: str, name: str, operation: str) -> None:
+        if document.get("name") != name:
+            raise ErpRequestRefused(operation, f"the Site returned a different {doctype} identity")
+        if document.get("doctype") not in (None, doctype):
+            raise ErpRequestRefused(operation, f"the Site returned the wrong DocType for {name!r}")
+        if doctype in COMPANY_SCOPED_DOCTYPES and document.get("company") != self._require_company(doctype, operation):
+            raise ErpRequestRefused(operation, f"{doctype} is missing Company attribution or belongs to another Company")
+
+    def _check_document_company(self, document: Mapping[str, Any], *, doctype: str, operation: str) -> None:
+        if doctype in COMPANY_SCOPED_DOCTYPES and document.get("company") != self._require_company(doctype, operation):
+            raise ErpRequestRefused(operation, "the response Company does not match the immutable binding")
+
+    def _check_company_list(self, response: Any, *, doctype: str, operation: str) -> None:
+        try:
+            body = response.json()
+        except (ValueError, AttributeError) as exc:
+            raise ErpRequestRefused(operation, "the Site returned a non-JSON list") from exc
+        if not isinstance(body, Mapping) or not isinstance(body.get("data"), list):
+            raise ErpRequestRefused(operation, "the Site list response did not contain a data list")
+        company = self._require_company(doctype, operation)
+        for index, row in enumerate(body["data"]):
+            if not isinstance(row, Mapping) or row.get("company") != company:
+                raise ErpRequestRefused(operation, f"row {index} is missing Company attribution or belongs to another Company")
+
+    def _check_precision_parameters(self, params: Mapping[str, Any], operation: str) -> None:
+        if set(params) != self.ROUTE_PARAMS["precision"]:
+            raise ErpRequestRefused(operation, "precision takes exactly company, currency and field")
+        if params.get("company") != self._require_company("GL Entry", operation):
+            raise ErpRequestRefused(operation, "precision Company does not match the immutable binding")
+        if not self.company_currency or str(params.get("currency", "")).strip().upper() != self.company_currency:
+            raise ErpRequestRefused(operation, "precision currency does not match the Company's bound currency")
+        if params.get("field") not in {"debit", "credit"}:
+            raise ErpRequestRefused(operation, "precision field must be debit or credit")
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: Mapping[str, Any] | None = None,
+        json: Any | None = None,
+        idempotent: bool = False,
+        operation: str | None = None,
+        allow_reauth: bool = True,
+    ):
+        """Enforce routes, authorization, Company scope and document identity before the send.
+
+        The explicit signature does not expose headers or arbitrary transport kwargs. Authentication,
+        endpoint identity and generated correlation headers are client-owned.
         """
-        route = erp_route(method, path, api_version=self._api_version)
+        label = operation or f"{method} {path}"
+        if type(idempotent) is not bool or type(allow_reauth) is not bool:
+            raise ErpRequestRefused(label, "retry and re-authentication flags must be booleans")
+        verb = method.upper() if isinstance(method, str) else ""
+        route = erp_route(verb, path, api_version=self._api_version)
         if route is None:
-            raise ErpRequestRefused(
-                f"{method} {path}",
-                "a customer Site client sends only the resource routes, the v2 count, the submit "
-                f"route of its configured API version ({self._api_version}), the precision method and "
-                "the metadata probe",
-            )
-        operation = f"{route.operation} {route.doctype}".strip()
-        supplied = dict(params or {})
+            raise ErpRequestRefused(label, "path is not a canonical route supported by this customer client")
+        canonical_path = _canonical_erp_path(route, api_version=self._api_version)
+        supplied: dict[str, Any] = {}
+        if params is not None:
+            if not isinstance(params, Mapping):
+                raise ErpRequestRefused(label, "query parameters must be a mapping")
+            seen: set[str] = set()
+            for key, value in params.items():
+                if not isinstance(key, str) or not key:
+                    raise ErpRequestRefused(label, "query parameter names must be non-empty strings")
+                folded = key.casefold()
+                if folded in seen:
+                    raise ErpRequestRefused(label, f"duplicate or differently-cased parameter {key!r}")
+                seen.add(folded)
+                supplied[key] = value
+
         if route.operation == "list" and set(supplied) == PROBE_PARAMS:
             route = ErpRoute("probe", route.doctype)
-            operation = f"probe {route.doctype}"
-            self._check_probe_shape(supplied, operation)
+            label = f"probe {route.doctype}"
+            self._check_probe_shape(supplied, label)
         else:
             unknown = set(supplied) - self.ROUTE_PARAMS[route.operation]
             if unknown:
-                raise ErpRequestRefused(
-                    operation,
-                    f"a customer Site request does not send {sorted(unknown)}: a parameter this "
-                    "client does not understand is one it cannot reason about",
-                )
-        if route.operation in {"list", "count"}:
-            _check_json_list(supplied.get("filters"), "filters", operation)
-        if route.operation == "list":
-            _check_json_list(supplied.get("fields"), "fields", operation)
-        if route.operation == "precision":
-            self._check_precision_parameters(supplied, operation)
-        self._authorize(self._operation_for(route))
-        return super().request(method, path, params=params, json=json, **kw)
+                raise ErpRequestRefused(label, f"unapproved query parameters: {sorted(unknown)}")
 
-    def _check_precision_parameters(self, params: Mapping[str, Any], operation: str) -> None:
-        """The precision method takes a Company, a currency and one field name - nothing else."""
-        supplied = dict(params)
-        if set(supplied) != self.ROUTE_PARAMS["precision"]:
-            raise ErpRequestRefused(
-                operation,
-                "the precision method takes company, currency and field, not "
-                + str(sorted(supplied)),
-            )
-        if str(supplied.get("field")) not in {"debit", "credit"}:
-            raise ErpRequestRefused(
-                operation, f"{supplied.get('field')!r} is not a precision field this client reads"
-            )
+        if route.operation in {"list", "count"}:
+            _check_json_list(supplied.get("filters"), "filters", label)
+        if route.operation == "list":
+            _check_json_list(supplied.get("fields"), "fields", label)
+        if route.operation in {"list", "get", "count", "precision", "probe"} and json is not None:
+            raise ErpRequestRefused(label, "read routes do not accept JSON request bodies")
+        if route.operation == "precision":
+            self._check_precision_parameters(supplied, label)
+
+        # v1 is a reference-only compatibility contract. Caller document values are discarded.
+        if route.operation == "submit" and self._api_version == "v1":
+            if not isinstance(json, Mapping) or set(json) != {"doc"} or not isinstance(json.get("doc"), Mapping):
+                raise ErpRequestRefused(label, "v1 submit requires exactly a doc object")
+            reference = json["doc"]
+            doctype, name = reference.get("doctype"), reference.get("name")
+            if not isinstance(doctype, str) or not doctype.strip() or not isinstance(name, str) or not name.strip():
+                raise ErpRequestRefused(label, "v1 submit needs explicit doctype and name")
+            if doctype not in SUBMITTABLE_DOCTYPES:
+                raise ErpRequestRefused(label, f"v1 submit does not support DocType {doctype!r}")
+            if "company" in reference and reference["company"] != self.company:
+                raise ErpRequestRefused(label, "v1 submit Company conflicts with the immutable binding")
+            route = ErpRoute("submit", doctype, name)
+            label = f"submit {doctype}"
+        elif route.operation == "submit":
+            if json not in (None, {}):
+                raise ErpRequestRefused(label, "v2 submit does not accept a caller document object")
+            if route.doctype not in SUBMITTABLE_DOCTYPES:
+                raise ErpRequestRefused(label, f"submit does not support DocType {route.doctype!r}")
+
+        required = self._operation_for(route)
+        if required is None:
+            raise ErpRequestRefused(label, "this client has SUBMIT_OPERATION=None; direct submit is disabled")
+        self._authorize(required)
+
+        scoped = route.doctype in COMPANY_SCOPED_DOCTYPES
+        if scoped and route.operation in {"list", "count", "probe", "get", "create", "update", "submit"}:
+            self._require_company(route.doctype, label)
+        if scoped and route.operation in {"list", "count", "probe"}:
+            self._company_filters(supplied, doctype=route.doctype, operation=label)
+            if route.operation in {"list", "probe"}:
+                self._include_company_field(supplied, label)
+
+        outbound_json = json
+        if route.operation == "create" and scoped:
+            if not isinstance(json, Mapping) or json.get("company") != self.company:
+                raise ErpRequestRefused(label, "Company-scoped create requires explicit matching Company")
+        if route.operation == "update" and scoped:
+            if not isinstance(json, Mapping):
+                raise ErpRequestRefused(label, "Company-scoped update requires a partial document object")
+            if "company" in json and json.get("company") != self.company:
+                raise ErpRequestRefused(label, "update cannot assign another Company")
+            current = self.get_document(route.doctype, route.name)
+            self._check_document_identity(current, doctype=route.doctype, name=route.name, operation=label)
+        if route.operation == "submit":
+            # Read through the same client. That enforces READ as well as SUBMIT and Company ownership.
+            current = self.get_document(route.doctype, route.name)
+            self._check_document_identity(current, doctype=route.doctype, name=route.name, operation=label)
+            outbound_json = {"doc": dict(current)} if self._api_version == "v1" else {}
+
+        safe_read = route.operation in {"list", "get", "count", "precision", "probe"}
+        response = super().request(
+            verb, canonical_path, params=supplied or None, json=outbound_json,
+            idempotent=bool(idempotent and safe_read), operation=operation, allow_reauth=allow_reauth,
+        )
+        if scoped:
+            if route.operation in {"get", "create", "update"}:
+                document = self._response_document(response, label)
+                self._check_document_company(document, doctype=route.doctype, operation=label)
+                if route.operation in {"get", "update"}:
+                    self._check_document_identity(document, doctype=route.doctype, name=route.name, operation=label)
+            elif route.operation in {"list", "probe"}:
+                self._check_company_list(response, doctype=route.doctype, operation=label)
+        return response
 
     # -- the GL-specific error contract ----------------------------------
     def find_documents(
@@ -323,7 +564,7 @@ class ErpNextClient(FrappeClient):
     ) -> list[Mapping[str, Any]]:
         """A malformed list is a GL refusal, not a generic one, so callers keep one error type."""
         try:
-            return super().find_documents(
+            rows = super().find_documents(
                 doctype,
                 filters,
                 fields=fields,
@@ -331,6 +572,9 @@ class ErpNextClient(FrappeClient):
                 limit_start=limit_start,
                 order_by=order_by,
             )
+            if doctype in COMPANY_SCOPED_DOCTYPES and fields is not None and "company" not in fields:
+                rows = [{key: value for key, value in row.items() if key != "company"} for row in rows]
+            return rows
         except MalformedResponse as exc:
             raise GLResponseMalformed(
                 f"the {doctype} list response was malformed: {exc.message}"
@@ -495,7 +739,7 @@ class ErpNextClient(FrappeClient):
     def _precision_configuration(
         self, *, company: str, currency: str, field_name: str
     ) -> PrecisionConfiguration:
-        self._authorize(self.READ_OPERATION)
+        self._authorize(self.GL_READ_OPERATION)
         response = self.request(
             "GET",
             f"/api/method/{PRECISION_METHOD}",
