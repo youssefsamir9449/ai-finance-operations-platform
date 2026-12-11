@@ -510,6 +510,54 @@ def test_the_worker_composes_a_gateway_and_a_service_account():
     assert actor.can(Permission.SUBMIT_TO_ERPNEXT)
 
 
+def test_worker_customer_factory_copies_the_registry_binding_to_the_client(monkeypatch):
+    from pydantic import SecretStr
+    from finance_platform.integrations.erpnext.client import ErpNextCompanyBinding
+    from finance_platform.integrations.erpnext.credentials import CustomerCredentials
+    from finance_platform.temporal.worker import build_activities
+
+    reg = registry()
+
+    def credentials_for_customer(registry_, reader, customer_id, *, require_https=True):
+        record = registry_.get(customer_id)
+        return CustomerCredentials(
+            customer_id=customer_id,
+            site_name=record.site.site_name,
+            base_url=record.site.base_url,
+            secret_path=record.site.secret_path,
+            api_key=SecretStr("customer-key"),
+            api_secret=SecretStr("customer-secret"),
+        )
+
+    monkeypatch.setattr(
+        "finance_platform.temporal.worker.resolve_customer_credentials",
+        credentials_for_customer,
+    )
+    settings = Settings(
+        environment=Environment.LOCAL,
+        idempotency_db_path="/tmp/finplat-worker-company-binding.db",
+        euron={"base_url": "https://euron.test", "api_key": "k", "project_id": "p"},  # type: ignore[arg-type]
+        openbao={"base_url": "https://bao.test", "token": "t"},  # type: ignore[arg-type]
+        temporal={"host": "temporal.internal:7233"},  # type: ignore[arg-type]
+    )
+    acts = build_activities(
+        settings, registry=reg, idempotency=InMemoryIdempotencyStore(),
+        gateway=IntegrationGateway(reg),
+    )
+    site_binding = acts._binding(request())
+    client = acts.erpnext_factory(site_binding)
+    assert client.company_binding == ErpNextCompanyBinding.from_site_binding(site_binding)
+    assert client.company_binding is not None
+    assert client.company_binding.customer_id == "cust-a"
+    assert client.company_binding.site == "acme.frappe.test"
+    assert client.company_binding.site_base_url == "https://erp.example.test"
+    assert client.company_binding.secret_path == "customers/cust-a/erpnext"
+    assert client.company_binding.legal_entity == "ATL"
+    assert client.company_binding.company == "Acme Trading LLC"
+    assert client.company_binding.currency == "USD"
+
+
+
 # -- 7: no public raw-client escape from the draft-only adapter ----------
 def test_the_agency_adapter_exposes_no_raw_client_and_no_submit_path():
     site = agency_site()
