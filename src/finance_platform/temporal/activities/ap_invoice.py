@@ -60,7 +60,11 @@ from finance_platform.domain.policies import (
     validate_supplier_invoice,
 )
 from finance_platform.integrations.base import ExternalServiceError, VerificationError
-from finance_platform.integrations.erpnext.client import ErpNextClient, GLResultIncomplete
+from finance_platform.integrations.erpnext.client import (
+    ErpNextClient,
+    GLResultIncomplete,
+    PostingUnverifiable,
+)
 from finance_platform.integrations.euron.client import AgentRun, EuronClient
 from finance_platform.logging import get_logger
 from finance_platform.security.context import ActorContext, AuthorizationError
@@ -901,15 +905,13 @@ class APInvoiceActivities:
     ) -> PostingVerification:
         """Verify the accounting effect against the approved snapshot, not just the docstatus.
 
-        A balanced journal can still be wrong, so the expected postings are computed from the approved
-        payload and compared entry by entry: account, side, amount, party, cost centre and project.
+        The client owns the one verification path: it compares the document against the approved
+        content and the GL entries against the postings that content implies, with the Company's
+        resolved precision and the exact voucher number, voucher type and Company. This activity
+        resolves the precision and records the evidence; it does not keep a second, weaker check.
         """
-        from finance_platform.domain.gl import (
-            UnsupportedTreatment,
-            expected_gl,
-            verify_gl,
-        )
         from finance_platform.domain.precision import PrecisionUnavailable
+        from finance_platform.integrations.base import ExternalServiceError
 
         client = self._erpnext(request)
         document = client.get_document(PURCHASE_INVOICE, document_name)
@@ -937,8 +939,10 @@ class APInvoiceActivities:
         # Precision is resolved from the Site that stores the amounts, and a Site whose precision
         # cannot be established is a Site whose postings cannot be verified.
         try:
-            precision = client.currency_precision(company_currency)
-        except PrecisionUnavailable as exc:
+            precision = client.currency_precision(
+                company=company, currency=company_currency
+            )
+        except (PrecisionUnavailable, ExternalServiceError) as exc:
             return self._unverifiable(
                 request,
                 document_name,
@@ -947,40 +951,22 @@ class APInvoiceActivities:
                 approval_id,
             )
         try:
-            expected = expected_gl(financial, precision=precision)
-        except UnsupportedTreatment as exc:
+            verification = client.verify_posted(
+                PURCHASE_INVOICE,
+                document_name,
+                financial=financial,
+                precision=precision,
+                company=company,
+                voucher_type=PURCHASE_INVOICE,
+            )
+        except (GLResultIncomplete, PostingUnverifiable) as exc:
             return self._unverifiable(
                 request,
                 document_name,
                 docstatus,
-                f"the approved document implies postings this platform cannot reconcile: {exc}",
+                f"the posting could not be verified against its expected accounting effect: {exc}",
                 approval_id,
             )
-        try:
-            entries = client.gl_entries(document_name)
-        except GLResultIncomplete as exc:
-            return self._unverifiable(
-                request,
-                document_name,
-                docstatus,
-                f"the GL result for this voucher could not be established completely: {exc}",
-                approval_id,
-            )
-        result = verify_gl(
-            entries,
-            expected,
-            company=company,
-            voucher_no=document_name,
-            precision=precision,
-        )
-        verification = PostingVerification(
-            verified=result.verified,
-            doctype=PURCHASE_INVOICE,
-            document_name=document_name,
-            docstatus=docstatus,
-            gl_entry_count=result.actual_count,
-            detail=result.detail,
-        )
         self._evidence_log(request).append(
             "posting_verified" if verification.verified else "posting_unverified",
             source_system="erpnext",
@@ -989,12 +975,13 @@ class APInvoiceActivities:
             detail={
                 "docstatus": verification.docstatus,
                 "gl_entries": verification.gl_entry_count,
-                "expected_entries": result.expected_count,
                 "approval_id": approval_id,
                 "precision": precision.as_evidence(),
-                "tolerance": result.tolerance,
+                "tolerance": format(precision.minor_unit, "f"),
+                "company": company,
+                "voucher_type": PURCHASE_INVOICE,
                 "invoice_currency": currency,
-                "reasons": list(result.reasons)[:5],
+                "reasons": list(verification.reasons)[:5],
             },
         )
         return verification

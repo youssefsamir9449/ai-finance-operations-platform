@@ -16,8 +16,11 @@ from finance_platform.domain.gl import (
     verify_gl,
 )
 from finance_platform.domain.precision import (
+    NUMBER_FORMAT_PRECISION,
     CurrencyPrecision,
+    PrecisionConfiguration,
     PrecisionUnavailable,
+    resolve,
 )
 
 COMPANY = "Acme Trading LLC"
@@ -125,6 +128,7 @@ def test_the_precision_is_reported_for_the_evidence():
         "decimals": 2,
         "minor_unit": "0.01",
         "number_format": "#,###.##",
+        "resolution": "number_format",
         "source": "test:Currency/USD",
     }
 
@@ -283,3 +287,253 @@ def test_approved_amounts_finer_than_the_company_precision_are_quantized():
     )
     assert result.verified is False
     assert any("more precision" in reason for reason in result.reasons)
+
+
+# -- the pinned number-format table ---------------------------------------------------------------
+def test_the_supported_mapping_matches_the_pinned_frappe_table():
+    import json
+    from pathlib import Path
+
+    fixture_path = (
+        Path(__file__).resolve().parents[1] / "fixtures" / "frappe_number_format_map.json"
+    )
+    fixture = json.loads(fixture_path.read_text())
+    assert fixture["provenance"]["symbol"] == "NUMBER_FORMAT_MAP"
+    assert fixture["provenance"]["commit"] == "fcf94125c523f1eecbd84f5fa4d59233a096b2b9"
+    assert NUMBER_FORMAT_PRECISION == fixture["formats"]
+    assert len(NUMBER_FORMAT_PRECISION) == 11
+
+
+@pytest.mark.parametrize(
+    "number_format,decimals",
+    [
+        ("#,###.##", 2),
+        ("#.###,##", 2),
+        ("# ###.##", 2),
+        ("# ###,##", 2),
+        ("#'###.##", 2),
+        ("#, ###.##", 2),
+        ("#,##,###.##", 2),
+        ("#,###.###", 3),
+        ("#.###", 0),
+        ("#,###", 0),
+        ("#.########", 8),
+    ],
+)
+def test_every_pinned_format_resolves_to_its_precision(number_format, decimals):
+    precision = CurrencyPrecision.from_number_format("USD", number_format, source="test")
+    assert precision.decimals == decimals
+
+
+@pytest.mark.parametrize("number_format", ["#,##0.00", "###,##0.00", "", "0.00", "#,###.## "])
+def test_an_unknown_or_malformed_format_is_refused(number_format):
+    with pytest.raises(PrecisionUnavailable):
+        CurrencyPrecision.from_number_format("USD", number_format, source="test")
+
+
+# -- the pinned precedence -----------------------------------------------------------------------
+def config(**overrides) -> PrecisionConfiguration:
+    values = dict(
+        company="Acme Trading LLC",
+        currency="USD",
+        field_doctype="GL Entry",
+        field_name="debit",
+        field_options="Company:company:default_currency",
+        field_precision=None,
+        global_currency_precision_configured=False,
+        global_currency_precision=None,
+        global_number_format="#,###.##",
+        use_number_format_from_currency=True,
+        currency_number_format="#,###.###",
+        effective_precision=3,
+        effective_number_format="#,###.###",
+        smallest_currency_fraction_value="0.01",
+        source="frappe.model.meta.get_field_precision",
+    )
+    values.update(overrides)
+    return PrecisionConfiguration(**values)
+
+
+def test_an_explicit_docfield_precision_wins_over_every_currency_default():
+    precision = resolve(
+        config(
+            field_precision=4,
+            global_currency_precision_configured=True,
+            global_currency_precision=0,
+            currency_number_format="#,###.###",
+            effective_precision=4,
+            effective_number_format="",
+        )
+    )
+    assert precision.decimals == 4
+    assert precision.resolution == "docfield.precision"
+
+
+def test_a_global_precision_overrides_a_conflicting_currency_format():
+    precision = resolve(
+        config(
+            global_currency_precision_configured=True,
+            global_currency_precision=2,
+            currency_number_format="#,###.###",
+            effective_precision=2,
+            effective_number_format="",
+        )
+    )
+    assert precision.decimals == 2
+    assert precision.resolution == "global.currency_precision"
+
+
+def test_a_configured_global_zero_is_a_real_precision():
+    precision = resolve(
+        config(
+            global_currency_precision_configured=True,
+            global_currency_precision=0,
+            currency_number_format="#,###.###",
+            effective_precision=0,
+            effective_number_format="",
+        )
+    )
+    assert precision.decimals == 0
+    assert precision.minor_unit == Decimal("1")
+
+
+def test_a_global_precision_applies_whether_the_currency_format_setting_is_on_or_off():
+    for setting in (True, False):
+        precision = resolve(
+            config(
+                global_currency_precision_configured=True,
+                global_currency_precision=3,
+                use_number_format_from_currency=setting,
+                effective_precision=3,
+                effective_number_format="",
+            )
+        )
+        assert precision.decimals == 3
+
+
+def test_the_currency_format_is_used_when_it_is_enabled_and_present():
+    precision = resolve(config())
+    assert precision.decimals == 3
+    assert precision.resolution == "currency.number_format"
+
+
+def test_the_global_format_is_used_when_the_currency_format_is_disabled():
+    precision = resolve(
+        config(
+            use_number_format_from_currency=False,
+            currency_number_format="#,###.###",
+            effective_precision=2,
+            effective_number_format="#,###.##",
+        )
+    )
+    assert precision.decimals == 2
+    assert precision.resolution == "global.number_format"
+
+
+def test_an_empty_currency_format_falls_back_to_the_global_format():
+    precision = resolve(
+        config(
+            currency_number_format="",
+            effective_precision=2,
+            effective_number_format="#,###.##",
+        )
+    )
+    assert precision.decimals == 2
+    assert precision.resolution == "global.number_format"
+
+
+def test_a_missing_global_format_without_an_override_fails_closed():
+    with pytest.raises(PrecisionUnavailable):
+        resolve(config(global_number_format="", currency_number_format=""))
+
+
+def test_a_site_whose_effective_precision_disagrees_with_its_configuration_is_refused():
+    with pytest.raises(PrecisionUnavailable) as exc:
+        resolve(config(effective_precision=2))
+    assert "will not choose between them" in str(exc.value)
+
+
+def test_a_site_whose_effective_format_disagrees_with_its_configuration_is_refused():
+    with pytest.raises(PrecisionUnavailable):
+        resolve(config(effective_number_format="#,###.##"))
+
+
+def test_smallest_currency_fraction_value_never_overrides_the_resolved_precision():
+    precision = resolve(
+        config(
+            global_currency_precision_configured=True,
+            global_currency_precision=3,
+            smallest_currency_fraction_value="0.01",
+            effective_precision=3,
+            effective_number_format="",
+        )
+    )
+    assert precision.decimals == 3
+
+
+# -- strict parsing of the Site-side response ----------------------------------------------------
+def site_message(**overrides) -> dict:
+    message = {
+        "company": "Acme Trading LLC",
+        "currency": "USD",
+        "field": {
+            "doctype": "GL Entry",
+            "fieldname": "debit",
+            "fieldtype": "Currency",
+            "options": "Company:company:default_currency",
+            "precision": None,
+        },
+        "global_currency_precision": {"configured": False, "value": None},
+        "global_number_format": "#,###.##",
+        "use_number_format_from_currency": True,
+        "currency_number_format": "",
+        "effective_precision": 2,
+        "effective_number_format": "#,###.##",
+        "smallest_currency_fraction_value": "0.01",
+        "source": "frappe.model.meta.get_field_precision",
+    }
+    message.update(overrides)
+    return message
+
+
+def parsed(**overrides) -> PrecisionConfiguration:
+    return PrecisionConfiguration.from_site_response(
+        site_message(**overrides), company="Acme Trading LLC", currency="USD"
+    )
+
+
+def test_a_complete_site_response_is_parsed_and_resolved():
+    precision = resolve(parsed())
+    assert precision.decimals == 2
+    assert precision.resolution == "global.number_format"
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"company": "Acme Foods LLC"},
+        {"currency": "EUR"},
+        {"field": None},
+        {"field": {"doctype": "Sales Invoice", "fieldname": "debit"}},
+        {"field": {"doctype": "GL Entry", "fieldname": "remarks"}},
+        {"global_currency_precision": None},
+        {"global_currency_precision": {"configured": "yes", "value": None}},
+        {"global_currency_precision": {"configured": True, "value": None}},
+        {"global_currency_precision": {"configured": False, "value": 2}},
+        {"use_number_format_from_currency": 1},
+        {"effective_precision": "2"},
+        {"effective_precision": True},
+        {"effective_precision": None},
+        {"source": ""},
+    ],
+)
+def test_a_malformed_site_response_is_refused(overrides):
+    with pytest.raises(PrecisionUnavailable):
+        parsed(**overrides)
+
+
+def test_a_non_object_response_is_refused():
+    with pytest.raises(PrecisionUnavailable):
+        PrecisionConfiguration.from_site_response(
+            ["not", "a", "mapping"], company="Acme Trading LLC", currency="USD"
+        )

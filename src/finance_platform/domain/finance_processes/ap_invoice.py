@@ -407,6 +407,8 @@ class PostingVerification(BaseModel):
     docstatus: int
     gl_entry_count: int
     detail: str = ""
+    #: Every reason the effect did not match, so evidence keeps more than the first one.
+    reasons: tuple[str, ...] = ()
 
 
 class APInvoiceResult(BaseModel):

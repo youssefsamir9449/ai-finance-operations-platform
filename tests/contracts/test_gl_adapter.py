@@ -1,9 +1,9 @@
 """The real ERPNext GL Entry adapter, end to end.
 
-Every test here goes through `APInvoiceActivities.verify_posting` -> `ErpNextClient.gl_entries` ->
-the HTTP request the adapter builds -> the fake Site's response -> `domain.gl.verify_gl`. Nothing is
-handed to the verifier as a hand-built dictionary, because a hand-built dictionary is exactly what
-let the adapter's narrow field list pass its unit tests.
+Every test here goes through `APInvoiceActivities.verify_posting` -> `ErpNextClient.verify_posted` ->
+`ErpNextClient.gl_entries` -> the HTTP requests the adapter builds -> the fake Site's responses ->
+`domain.gl.verify_gl`. Nothing is handed to the verifier as a hand-built dictionary, because a
+hand-built dictionary is exactly what let the adapter's narrow field list pass its unit tests.
 """
 
 import json
@@ -14,15 +14,22 @@ import pytest
 from finance_platform.domain.gl import (
     GL_ENTRY_FIELDS,
     REQUIRED_ENTRY_FIELDS,
-    verify_gl,
     expected_gl,
+    verify_gl,
 )
 from finance_platform.domain.precision import CurrencyPrecision
-from finance_platform.integrations.erpnext.client import ErpNextClient, GLResultIncomplete
+from finance_platform.integrations.base import VerificationError
+from finance_platform.integrations.erpnext.client import (
+    GLResultIncomplete,
+    PostingUnverifiable,
+    ErpNextClient,
+)
 from tests.fakes import FakeErpNextSite
-from tests.slice_fixtures import build, request, submitted, WORKFLOW
+from tests.slice_fixtures import build, request, submitted
 
-PRECISION = CurrencyPrecision.from_number_format("USD", "#,###.##", source="test:Currency/USD")
+COMPANY = "Acme Trading LLC"
+VOUCHER_TYPE = "Purchase Invoice"
+PRECISION = CurrencyPrecision.from_number_format("USD", "#,###.##", source="test")
 
 
 def client(site: FakeErpNextSite) -> ErpNextClient:
@@ -35,17 +42,48 @@ def client(site: FakeErpNextSite) -> ErpNextClient:
     )
 
 
-# -- the field list ------------------------------------------------------------------------------
+def precision_for(site: FakeErpNextSite, company: str = COMPANY, currency: str = "USD"):
+    return client(site).currency_precision(company=company, currency=currency)
+
+
+def expected_filters(name: str, company: str = COMPANY) -> list[list[str]]:
+    return [
+        ["voucher_no", "=", name],
+        ["voucher_type", "=", VOUCHER_TYPE],
+        ["company", "=", company],
+    ]
+
+
+def patch(site: FakeErpNextSite, matcher, response) -> None:
+    """Answer one specific request differently, to simulate a Site that misbehaves."""
+    original = site.handle
+
+    def handle(request_: httpx.Request) -> httpx.Response:
+        if matcher(request_):
+            return response(request_)
+        return original(request_)
+
+    site.handle = handle  # type: ignore[assignment]
+
+
+def is_count(request_: httpx.Request) -> bool:
+    return request_.url.path.startswith("/api/v2/doctype/") and request_.url.path.endswith("/count")
+
+
+def is_rows(request_: httpx.Request) -> bool:
+    return request_.url.path == "/api/resource/GL Entry"
+
+
+# -- the field list and the query scope ----------------------------------------------------------
 def test_the_adapter_requests_every_field_the_verifier_uses():
     acts, site = build()
-    _req, _payload, info, draft = submitted(acts, site)
-    acts.verify_posting(request(), _payload, draft.document_name, info.approval_id)
+    _req, payload, info, draft = submitted(acts, site)
+    acts.verify_posting(request(), payload, draft.document_name, info.approval_id)
 
     assert site.gl_requests, "the adapter never asked for GL entries"
     requested = set(site.gl_requests[0]["fields"])
     assert requested == set(GL_ENTRY_FIELDS)
     assert REQUIRED_ENTRY_FIELDS <= requested
-    # Every field the expected-effect contract reads has to be requested, or it arrives empty.
     for field in (
         "company",
         "voucher_type",
@@ -64,17 +102,43 @@ def test_the_adapter_requests_every_field_the_verifier_uses():
         assert field in requested
 
 
+def test_every_gl_request_carries_the_exact_three_filters():
+    acts, site = build()
+    req, payload, info, draft = submitted(acts, site)
+    acts.verify_posting(req, payload, draft.document_name, info.approval_id)
+
+    filters = expected_filters(draft.document_name)
+    assert site.gl_requests
+    for entry in site.gl_requests:
+        assert entry["filters"] == filters
+    # The count is read before and after the pages, with the same filters.
+    assert site.gl_counts == [3, 3]
+
+
+def test_the_count_uses_the_v2_route_and_its_data_envelope():
+    acts, site = build()
+    req, payload, info, draft = submitted(acts, site)
+    acts.verify_posting(req, payload, draft.document_name, info.approval_id)
+
+    counted = [path for method, path in site.requests if path.endswith("/count")]
+    assert counted == ["/api/v2/doctype/GL Entry/count", "/api/v2/doctype/GL Entry/count"]
+    deprecated = [path for _method, path in site.requests if "frappe.client.get_count" in path]
+    assert deprecated == [], "the deprecated v1 count RPC must not be called"
+
+
 def test_the_site_returns_only_the_fields_that_were_requested():
     acts, site = build()
     _req, _payload, info, draft = submitted(acts, site)
 
     rows = client(site).find_documents(
-        "GL Entry", [["voucher_no", "=", draft.document_name]], fields=["name", "account"]
+        "GL Entry", expected_filters(draft.document_name), fields=["name", "account"]
     )
     assert rows
     assert set(rows[0]) == {"name", "account"}
 
-    full = client(site).gl_entries(draft.document_name)
+    full = client(site).gl_entries(
+        draft.document_name, company=COMPANY, voucher_type=VOUCHER_TYPE
+    )
     assert set(full[0]) == set(GL_ENTRY_FIELDS)
 
 
@@ -89,14 +153,60 @@ def test_the_full_path_verifies_the_expected_effect_through_the_real_client():
     assert site.gl_requests, "the verification did not go through the adapter"
 
 
+# -- the query scope -----------------------------------------------------------------------------
+def test_a_row_of_another_voucher_type_with_the_same_number_is_excluded():
+    acts, site = build()
+    req, payload, info, draft = submitted(acts, site)
+    rows = site.gl_entries[draft.document_name]
+    foreign = dict(rows[0])
+    foreign.update({"name": "gle-other-type", "voucher_type": "Journal Entry"})
+    rows.append(foreign)
+
+    verification = acts.verify_posting(req, payload, draft.document_name, info.approval_id)
+
+    assert verification.verified is True, verification.detail
+    assert verification.gl_entry_count == 3
+
+
+def test_a_row_of_another_company_with_the_same_number_is_excluded():
+    acts, site = build()
+    req, payload, info, draft = submitted(acts, site)
+    rows = site.gl_entries[draft.document_name]
+    foreign = dict(rows[0])
+    foreign.update({"name": "gle-other-company", "company": "Acme Foods LLC"})
+    rows.append(foreign)
+
+    verification = acts.verify_posting(req, payload, draft.document_name, info.approval_id)
+
+    assert verification.verified is True, verification.detail
+    assert verification.gl_entry_count == 3
+
+
+@pytest.mark.parametrize("missing", ["company", "voucher_type", "voucher_no"])
+def test_a_gl_read_without_its_scope_fails_closed(missing):
+    site = FakeErpNextSite()
+    erp = client(site)
+    arguments = {
+        "voucher_no": "PI-1",
+        "company": COMPANY,
+        "voucher_type": VOUCHER_TYPE,
+    }
+    arguments[missing] = ""
+    with pytest.raises(GLResultIncomplete):
+        erp.gl_entries(**arguments)
+    assert site.requests == [], "a missing filter must never become an unfiltered request"
+
+
+# -- completeness --------------------------------------------------------------------------------
 def test_a_site_that_drops_a_requested_field_fails_closed():
     acts, site = build()
     req, payload, info, draft = submitted(acts, site)
+
     original = site.handle
 
     def handle(request_: httpx.Request) -> httpx.Response:
         response = original(request_)
-        if request_.url.path.endswith("/api/resource/GL Entry"):
+        if is_rows(request_):
             body = json.loads(response.content)
             body["data"] = [
                 {key: value for key, value in row.items() if key != "company"}
@@ -108,28 +218,20 @@ def test_a_site_that_drops_a_requested_field_fails_closed():
     site.handle = handle  # type: ignore[assignment]
     verification = acts.verify_posting(req, payload, draft.document_name, info.approval_id)
     assert verification.verified is False
-    assert "could not be established completely" in verification.detail
     assert "company" in verification.detail
 
 
 def test_a_row_the_site_never_counted_fails_closed():
-    """A Site that reports more rows than it will return is not a Site whose set can be verified."""
+    """A count higher than the rows the Site will return is not a verifiable set."""
     acts, site = build()
     req, payload, info, draft = submitted(acts, site)
-    original = site.handle
+    site.gl_count_override = 9
 
-    def handle(request_: httpx.Request) -> httpx.Response:
-        if request_.url.path == "/api/method/frappe.client.get_count":
-            return httpx.Response(200, json={"message": 9})
-        return original(request_)
-
-    site.handle = handle  # type: ignore[assignment]
     verification = acts.verify_posting(req, payload, draft.document_name, info.approval_id)
     assert verification.verified is False
     assert "incomplete" in verification.detail
 
 
-# -- completeness beyond the first page ----------------------------------------------------------
 def test_an_extra_entry_beyond_the_first_page_is_not_omitted():
     acts, site = build()
     req, payload, info, draft = submitted(acts, site)
@@ -156,6 +258,52 @@ def test_an_extra_entry_beyond_the_first_page_is_not_omitted():
     assert len(site.gl_requests) >= 2, "the adapter did not page past the first request"
 
 
+def test_a_count_one_row_lower_than_the_data_is_refused():
+    """The probe past the counted range is what catches an under-reporting count."""
+    acts, site = build()
+    req, payload, info, draft = submitted(acts, site)
+    rows = site.gl_entries[draft.document_name]
+    extra = dict(rows[0])
+    extra.update({"name": "gle-hidden", "account": "Suspense - ATL", "debit": 1.0, "credit": 0.0})
+    rows.append(extra)
+    # The count is one short and the page is full, so only the probe past the counted range can
+    # notice the extra row.
+    site.gl_count_override = 3
+    site.gl_page_cap = 3
+
+    verification = acts.verify_posting(req, payload, draft.document_name, info.approval_id)
+
+    assert verification.verified is False
+    assert "further row exists" in verification.detail
+
+
+def test_a_count_that_changes_between_reads_is_refused():
+    acts, site = build()
+    req, payload, info, draft = submitted(acts, site)
+    site.gl_count_sequence = [3, 4]
+
+    verification = acts.verify_posting(req, payload, draft.document_name, info.approval_id)
+
+    assert verification.verified is False
+    assert "changed from 3 to 4" in verification.detail
+
+
+def test_an_empty_middle_page_is_refused():
+    acts, site = build()
+    req, payload, info, draft = submitted(acts, site)
+    rows = site.gl_entries[draft.document_name]
+    site.gl_page_cap = 1
+
+    def empty_second_page(request_: httpx.Request) -> bool:
+        return is_rows(request_) and request_.url.params.get("limit_start") == "1"
+
+    patch(site, empty_second_page, lambda _r: httpx.Response(200, json={"data": []}))
+
+    verification = acts.verify_posting(req, payload, draft.document_name, info.approval_id)
+    assert verification.verified is False
+    assert "incomplete" in verification.detail
+
+
 def test_a_complete_set_that_fits_the_sites_page_cap_still_verifies():
     acts, site = build()
     req, payload, info, draft = submitted(acts, site)
@@ -166,23 +314,89 @@ def test_a_complete_set_that_fits_the_sites_page_cap_still_verifies():
 
 
 def test_a_gl_set_larger_than_the_contract_allows_is_refused():
-    site = FakeErpNextSite()
-    erp = client(site)
-    site.gl_entries["PI-1"] = [
-        {field: 0 for field in GL_ENTRY_FIELDS} | {"name": f"gle-{index}"} for index in range(4)
-    ]
+    acts, site = build()
+    req, payload, info, draft = submitted(acts, site)
+    site.gl_count_override = 2001
+
     with pytest.raises(GLResultIncomplete):
-        erp.gl_entries("PI-1", max_entries=3)
+        client(site).gl_entries(
+            draft.document_name, company=COMPANY, voucher_type=VOUCHER_TYPE
+        )
+    verification = acts.verify_posting(req, payload, draft.document_name, info.approval_id)
+    assert verification.verified is False
+    assert "2001" in verification.detail
 
 
 def test_paging_is_stable_and_duplicates_are_refused():
-    site = FakeErpNextSite()
-    erp = client(site)
-    row = {field: 0 for field in GL_ENTRY_FIELDS} | {"name": "gle-1"}
-    site.gl_entries["PI-1"] = [row, row]
+    acts, site = build()
+    _req, _payload, _info, draft = submitted(acts, site)
+    rows = site.gl_entries[draft.document_name]
+    site.gl_entries[draft.document_name] = [rows[0], rows[0], rows[1]]
     site.gl_page_cap = 1
     with pytest.raises(GLResultIncomplete):
-        erp.gl_entries("PI-1")
+        client(site).gl_entries(
+            draft.document_name, company=COMPANY, voucher_type=VOUCHER_TYPE
+        )
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"message": 3},
+        {"data": "3"},
+        {"data": True},
+        {"data": None},
+        {"data": -1},
+        {"data": 3.5},
+        {},
+    ],
+)
+def test_a_malformed_count_response_fails_closed(payload):
+    acts, site = build()
+    _req, _payload, _info, draft = submitted(acts, site)
+    patch(site, is_count, lambda _r: httpx.Response(200, json=payload))
+
+    with pytest.raises(GLResultIncomplete):
+        client(site).gl_entries(
+            draft.document_name, company=COMPANY, voucher_type=VOUCHER_TYPE
+        )
+
+
+def test_a_failing_count_request_fails_closed():
+    acts, site = build()
+    _req, _payload, _info, draft = submitted(acts, site)
+    patch(site, is_count, lambda _r: httpx.Response(500, text="unavailable"))
+
+    with pytest.raises(Exception):
+        client(site).gl_entries(
+            draft.document_name, company=COMPANY, voucher_type=VOUCHER_TYPE
+        )
+
+
+def test_an_unexpected_probe_response_fails_closed():
+    acts, site = build()
+    _req, _payload, _info, draft = submitted(acts, site)
+
+    def probe(request_: httpx.Request) -> bool:
+        return is_rows(request_) and request_.url.params.get("limit_page_length") == "1"
+
+    patch(site, probe, lambda _r: httpx.Response(200, json={"data": [{"name": "gle-extra"}]}))
+
+    with pytest.raises(GLResultIncomplete):
+        client(site).gl_entries(
+            draft.document_name, company=COMPANY, voucher_type=VOUCHER_TYPE
+        )
+
+
+def test_a_stable_valid_result_is_returned_in_full():
+    acts, site = build()
+    _req, _payload, _info, draft = submitted(acts, site)
+    entries = client(site).gl_entries(
+        draft.document_name, company=COMPANY, voucher_type=VOUCHER_TYPE
+    )
+    assert len(entries) == 3
+    assert {row["voucher_no"] for row in entries} == {draft.document_name}
+    assert {row["company"] for row in entries} == {COMPANY}
 
 
 # -- identity fields are mandatory, not wildcards ------------------------------------------------
@@ -207,7 +421,7 @@ def test_a_row_that_blanked_an_identity_field_cannot_pass(field):
     result = verify_gl(
         rows,
         _expected(payload),
-        company="Acme Trading LLC",
+        company=COMPANY,
         voucher_no=draft.document_name,
         precision=PRECISION,
     )
@@ -225,7 +439,7 @@ def test_a_row_missing_an_identity_field_is_never_a_wildcard(field):
     result = verify_gl(
         rows,
         _expected(payload),
-        company="Acme Trading LLC",
+        company=COMPANY,
         voucher_no=draft.document_name,
         precision=PRECISION,
     )
@@ -246,21 +460,132 @@ def test_a_cancelled_entry_on_the_submitted_voucher_fails_verification():
     assert "cancelled" in verification.detail
 
 
+# -- one verification path -----------------------------------------------------------------------
+def test_the_client_has_no_balance_only_success_path():
+    """A balanced journal allocated to the wrong account is refused by every public path."""
+    acts, site = build()
+    _req, payload, info, draft = submitted(acts, site)
+    site.gl_entries[draft.document_name][1]["account"] = "Other Expenses - ATL"
+
+    precision = precision_for(site)
+    verification = client(site).verify_posted(
+        VOUCHER_TYPE,
+        draft.document_name,
+        financial=payload.financial_projection(),
+        precision=precision,
+        company=COMPANY,
+    )
+    assert verification.verified is False
+    assert "missing posting" in verification.detail
+    assert "unexpected posting" in verification.detail
+
+    with pytest.raises(VerificationError):
+        client(site).require_posted(
+            VOUCHER_TYPE,
+            draft.document_name,
+            financial=payload.financial_projection(),
+            precision=precision,
+            company=COMPANY,
+        )
+
+    activity = acts.verify_posting(request(), payload, draft.document_name, info.approval_id)
+    assert activity.verified is False
+
+
+def test_the_client_refuses_to_verify_without_the_approved_content():
+    acts, site = build()
+    _req, _payload, _info, draft = submitted(acts, site)
+    with pytest.raises(PostingUnverifiable):
+        client(site).verify_posted(
+            VOUCHER_TYPE,
+            draft.document_name,
+            financial={},
+            precision=precision_for(site),
+            company=COMPANY,
+        )
+    with pytest.raises(PostingUnverifiable):
+        client(site).verify_posted(
+            VOUCHER_TYPE,
+            draft.document_name,
+            financial={"totals": {}},
+            precision=precision_for(site),
+            company="",
+        )
+
+
+def test_the_client_verifies_the_same_contract_the_activity_does():
+    acts, site = build()
+    _req, payload, info, draft = submitted(acts, site)
+
+    direct = client(site).verify_posted(
+        VOUCHER_TYPE,
+        draft.document_name,
+        financial=payload.financial_projection(),
+        precision=precision_for(site),
+        company=COMPANY,
+    )
+    through_activity = acts.verify_posting(
+        request(), payload, draft.document_name, info.approval_id
+    )
+    assert direct.verified is through_activity.verified is True
+    assert direct.gl_entry_count == through_activity.gl_entry_count
+
+
+# -- precision, recorded as evidence -------------------------------------------------------------
 def test_the_precision_used_is_recorded_in_the_evidence():
     acts, site = build()
     req, payload, info, draft = submitted(acts, site)
     acts.verify_posting(req, payload, draft.document_name, info.approval_id)
 
     record = [r for r in acts._evidence_log(req).records if r.kind.startswith("posting_")][-1]
-    assert record.detail["precision"]["decimals"] == 2
-    assert record.detail["precision"]["minor_unit"] == "0.01"
-    assert record.detail["precision"]["source"] == "erpnext:Currency/USD.number_format"
+    precision = record.detail["precision"]
+    assert precision["decimals"] == 2
+    assert precision["minor_unit"] == "0.01"
+    assert precision["currency"] == "USD"
+    assert precision["resolution"] == "global.number_format"
+    assert precision["number_format"] == "#,###.##"
+    assert "GL Entry.debit" in precision["source"]
     assert record.detail["tolerance"] == "0.01"
+    assert record.detail["company"] == COMPANY
+    assert record.detail["voucher_type"] == VOUCHER_TYPE
 
 
-def test_a_site_that_does_not_use_the_currency_number_format_cannot_be_verified():
-    site = FakeErpNextSite(use_currency_number_format=False)
-    acts, _ = build(site)
+def test_the_precision_endpoint_is_asked_for_the_company_and_its_currency():
+    acts, site = build()
+    req, payload, info, draft = submitted(acts, site)
+    acts.verify_posting(req, payload, draft.document_name, info.approval_id)
+    assert site.precision_requests == [{"company": COMPANY, "currency": "USD"}]
+
+
+def test_the_adapter_never_reads_system_settings_or_defaultvalue_directly():
+    acts, site = build()
+    req, payload, info, draft = submitted(acts, site)
+    acts.verify_posting(req, payload, draft.document_name, info.approval_id)
+    paths = [path for _method, path in site.requests]
+    assert not [p for p in paths if "System Settings" in p]
+    assert not [p for p in paths if "Currency" in p]
+    assert not [p for p in paths if "DefaultValue" in p]
+
+
+@pytest.mark.parametrize(
+    "site_kwargs",
+    [
+        {"precision_status": 403},
+        {"precision_status": 500},
+        {"precision_response": {"currency": "USD"}},
+        {"precision_response": "not-an-object"},
+        {"precision_overrides": {"company": "Acme Foods LLC"}},
+        {"precision_overrides": {"currency": "EUR"}},
+        {"precision_overrides": {"effective_precision": 3}},
+        {"precision_overrides": {"global_number_format": "#,##0.00"}},
+        {"precision_overrides": {"use_number_format_from_currency": 1}},
+        {"precision_overrides": {"global_currency_precision": {"configured": True, "value": None}}},
+        {"precision_overrides": {"field": {"doctype": "Sales Invoice", "fieldname": "debit"}}},
+    ],
+)
+def test_an_unusable_precision_answer_fails_closed(site_kwargs):
+    site = FakeErpNextSite(**site_kwargs)
+    acts, site = build(site)
     req, payload, info, draft = submitted(acts, site)
 
     verification = acts.verify_posting(req, payload, draft.document_name, info.approval_id)

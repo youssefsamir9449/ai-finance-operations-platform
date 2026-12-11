@@ -43,6 +43,21 @@ def payload() -> SupplierInvoicePayload:
         tax_total=Decimal("14.00"),
         grand_total=Decimal("114.00"),
         document_sha256="a" * 64,
+        # The accounting meaning the platform verifies against: without these the expected effect
+        # cannot be derived, and the verification refuses rather than checking only the balance.
+        payable_account="Creditors - ATL",
+        tax_account="VAT - ATL",
+    )
+
+
+def verify(erp: ErpNextClient, name: str):
+    """Verify through the one path: the approved content, the resolved precision and the Company."""
+    return erp.verify_posted(
+        "Purchase Invoice",
+        name,
+        financial=payload().financial_projection(),
+        precision=erp.currency_precision(company="Acme Trading LLC", currency="USD"),
+        company="Acme Trading LLC",
     )
 
 
@@ -105,7 +120,7 @@ def test_submit_then_verify_posting():
         "Purchase Invoice", payload().to_erpnext_document(), match_filters=[]
     )
     erp.submit_document("Purchase Invoice", draft.document["name"])
-    verification = erp.verify_posted("Purchase Invoice", draft.document["name"], payload())
+    verification = verify(erp, draft.document["name"])
     assert verification.verified is True
     assert verification.docstatus == 1
     assert verification.gl_entry_count == 3
@@ -118,11 +133,11 @@ def test_submitted_document_without_gl_entries_is_not_posted():
         "Purchase Invoice", payload().to_erpnext_document(), match_filters=[]
     )
     erp.submit_document("Purchase Invoice", draft.document["name"])
-    verification = erp.verify_posted("Purchase Invoice", draft.document["name"], payload())
+    verification = verify(erp, draft.document["name"])
     assert verification.verified is False
-    assert "no GL entries" in verification.detail
+    assert "missing posting" in verification.detail
     with pytest.raises(VerificationError):
-        erp.require_posted("Purchase Invoice", draft.document["name"], payload())
+        erp.require_posted("Purchase Invoice", draft.document["name"], financial=payload().financial_projection(), precision=erp.currency_precision(company="Acme Trading LLC", currency="USD"), company="Acme Trading LLC")
 
 
 def test_amount_mismatch_after_submit_is_not_verified():
@@ -133,7 +148,7 @@ def test_amount_mismatch_after_submit_is_not_verified():
     )
     erp.submit_document("Purchase Invoice", draft.document["name"])
     site.documents[draft.document["name"]]["grand_total"] = 999.0
-    verification = erp.verify_posted("Purchase Invoice", draft.document["name"], payload())
+    verification = verify(erp, draft.document["name"])
     assert verification.verified is False
     assert "grand_total" in verification.detail
 
@@ -224,7 +239,7 @@ def test_default_submit_uses_the_v2_document_method():
     assert submits == [
         f"/api/v2/document/Purchase Invoice/{draft.document['name']}/method/submit"
     ]
-    assert erp.verify_posted("Purchase Invoice", draft.document["name"], payload()).verified
+    assert verify(erp, draft.document["name"]).verified
 
 
 def test_v1_sites_still_submit_through_frappe_client_submit():
@@ -242,7 +257,7 @@ def test_v1_sites_still_submit_through_frappe_client_submit():
     )
     erp.submit_document("Purchase Invoice", draft.document["name"])
     assert ("POST", "/api/method/frappe.client.submit") in site.requests
-    assert erp.verify_posted("Purchase Invoice", draft.document["name"], payload()).verified
+    assert verify(erp, draft.document["name"]).verified
 
 
 def test_unknown_api_version_is_refused():

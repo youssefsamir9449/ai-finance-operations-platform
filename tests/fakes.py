@@ -87,6 +87,31 @@ class FakeEuron:
         return AgentRun(run_id=f"run-{len(self.calls)}", status=self.status, output=self.output)
 
 
+def precision_message(company: str, currency: str, **overrides: Any) -> dict[str, Any]:
+    """The Site-side precision method's response, shaped as the platform's contract requires."""
+    message: dict[str, Any] = {
+        "company": company,
+        "currency": currency,
+        "field": {
+            "doctype": "GL Entry",
+            "fieldname": "debit",
+            "fieldtype": "Currency",
+            "options": "Company:company:default_currency",
+            "precision": None,
+        },
+        "global_currency_precision": {"configured": False, "value": None},
+        "global_number_format": "#,###.##",
+        "use_number_format_from_currency": True,
+        "currency_number_format": "",
+        "effective_precision": 2,
+        "effective_number_format": "#,###.##",
+        "smallest_currency_fraction_value": "0.01",
+        "source": "frappe.model.meta.get_field_precision",
+    }
+    message.update(overrides)
+    return message
+
+
 @dataclass
 class FakeErpNextSite:
     """A stateful in-memory ERPNext Site behind an httpx transport."""
@@ -101,13 +126,18 @@ class FakeErpNextSite:
     lose_response_after_submit: bool = False
     read_fails: bool = False
     submit_calls: int = 0
-    #: Currency metadata this Site reports. The adapter resolves precision from it.
-    number_format: str = "#,###.##"
-    smallest_currency_fraction_value: str = "0.01"
-    use_currency_number_format: bool = True
+    #: The Site-side precision method's answer. `precision_overrides` patches the default message;
+    #: `precision_response` replaces it entirely, for malformed-response cases.
+    precision_overrides: dict[str, Any] = field(default_factory=dict)
+    precision_response: dict[str, Any] | None = None
+    precision_status: int = 200
+    precision_requests: list[dict[str, str]] = field(default_factory=list)
     #: A server-side cap on how many rows one page may return, like a Site that limits the page.
     gl_page_cap: int | None = None
     gl_requests: list[dict[str, Any]] = field(default_factory=list)
+    gl_counts: list[int] = field(default_factory=list)
+    gl_count_override: int | None = None
+    gl_count_sequence: list[int] = field(default_factory=list)
     _counter: int = 0
 
     def client(self) -> httpx.Client:
@@ -141,62 +171,45 @@ class FakeErpNextSite:
                 if self._matches(doc, filters)
             ]
             return httpx.Response(200, json={"data": rows})
-        if path == "/api/method/frappe.client.get_count":
-            doctype = request.url.params.get("doctype", "")
+        if path == "/api/method/finance_platform.api.get_company_gl_precision":
+            self.precision_requests.append(dict(request.url.params))
+            if self.precision_status != 200:
+                return httpx.Response(self.precision_status, json={"exc_type": "PermissionError"})
+            if self.precision_response is not None:
+                return httpx.Response(200, json={"message": self.precision_response})
+            message = precision_message(
+                request.url.params.get("company", ""),
+                request.url.params.get("currency", ""),
+            )
+            message.update(self.precision_overrides)
+            return httpx.Response(200, json={"message": message})
+        if path.startswith("/api/v2/doctype/") and path.endswith("/count"):
+            doctype = path[len("/api/v2/doctype/") : -len("/count")]
             filters = json.loads(request.url.params.get("filters", "[]"))
             if doctype != "GL Entry":
                 return httpx.Response(404, json={"exc_type": "NotFound"})
-            voucher = ""
-            for _field_, _op, value in filters:
-                if _field_ == "voucher_no":
-                    voucher = value
-            return httpx.Response(200, json={"message": len(self.gl_entries.get(voucher, []))})
+            count = len(self._matching_gl_rows(filters))
+            if self.gl_count_sequence:
+                count = self.gl_count_sequence.pop(0)
+            elif self.gl_count_override is not None:
+                count = self.gl_count_override
+            self.gl_counts.append(count)
+            return httpx.Response(200, json={"data": count})
         if path == "/api/resource/GL Entry":
             filters = json.loads(request.url.params.get("filters", "[]"))
-            voucher = ""
-            for _field_, _op, value in filters:
-                if _field_ == "voucher_no":
-                    voucher = value
             fields = json.loads(request.url.params.get("fields") or "[]")
             limit = int(request.url.params.get("limit_page_length", 20))
-            start = int(request.url.params.get("limit_start", 0))
+            start_at = int(request.url.params.get("limit_start", 0))
             if self.gl_page_cap is not None:
                 limit = min(limit, self.gl_page_cap)
             self.gl_requests.append(
-                {"voucher": voucher, "fields": fields, "limit": limit, "start": start}
+                {"filters": filters, "fields": fields, "limit": limit, "start": start_at}
             )
-            rows = self.gl_entries.get(voucher, [])
-            page = rows[start : start + limit]
+            page = self._matching_gl_rows(filters)[start_at : start_at + limit]
             if fields:
                 # A real Site returns exactly the columns that were asked for, and nothing else.
                 page = [{name: row.get(name) for name in fields} for row in page]
             return httpx.Response(200, json={"data": page})
-        if path == "/api/resource/System Settings/System Settings":
-            return httpx.Response(
-                200,
-                json={
-                    "data": {
-                        "name": "System Settings",
-                        "use_number_format_from_currency": 1
-                        if self.use_currency_number_format
-                        else 0,
-                    }
-                },
-            )
-        if path.startswith("/api/resource/Currency/"):
-            code = path.rsplit("/", 1)[-1]
-            if code != self.currency:
-                return httpx.Response(404, json={"exc_type": "DoesNotExistError"})
-            return httpx.Response(
-                200,
-                json={
-                    "data": {
-                        "name": code,
-                        "number_format": self.number_format,
-                        "smallest_currency_fraction_value": self.smallest_currency_fraction_value,
-                    }
-                },
-            )
         if path.startswith("/api/v2/document/") and path.endswith("/method/submit"):
             parts = path.split("/")
             name = parts[5] if len(parts) > 5 else ""
@@ -207,6 +220,15 @@ class FakeErpNextSite:
             doc = body.get("doc", {})
             return self._submit(doc.get("name", ""))
         return httpx.Response(404, json={"exc_type": "NotFound", "path": path})
+
+    def _matching_gl_rows(self, filters: list[list[Any]]) -> list[dict[str, Any]]:
+        """Every row that matches all supplied filters, whichever voucher it belongs to."""
+        rows: list[dict[str, Any]] = []
+        for entries in self.gl_entries.values():
+            for row in entries:
+                if self._matches(row, filters):
+                    rows.append(row)
+        return rows
 
     def _submit(self, name: str) -> httpx.Response:
         self.submit_calls += 1

@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from decimal import Decimal
 from typing import Any, Mapping, Sequence
 from urllib.parse import quote
 
@@ -17,12 +16,22 @@ from pydantic import SecretStr
 from finance_platform.domain.finance_processes.ap_invoice import (
     PostingVerification,
     SupplierInvoicePayload,
+    financial_projection_of_document,
+    first_projection_difference,
 )
-from finance_platform.domain.gl import GL_ENTRY_FIELDS
+from finance_platform.domain.gl import (
+    GL_ENTRY_FIELDS,
+    VOUCHER_TYPE,
+    UnsupportedTreatment,
+    expected_gl,
+    verify_gl,
+)
 from finance_platform.domain.precision import (
-    NUMBER_FORMAT_SETTING,
+    PRECISION_METHOD,
     CurrencyPrecision,
+    PrecisionConfiguration,
     PrecisionUnavailable,
+    resolve,
 )
 from finance_platform.integrations.base import (
     HttpAdapter,
@@ -32,8 +41,6 @@ from finance_platform.integrations.base import (
 from finance_platform.logging import get_logger
 
 log = get_logger("finance_platform.integrations.erpnext")
-
-TOLERANCE = Decimal("0.01")
 
 #: How many GL Entry rows are requested per page. Completeness is established by paging until a
 #: short page, so a server-side cap on the page length cannot hide a row behind the first page.
@@ -47,26 +54,12 @@ class GLResultIncomplete(VerificationError):
     """The GL set for a voucher could not be established completely."""
 
 
+class PostingUnverifiable(VerificationError):
+    """A posting cannot be verified against the expected accounting effect."""
+
+
 def _secret(value: SecretStr | str) -> str:
     return value.get_secret_value() if isinstance(value, SecretStr) else value
-
-
-def _dec(value: Any) -> Decimal:
-    if value in (None, ""):
-        return Decimal("0")
-    return Decimal(str(value))
-
-
-_TRUTHY = frozenset({"1", "yes", "true", "y"})
-
-
-def _flag(value: Any) -> bool:
-    """Read a Frappe Check/Select flag. "No" is not set; neither is 0, "" or None."""
-    if value is None or isinstance(value, bool):
-        return bool(value)
-    if isinstance(value, (int, float, Decimal)):
-        return Decimal(str(value)) != 0
-    return str(value).strip().lower() in _TRUTHY
 
 
 def _json(value: Any) -> str:
@@ -184,50 +177,76 @@ class ErpNextClient(HttpAdapter):
     def count_documents(
         self, doctype: str, filters: Sequence[Sequence[Any]]
     ) -> int:
-        """How many rows the Site says match, so a paged read can prove it read them all."""
+        """How many rows the Site says match, so a paged read can prove it read them all.
+
+        This uses the framework's v2 count route, which is the supported one: the v1
+        `frappe.client.get_count` RPC is deprecated and is not used, not even as a fallback.
+        The v2 handler wraps its return value as `{"data": <count>}`.
+        """
+        path = f"/api/v2/doctype/{quote(doctype)}/count"
         response = self.request(
             "GET",
-            "/api/method/frappe.client.get_count",
-            params={"doctype": doctype, "filters": _json(filters)},
+            path,
+            params={"filters": _json(filters)},
             idempotent=True,
             operation=f"count {doctype}",
         )
         body = json_body(response, service=self.service, operation="count_documents")
-        message = body.get("message")
-        if not isinstance(message, int) or isinstance(message, bool) or message < 0:
+        if not isinstance(body, Mapping) or "data" not in body:
             raise GLResultIncomplete(
-                f"the Site did not report a row count for {doctype}, so completeness of a paged "
-                "read cannot be established"
+                f"the Site did not answer the v2 count for {doctype} with a data envelope, so "
+                "completeness of a paged read cannot be established"
             )
-        return message
+        count = body["data"]
+        if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+            raise GLResultIncomplete(
+                f"the Site reported {count!r} as the {doctype} row count, which is not a "
+                "non-negative integer"
+            )
+        return count
 
     def gl_entries(
         self,
         voucher_no: str,
         *,
+        company: str,
+        voucher_type: str = VOUCHER_TYPE,
         page_size: int = GL_PAGE_SIZE,
         max_entries: int = GL_MAX_ENTRIES,
     ) -> list[dict[str, Any]]:
-        """Every GL Entry for one voucher, with every field verification needs.
+        """Every GL Entry for one voucher of one type in one Company, with every field needed.
 
-        A single request cannot establish completeness: the Site may cap the page length, and a row
-        beyond the first page is invisible without asking for the next one. So the row count is read
-        first, the pages are walked in a stable order until that many rows have arrived, duplicates
-        across pages are refused, and a set larger than the contract allows is refused rather than
-        truncated.
+        The three filters are passed explicitly and are identical for the count and for every page,
+        so a row belonging to another voucher type or Company cannot be counted or returned. A
+        single request cannot establish completeness: the count is read first, the pages are walked
+        in a stable order, a probe beyond the counted rows looks for one more, and the count is
+        re-read afterwards. Any inconsistency refuses the set rather than returning part of it.
         """
         if not voucher_no:
             raise GLResultIncomplete("no voucher number was supplied, so no GL set can be read")
-        filters = [["voucher_no", "=", voucher_no]]
-        expected = self.count_documents("GL Entry", filters)
-        if expected > max_entries:
+        if not company:
             raise GLResultIncomplete(
-                f"the Site reports {expected} GL entries for {voucher_no}, beyond the {max_entries} "
+                "no Company was supplied, so the GL set would be read across Companies"
+            )
+        if not voucher_type:
+            raise GLResultIncomplete(
+                "no voucher type was supplied, so the GL set would mix document types"
+            )
+        filters = [
+            ["voucher_no", "=", voucher_no],
+            ["voucher_type", "=", voucher_type],
+            ["company", "=", company],
+        ]
+        initial = self.count_documents("GL Entry", filters)
+        if initial > max_entries:
+            raise GLResultIncomplete(
+                f"the Site reports {initial} GL entries for {voucher_no}, beyond the {max_entries} "
                 "this contract verifies; the platform cannot verify a set it will not read in full"
             )
+
         collected: list[dict[str, Any]] = []
         seen: set[str] = set()
-        while len(collected) < expected:
+        while len(collected) < initial:
             page = self.find_documents(
                 "GL Entry",
                 filters,
@@ -238,7 +257,7 @@ class ErpNextClient(HttpAdapter):
             )
             if not page:
                 raise GLResultIncomplete(
-                    f"the Site reported {expected} GL entries for {voucher_no} but returned "
+                    f"the Site reported {initial} GL entries for {voucher_no} but returned "
                     f"{len(collected)}; the result is incomplete"
                 )
             for row in page:
@@ -261,47 +280,66 @@ class ErpNextClient(HttpAdapter):
                     )
                 seen.add(name)
                 collected.append(row)
-        if len(collected) != expected:
+        if len(collected) != initial:
             raise GLResultIncomplete(
-                f"the Site reported {expected} GL entries for {voucher_no} and {len(collected)} were "
+                f"the Site reported {initial} GL entries for {voucher_no} and {len(collected)} were "
                 "read; the result is incomplete"
+            )
+
+        # A count that is too low would stop the walk early, so look for one more row past the
+        # counted range before trusting the set.
+        beyond = self.find_documents(
+            "GL Entry",
+            filters,
+            fields=["name"],
+            limit=1,
+            limit_start=initial,
+            order_by="name asc",
+        )
+        if beyond:
+            raise GLResultIncomplete(
+                f"the Site reported {initial} GL entries for {voucher_no} but a further row exists "
+                f"beyond that range ({beyond[0].get('name')}); the count cannot be trusted"
+            )
+        final = self.count_documents("GL Entry", filters)
+        if final != initial:
+            raise GLResultIncomplete(
+                f"the GL row count for {voucher_no} changed from {initial} to {final} while it was "
+                "being read; the set is not stable"
             )
         return collected
 
-    def currency_precision(self, currency: str) -> CurrencyPrecision:
-        """The Company's monetary precision, read from the Site that stores the amounts.
+    def currency_precision(self, *, company: str, currency: str) -> CurrencyPrecision:
+        """The Company's monetary precision, from the Site's restricted precision method.
 
-        The pinned framework resolves a Currency field's precision from the Currency's own number
-        format, and only when the Site is configured to use it. Neither fact is assumed here: the
-        setting is read, the format is mapped through the framework's own table, and anything the
-        platform cannot establish is refused.
+        Standard Frappe REST cannot supply this: `DefaultValue` is a child table with no standalone
+        read permission and `System Settings` is readable only by System Manager. The configuration
+        therefore comes from a narrowly scoped Site-side method, and the platform re-derives the
+        precision from the reported inputs and rejects any disagreement with what the Site resolved.
+        There is no fallback to reading `System Settings` or `DefaultValue` directly.
         """
         code = (currency or "").strip().upper()
-        if not code:
+        if not company or not code:
             raise PrecisionUnavailable(
-                "the Company has no default currency configured, so its precision is unknown"
+                "the Company and its default currency are both required to resolve precision"
             )
-        settings = self.get_document("System Settings", "System Settings")
-        if not _flag(settings.get(NUMBER_FORMAT_SETTING)):
-            raise PrecisionUnavailable(
-                f"this Site does not use the Currency number format ({NUMBER_FORMAT_SETTING} is "
-                "off), so the precision ERPNext stored the amounts at cannot be established here"
-            )
-        document = self.get_document("Currency", code)
-        number_format = str(document.get("number_format") or "")
-        precision = CurrencyPrecision.from_number_format(
-            code,
-            number_format,
-            source=f"erpnext:Currency/{code}.number_format",
+        response = self.request(
+            "GET",
+            f"/api/method/{PRECISION_METHOD}",
+            params={"company": company, "currency": code},
+            idempotent=True,
+            operation="read GL precision configuration",
         )
-        smallest = document.get("smallest_currency_fraction_value")
-        if smallest not in (None, "") and _dec(smallest) != precision.minor_unit:
+        body = json_body(response, service=self.service, operation="currency_precision")
+        if not isinstance(body, Mapping) or "message" not in body:
             raise PrecisionUnavailable(
-                f"Currency/{code} declares smallest_currency_fraction_value {smallest} but its "
-                f"number format {number_format} resolves to {precision.minor_unit}; the platform "
-                "will not guess which one ERPNext used"
+                "the precision endpoint did not return a message envelope, so the configuration "
+                "cannot be read"
             )
-        return precision
+        config = PrecisionConfiguration.from_site_response(
+            body["message"], company=company, currency=code
+        )
+        return resolve(config)
 
     # -- idempotent draft creation ---------------------------------------
     def ensure_draft(
@@ -330,9 +368,30 @@ class ErpNextClient(HttpAdapter):
         self,
         doctype: str,
         name: str,
-        expected: SupplierInvoicePayload,
+        *,
+        financial: Mapping[str, Any],
+        precision: CurrencyPrecision,
+        company: str,
+        voucher_type: str = VOUCHER_TYPE,
     ) -> PostingVerification:
-        """Confirm the accounting effect, not just the response."""
+        """Confirm the expected accounting effect, not just the response.
+
+        This is the only successful verification path. It compares the document against the approved
+        financial content and the GL entries against the postings that content implies, using the
+        Company's resolved precision and the exact voucher number, voucher type and Company. There is
+        no balance-only success here: a balanced journal allocated to the wrong account, party or
+        dimension fails, and a caller that cannot supply the approved content and the precision gets
+        a refusal rather than a weaker check.
+        """
+        if not financial:
+            raise PostingUnverifiable(
+                "no approved financial content was supplied, so the expected accounting effect "
+                "cannot be derived"
+            )
+        if not company:
+            raise PostingUnverifiable(
+                "no Company was supplied, so the GL entries cannot be attributed"
+            )
         document = self.get_document(doctype, name)
         docstatus = int(document.get("docstatus", 0))
         if docstatus != 1:
@@ -345,74 +404,68 @@ class ErpNextClient(HttpAdapter):
                 detail="document is not submitted",
             )
 
-        mismatches: list[str] = []
-        if _dec(document.get("grand_total")) != _dec(expected.grand_total):
-            mismatches.append(
-                f"grand_total {document.get('grand_total')} != {expected.grand_total}"
-            )
-        if str(document.get("currency", "")).upper() != expected.currency.upper():
-            mismatches.append(f"currency {document.get('currency')} != {expected.currency}")
-        if str(document.get("supplier", "")) != expected.supplier_ref:
-            mismatches.append(
-                f"supplier {document.get('supplier')} != {expected.supplier_ref}"
-            )
-        if mismatches:
+        difference = first_projection_difference(
+            financial, financial_projection_of_document(document)
+        )
+        if difference:
             return PostingVerification(
                 verified=False,
                 doctype=doctype,
                 document_name=name,
                 docstatus=docstatus,
                 gl_entry_count=0,
-                detail="; ".join(mismatches),
+                detail=f"the document does not reproduce the approved content: {difference}",
             )
 
-        entries = self.gl_entries(name)
-        cancelled = [row for row in entries if _flag(row.get("is_cancelled"))]
-        if cancelled:
-            return PostingVerification(
-                verified=False,
-                doctype=doctype,
-                document_name=name,
-                docstatus=docstatus,
-                gl_entry_count=len(entries),
-                detail=(
-                    f"{len(cancelled)} cancelled GL entries reference a submitted document, which "
-                    "is an integrity anomaly"
-                ),
-            )
-        debit = sum((_dec(row.get("debit")) for row in entries), Decimal("0"))
-        credit = sum((_dec(row.get("credit")) for row in entries), Decimal("0"))
-        if not entries:
+        try:
+            expected = expected_gl(financial, precision=precision)
+        except UnsupportedTreatment as exc:
             return PostingVerification(
                 verified=False,
                 doctype=doctype,
                 document_name=name,
                 docstatus=docstatus,
                 gl_entry_count=0,
-                detail="no GL entries reference this document",
+                detail=f"the approved document implies postings this platform cannot reconcile: {exc}",
             )
-        if abs(debit - credit) > TOLERANCE:
-            return PostingVerification(
-                verified=False,
-                doctype=doctype,
-                document_name=name,
-                docstatus=docstatus,
-                gl_entry_count=len(entries),
-                detail=f"GL entries do not balance: debit {debit}, credit {credit}",
-            )
+
+        entries = self.gl_entries(name, company=company, voucher_type=voucher_type)
+        result = verify_gl(
+            entries,
+            expected,
+            company=company,
+            voucher_no=name,
+            precision=precision,
+            voucher_type=voucher_type,
+        )
         return PostingVerification(
-            verified=True,
+            verified=result.verified,
             doctype=doctype,
             document_name=name,
             docstatus=docstatus,
-            gl_entry_count=len(entries),
-            detail=f"submitted with {len(entries)} balanced GL entries",
+            gl_entry_count=result.actual_count,
+            detail=result.detail,
+            reasons=result.reasons,
         )
 
     def require_posted(
-        self, doctype: str, name: str, expected: SupplierInvoicePayload
+        self,
+        doctype: str,
+        name: str,
+        *,
+        financial: Mapping[str, Any],
+        precision: CurrencyPrecision,
+        company: str,
+        voucher_type: str = VOUCHER_TYPE,
     ) -> PostingVerification:
-        verification = self.verify_posted(doctype, name, expected)
+        verification = self.verify_posted(
+            doctype,
+            name,
+            financial=financial,
+            precision=precision,
+            company=company,
+            voucher_type=voucher_type,
+        )
         if not verification.verified:
             raise VerificationError(verification.detail)
         return verification
