@@ -110,9 +110,15 @@ configuration string. A deployed worker must resolve each customer Site, endpoin
 Company from the durable registry; the complete-match readiness check must use that exact client.
 Local and CI compositions may use an in-memory registry, and it is named as a development convenience.
 
-No durable registry exists in this repository yet (Gate A19). The `ClientRegistry` protocol is the
-extension point, and the service account's bindings are re-read from it on every privileged call, so a
-newly provisioned customer becomes available without a restart once a durable implementation exists.
+A durable registry now exists (Gate A19, `storage/sql_registry.py`) and is what a deployed worker
+composes. That is the registry's existence, not a verified deployment topology. It is SQLite only:
+one database file, shared only by the processes that open that same file, with no PostgreSQL adapter
+and no row-level security (issues #14 and #15). What is verified is one process against one file. Two
+workers with their own files share no state, and workers sharing one file across containers or
+machines would need a filesystem with working POSIX locking, which nothing here has tested; this
+repository does not claim that shape works. The service account's bindings are re-read from the
+registry on every privileged call, so a newly provisioned customer becomes available without a
+restart.
 
 ## What a deployment still has to verify by hand
 

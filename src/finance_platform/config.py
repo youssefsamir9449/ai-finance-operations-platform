@@ -297,6 +297,9 @@ class Settings(BaseSettings):
     #: Where the durable approval records live. Required outside local development: without it an
     #: approval cannot be recorded, and a submission cannot be authorized.
     approvals_db_path: str | None = None
+    #: Where the durable customer registry lives. Required outside local development: without it the
+    #: worker has no customer bindings and would authorize nothing.
+    registry_db_path: str | None = None
 
     agency_frappe: AgencyFrappeSettings = Field(default_factory=AgencyFrappeSettings)
     euron: EuronSettings = Field(default_factory=EuronSettings)
@@ -383,6 +386,11 @@ class Settings(BaseSettings):
                 problems.append(
                     "no durable approval store is configured: a financial approval could not be "
                     "recorded and a submission could not be authorized"
+                )
+            if not self.registry_db_path:
+                problems.append(
+                    "no durable customer registry is configured: the worker would run with no "
+                    "customer bindings and could authorize nothing"
                 )
 
         report = self.readiness()

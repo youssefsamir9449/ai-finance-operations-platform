@@ -120,7 +120,14 @@ class ClientRegistry(Protocol):
 
 
 class InMemoryClientRegistry:
-    """Local and test registry. Production reads the same shape from Postgres under RLS."""
+    """Local and test registry. Production reads the same shape from the durable one.
+
+    It is process-local and empty on restart, which is why it says `durable = False`: a deployment that
+    composed it would have no bindings after a restart and would authorize nothing, and the worker
+    refuses to compose it outside local development and CI.
+    """
+
+    durable = False
 
     def __init__(self, records: tuple[CustomerRecord, ...] = ()) -> None:
         self._records = {record.customer_id: record for record in records}
