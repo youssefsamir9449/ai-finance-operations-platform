@@ -62,7 +62,6 @@ from finance_platform.integrations.base import (
     json_body,
 )
 from finance_platform.integrations.erpnext.completeness import (
-    DEFAULT_PAGE_SIZE,
     ResultIncomplete,
     read_complete,
 )
@@ -342,7 +341,7 @@ class _AgencySiteClient(FrappeClient):
             raise AgencyRequestRefused("complete agency read", "the Site-side complete read is POST-only")
         if not isinstance(json, Mapping):
             raise AgencyRequestRefused("complete agency read", "the Site-side read takes one object")
-        allowed = {"doctype", "filters", "fields", "company", "max_rows", "page_size"}
+        allowed = {"doctype", "filters", "fields", "company"}
         unknown = set(json) - allowed
         if unknown or set(json) != allowed:
             raise AgencyRequestRefused(
@@ -384,30 +383,19 @@ class _AgencySiteClient(FrappeClient):
                 )
             company = None
 
-        max_rows = json.get("max_rows")
-        page_size = json.get("page_size")
-        if isinstance(max_rows, bool) or max_rows != AGENCY_LIST_MAX_ROWS:
-            raise AgencyRequestRefused(
-                "complete agency read", f"the maximum is fixed at {AGENCY_LIST_MAX_ROWS} rows"
-            )
-        if isinstance(page_size, bool) or not isinstance(page_size, int) or not 1 <= page_size <= 100:
-            raise AgencyRequestRefused("complete agency read", "page_size must be between 1 and 100")
-
         self._authorize(self.READ_OPERATION)
         payload = {
             "doctype": doctype,
             "filters": filters,
             "fields": fields,
             "company": company,
-            "max_rows": AGENCY_LIST_MAX_ROWS,
-            "page_size": page_size,
         }
         try:
             response = super().request("POST", path, json=payload, **kw)
         except NotFoundError as exc:
             raise AgencyRequestRefused(
                 "complete agency read",
-                "the Site does not have the required snapshot-consistent complete-read endpoint "
+                "the Site does not have the required single-query complete-read endpoint "
                 f"({AGENCY_COMPLETE_READ_METHOD}); no multi-request fallback was attempted",
             ) from exc
 
@@ -421,9 +409,11 @@ class _AgencySiteClient(FrappeClient):
             raise MalformedResponse(
                 self.service, "complete agency read", "the Site answered for a different Company"
             )
-        if message.get("snapshot") != "mariadb-innodb-repeatable-read":
+        if message.get("read_consistency") != "single-permission-aware-query":
             raise MalformedResponse(
-                self.service, "complete agency read", "the Site did not attest to the required snapshot"
+                self.service,
+                "complete agency read",
+                "the Site did not attest to one permission-aware list evaluation",
             )
         rows = message.get("rows")
         if not isinstance(rows, list):
@@ -449,11 +439,9 @@ class _AgencySiteClient(FrappeClient):
         filters,
         *,
         fields,
-        max_rows: int,
-        page_size: int,
         operation: str,
     ) -> list[dict[str, Any]]:
-        """One named Site-side request returns the entire matching set or refuses it."""
+        """One named Site-side request returns the complete bounded set or refuses it."""
         return self.request(
             "POST",
             AGENCY_COMPLETE_READ_PATH,
@@ -462,8 +450,6 @@ class _AgencySiteClient(FrappeClient):
                 "filters": list(filters),
                 "fields": list(fields),
                 "company": self.company if doctype in self.COMPANY_SCOPED_DOCTYPES else None,
-                "max_rows": max_rows,
-                "page_size": page_size,
             },
             idempotent=False,
             operation=operation,
@@ -724,16 +710,12 @@ class AgencySiteTransport:
         filters,
         *,
         fields,
-        max_rows: int,
-        page_size: int,
         operation: str,
     ) -> list[dict[str, Any]]:
         return self.__site.complete_documents(
             doctype,
             filters,
             fields=fields,
-            max_rows=max_rows,
-            page_size=page_size,
             operation=operation,
         )
 
@@ -908,8 +890,6 @@ class AgencyErpNext:
             filters=[[AGENCY_OPERATION_KEY_FIELD, "=", key]],
             fields=["name"],
             operation=f"find {doctype} by operation key",
-            max_rows=AGENCY_LIST_MAX_ROWS,
-            page_size=DEFAULT_PAGE_SIZE,
         )
         if not rows:
             return None
@@ -1306,10 +1286,10 @@ class AgencyErpNext:
     ) -> list[dict[str, Any]]:
         """Every matching agency row, or a refusal. Never part of the set.
 
-        `read_complete` delegates to one named Site-side POST endpoint. The Site validates the
-        request and reads all permission-aware pages inside one verified MariaDB Repeatable Read
-        transaction. The transport supplies its Company filter for Company-scoped DocTypes; it never
-        constructs a complete set from separate count and page requests.
+        `read_complete` delegates to one named Site-side POST endpoint. The Site evaluates Frappe's
+        permission-aware list query once, bounded to 501 rows, and refuses overflow. The transport
+        supplies its Company filter for Company-scoped DocTypes; it never constructs a complete set
+        from separate count/page requests or re-evaluates permissions across pages.
         """
         self._authorize(AGENCY_READ_OPERATION)
         resolved = list(fields or ("name",))
@@ -1322,8 +1302,6 @@ class AgencyErpNext:
             filters=list(filters),
             fields=resolved,
             operation=f"list {doctype}",
-            max_rows=AGENCY_LIST_MAX_ROWS,
-            page_size=DEFAULT_PAGE_SIZE,
         )
 
     # -- readiness -------------------------------------------------------
@@ -1359,8 +1337,6 @@ class AgencyErpNext:
             filters=list(filters),
             fields=["name", "company"] if company else ["name"],
             operation=f"find {doctype}",
-            max_rows=AGENCY_LIST_MAX_ROWS,
-            page_size=DEFAULT_PAGE_SIZE,
         )
         if not rows:
             return None
