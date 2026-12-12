@@ -1,0 +1,94 @@
+{
+  "schema_version": 1,
+  "scope": "agency-site-only",
+  "bench": {
+    "python": "3.14",
+    "python_requirement": ">=3.14,<3.15",
+    "frappe": {
+      "repository": "https://github.com/frappe/frappe.git",
+      "ref": "version-16",
+      "sha": "314dec450f578db4f4cd1987b152563648b32010",
+      "version": "16.65.0",
+      "license": "MIT"
+    }
+  },
+  "apps": [
+    {
+      "name": "erpnext",
+      "repository": "https://github.com/frappe/erpnext.git",
+      "ref": "version-16",
+      "sha": "316a03a7b660b672b40f23c75c920128a924669e",
+      "version": "16.63.0",
+      "frappe_dependency": ">=16.60.0,<17.0.0",
+      "python_requirement": ">=3.14",
+      "license": "GPL-3.0"
+    },
+    {
+      "name": "crm",
+      "repository": "https://github.com/frappe/crm.git",
+      "ref": "v16.8.0",
+      "sha": "b625726a5a02a1610c8e4d79ddc907a5a7220638",
+      "version": "16.8.0",
+      "frappe_dependency": ">=16.0.0,<17.0.0",
+      "python_requirement": ">=3.10",
+      "license": "AGPL-3.0"
+    }
+  ],
+  "customer_sites": {
+    "version_policy": "independent",
+    "enforced_agency_pins": false,
+    "site_extension_supported_frappe": ">=15.0.0,<17.0.0",
+    "site_extension_supported_erpnext": ">=15.0.0,<17.0.0",
+    "support_source": "site_extension/pyproject.toml"
+  },
+  "adapter_contracts": {
+    "frappe_api": {
+      "resource_api": "v1",
+      "submit_api": "v2",
+      "doctype_count_api": "v2"
+    },
+    "crm_required_doctypes": [
+      "CRM Organization",
+      "CRM Lead",
+      "CRM Deal",
+      "Contact",
+      "CRM Lead Status",
+      "CRM Deal Status"
+    ],
+    "erpnext_gl_entry_fields": [
+      "posting_date",
+      "transaction_date",
+      "account",
+      "party_type",
+      "party",
+      "cost_center",
+      "debit",
+      "credit",
+      "account_currency",
+      "debit_in_account_currency",
+      "credit_in_account_currency",
+      "against",
+      "against_voucher_type",
+      "against_voucher",
+      "voucher_type",
+      "voucher_no",
+      "voucher_detail_no",
+      "project",
+      "is_opening",
+      "is_advance",
+      "fiscal_year",
+      "company",
+      "finance_book",
+      "due_date",
+      "is_cancelled",
+      "transaction_currency",
+      "transaction_exchange_rate",
+      "debit_in_transaction_currency",
+      "credit_in_transaction_currency",
+      "voucher_subtype",
+      "debit_in_reporting_currency",
+      "credit_in_reporting_currency",
+      "reporting_currency_exchange_rate"
+    ]
+  }
+}

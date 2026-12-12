@@ -1,7 +1,8 @@
 # ERPNext integration contract
 
-Upstream: `frappe/erpnext`, reviewed at commit `58f9eef4af9a05a9a37e20d095716f0da49e7edf`
-(default branch `develop`), licence GPL-3.0. Consumed over its HTTP API. No source code copied.
+Upstream: `frappe/erpnext`, pinned for the Agency Site at commit
+`316a03a7b660b672b40f23c75c920128a924669e` (`version-16`, ERPNext `16.63.0`), licence GPL-3.0.
+Consumed over its HTTP API. No source code copied.
 
 The HTTP API itself belongs to the **Frappe framework**, a separate project. Its surface is
 reviewed and pinned in the next section, because the submit path this adapter uses is defined there,
@@ -76,10 +77,11 @@ was **not** verified against a running Site in this bootstrap, because no Site e
 | Fact | Value |
 | --- | --- |
 | Repository | `frappe/frappe` |
-| Pinned commit | `fcf94125c523f1eecbd84f5fa4d59233a096b2b9` (tip of `develop` on 2026-12-11) |
-| Version at that commit | `17.0.0-dev` (`frappe/__init__.py`) |
+| Pinned commit | `314dec450f578db4f4cd1987b152563648b32010` (Agency Site pin on `version-16`, reviewed 2026-12-12) |
+| Version at that commit | `16.65.0` (`frappe/__init__.py`) |
 | Licence | MIT (`LICENSE`) |
-| Compatibility with the pinned ERPNext | ERPNext's `pyproject.toml` declares `[tool.bench.frappe-dependencies] frappe = ">=17.0.0-dev,<18.0.0"`, which is the 17 development line this commit is on |
+| Python requirement | `>=3.14,<3.15` |
+| Compatibility with the pinned ERPNext | ERPNext `16.63.0` declares Frappe `>=16.60.0,<17.0.0`, satisfied by `16.65.0` |
 
 ### Two API versions exist at the same time
 
@@ -91,21 +93,16 @@ was **not** verified against a running Site in this bootstrap, because no Site e
 | Update | `PUT /api/resource/<DocType>/<name>` | `PUT /api/v2/document/<DocType>/<name>` |
 | Run a document method (submit, cancel) | `POST /api/method/frappe.client.submit` | `POST /api/v2/document/<DocType>/<name>/method/<method>` (`frappe/api/v2.py::execute_doc_method`) |
 | Authentication | `Authorization: token <api_key>:<api_secret>` (or a session cookie) | same |
-| Permissions | the calling user's role permissions and document-level rules | same, plus `doc.check_permission(...)` before the method runs (`frappe/api/v2.py:453`) |
+| Permissions | the calling user's role permissions and document-level rules | same, plus `doc.check_permission(...)` before the method runs (`frappe/api/v2.py::execute_doc_method`) |
 | Error shape | HTTP status with a JSON body carrying `exc_type`, `exception`, and `_server_messages` for validation failures | same family |
 
-### `frappe.client.submit` is deprecated
+### Submit path on the Frappe 16 baseline
 
-At the pinned commit, `frappe/client.py:392` defines `submit(doc)` and calls:
-
-```
-deprecation_warning("2026-12-03", "v18",
-    "frappe.client.submit is deprecated, use POST /api/v2/document/<doctype>/<name>/method/submit.")
-```
-
-So the RPC still works today and is scheduled for removal in v18. Pinning a new integration on it
-would be pinning on a deprecated call. The adapter therefore uses the **v2 document method by
-default** and keeps the v1 RPC only as an explicit compatibility path.
+The pinned Frappe 16 source still exposes `frappe.client.submit(doc)` through the v1 RPC and does
+not carry the deprecation warning added on a later development line. The platform nevertheless
+uses the **v2 document method by default** for ERPNext submission, while retaining the v1 RPC as an
+explicit compatibility path for customer Sites whose configured adapter version is `v1`. The API
+version is a Site-level adapter setting, not a global customer-site upgrade requirement.
 
 ## Contract implemented by this platform
 
@@ -620,7 +617,7 @@ needs the Site to carry the platform's key, which stock ERPNext does not do:
 
 Four states, kept apart on purpose. Nothing below claims live verification.
 
-**Confirmed against the pinned upstream source** (`frappe@fcf9412`, `erpnext@58f9eef`):
+**Confirmed against the pinned upstream source** (`frappe@314dec4`, `erpnext@316a03a`):
 
 - the GL Entry field list, `debit`/`credit` as Currency fields on `Company:company:default_currency`
   with no explicit `precision`;

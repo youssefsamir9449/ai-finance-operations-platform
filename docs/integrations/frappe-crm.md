@@ -1,8 +1,8 @@
 # Frappe CRM integration contract
 
-Upstream: `frappe/crm`, pinned at commit `804e87c532a2ca28d85d0345cdf3f6ff415f9ffc`, licence AGPL-3.0
-(`license.txt` at the pin). Consumed over the Frappe HTTP API, deployed unmodified, and never linked
-into this repository.
+Upstream: `frappe/crm`, pinned for the Agency Site at tag `v16.8.0`, commit
+`b625726a5a02a1610c8e4d79ddc907a5a7220638` (CRM `16.8.0`), licence AGPL-3.0 (`license.txt` at the
+pin). Consumed over the Frappe HTTP API, deployed unmodified, and never linked into this repository.
 
 ## Role in the platform
 
@@ -56,14 +56,14 @@ product page, and nothing was exercised against a running Site.
 | `CRM Deal` is autonamed by `naming_series`; `status` is required; `organization`, `lead`, `contact`, `deal_owner`, `expected_deal_value`, `expected_closure_date`, `currency` exist | `crm/fcrm/doctype/crm_deal/crm_deal.json` |
 | `CRM Organization` is autonamed by its `organization_name` field | `crm/fcrm/doctype/crm_organization/crm_organization.json` |
 | `CRM Contacts` is a child table (`istable: 1`); contact records are the framework's `Contact` DocType, which the app extends | `crm/fcrm/doctype/crm_contacts/crm_contacts.json`, `crm/api/contact.py` |
-| The app declares `frappe >=16.63.0,<=17.0.0-dev` and no hard ERPNext dependency | `pyproject.toml` (`[tool.bench.frappe-dependencies]`) |
+| The app declares `frappe >=16.0.0,<17.0.0` and no hard ERPNext dependency | `pyproject.toml` (`[tool.bench.frappe-dependencies]`) |
 | The app integrates with ERPNext rather than merely tolerating it: `crm/integrations/erpnext/*`, doc events on `Quotation` and `Sales Order`, CRM-to-document prefill scripts, and `ERPNext CRM Settings.create_customer_in_erpnext` | `crm/hooks.py`, `crm/fcrm/doctype/erpnext_crm_settings/` |
 | Authentication is the framework's API key/secret pair (`Authorization: token <key>:<secret>`) | the framework's REST layer, used identically by the ERPNext adapter |
 
-The Frappe pin (`fcf94125c523f1eecbd84f5fa4d59233a096b2b9`) is `17.0.0-dev`, which satisfies both the
-CRM app's declared ceiling and ERPNext's declared floor. That is a compatibility statement about the
-pinned source and its declared constraints, not a claim that a Site with all three apps installed
-has been exercised.
+The Agency Site Frappe pin (`314dec450f578db4f4cd1987b152563648b32010`) reports `16.65.0`.
+It satisfies CRM's `>=16.0.0,<17.0.0` and ERPNext's `>=16.60.0,<17.0.0` declared ranges.
+This is source-level compatibility only, not a claim that a Site with all three apps installed has
+been exercised.
 
 ## Authentication and authorization
 

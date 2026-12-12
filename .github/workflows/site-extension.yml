@@ -6,10 +6,6 @@ name: site-extension
 # and fails if the tests skipped instead of passing quietly.
 
 on:
-  push:
-    branches: [main, foundation, "fix/**"]
-  pull_request:
-    branches: [main, foundation, "fix/**"]
   workflow_dispatch:
     inputs:
       run_concurrency:

@@ -8,7 +8,7 @@ record, **Euron Open AgentOS** for agent execution, **Frappe Press** for Site in
 **Temporal** as the single finance process engine, **Docling** for document extraction, **OpenBao**
 for secrets, S3-compatible object storage, and OpenTelemetry for instrumentation.
 
-The agency stack is native Frappe ([ADR-0015](docs/architecture/architecture-decisions/ADR-0015-retire-fuorix-adopt-native-frappe-stack.md)):
+The agency stack is native Frappe ([ADR-0015](docs/architecture/architecture-decisions/ADR-0015-retire-fuorix-adopt-native-frappe-stack.md), with the Agency Site version baseline in [ADR-0016](docs/architecture/architecture-decisions/ADR-0016-agency-site-frappe-16-baseline.md)):
 CRM and the agency's ERPNext run on one agency Site, separate from every customer Site.
 
 The platform does not rebuild any of them. It decides who may act, in which customer's environment,
@@ -137,6 +137,7 @@ are read from OpenBao at runtime and held as `SecretStr` for the lifetime of a c
 ## Status and provenance
 
 - Source systems reviewed and pinned at exact commits: [docs/reuse/source-inventory.md](docs/reuse/source-inventory.md).
+- Agency Site exact app SHAs and reproducible Bench bootstrap: [deploy/agency-site/README.md](deploy/agency-site/README.md) and [apps.lock.json](deploy/agency-site/apps.lock.json). Customer Sites retain independent version pins.
 - Licence analysis, including why GPL/AGPL systems are consumed over their APIs rather than copied:
   [docs/reuse/license-register.md](docs/reuse/license-register.md).
 - No third-party source code is included in this repository. See [LICENSE](LICENSE).

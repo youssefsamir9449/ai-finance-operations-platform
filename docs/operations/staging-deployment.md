@@ -3,6 +3,8 @@
 `python -m finance_platform.staging` verifies and converges a Frappe 15 staging Site. It does not install
 Python packages onto a Bench, create a financial posting, or substitute local fixtures for Site evidence.
 
+This is the existing **Frappe 15 staging** verification kit, not the Agency Site version definition. The Agency Site runs the separately pinned Frappe 16 stack in [deploy/agency-site/apps.lock.json](../../deploy/agency-site/apps.lock.json). Customer Sites remain independently versioned; the customer extension continues to declare its own supported Frappe/ERPNext range in [site_extension/pyproject.toml](../../site_extension/pyproject.toml).
+
 This repository currently has no configured live Frappe Site. A CI pass or a unit test against a test
 double is not proof that the extension is installed or that a real Site satisfies a gate.
 

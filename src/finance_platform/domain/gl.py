@@ -6,8 +6,8 @@ approved snapshot implies and compares them against the entries ERPNext actually
 
 The rules are taken from the pinned source, not from memory:
 
-    erpnext@58f9eef4af9a05a9a37e20d095716f0da49e7edf
-    erpnext/accounts/doctype/purchase_invoice/services/gl_composer.py
+    erpnext@316a03a7b660b672b40f23c75c920128a924669e
+    erpnext/accounts/doctype/purchase_invoice/purchase_invoice.py
       make_supplier_gl_entry  -> credit `credit_to`, party_type "Supplier", party = supplier,
                                  base grand total, project = document project
       make_item_gl_entries    -> debit each item's expense account for its base net amount,
@@ -42,15 +42,15 @@ from typing import Any, Mapping, cast
 from finance_platform.domain.precision import CurrencyPrecision
 
 SOURCE = (
-    "erpnext@58f9eef4af9a05a9a37e20d095716f0da49e7edf:"
-    "erpnext/accounts/doctype/purchase_invoice/services/gl_composer.py"
+    "erpnext@316a03a7b660b672b40f23c75c920128a924669e:"
+    "erpnext/accounts/doctype/purchase_invoice/purchase_invoice.py"
 )
 CANCELLATION_SOURCE = (
-    "erpnext@58f9eef4af9a05a9a37e20d095716f0da49e7edf:"
+    "erpnext@316a03a7b660b672b40f23c75c920128a924669e:"
     "erpnext/accounts/general_ledger.py::make_reverse_gl_entries"
 )
 PRECISION_SOURCE = (
-    "frappe@fcf94125c523f1eecbd84f5fa4d59233a096b2b9:frappe/model/meta.py::get_field_precision"
+    "frappe@314dec450f578db4f4cd1987b152563648b32010:frappe/model/meta.py::get_field_precision"
 )
 
 VOUCHER_TYPE = "Purchase Invoice"
