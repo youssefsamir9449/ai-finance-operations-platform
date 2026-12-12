@@ -120,6 +120,18 @@ def _synchronize_at_reservation_insert(frappe, barrier: threading.Barrier, evide
     return restore
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _reset_concurrency_evidence():
+    """Do not let a prior local or self-hosted run contaminate this run's evidence."""
+    report = os.environ.get("FINPLAT_CONCURRENCY_EVIDENCE", "concurrency-evidence.json")
+    try:
+        if os.path.exists(report):
+            os.remove(report)
+    except OSError as exc:
+        pytest.fail(f"could not reset concurrency evidence file {report}: {exc}")
+    yield
+
+
 @pytest.fixture()
 def bench():
     """A connected Site, with the app installed and the integration principal configured."""
