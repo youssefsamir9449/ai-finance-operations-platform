@@ -417,12 +417,18 @@ def _complete_gl(
                 raise SiteUnavailable("a returned GL row belongs to a different voucher")
             if not isinstance(row.get("account"), str) or not row["account"].strip():
                 raise SiteUnavailable("a returned GL row has no usable account")
-            if row.get("is_cancelled") not in (0, False):
+            if not _flag_is(row.get("is_cancelled"), 0):
                 raise SiteUnavailable("a returned GL row is cancelled or has malformed cancellation state")
             for amount_field in ("debit", "credit"):
                 value = row.get(amount_field)
                 if isinstance(value, bool) or not isinstance(value, (int, float, str)):
                     raise SiteUnavailable(f"a returned GL row has malformed {amount_field}")
+                try:
+                    amount = Decimal(str(value))
+                except (InvalidOperation, ValueError):
+                    raise SiteUnavailable(f"a returned GL row has malformed {amount_field}") from None
+                if not amount.is_finite():
+                    raise SiteUnavailable(f"a returned GL row has non-finite {amount_field}")
         rows.extend(dict(row) for row in page)
 
     beyond = operator.read(
