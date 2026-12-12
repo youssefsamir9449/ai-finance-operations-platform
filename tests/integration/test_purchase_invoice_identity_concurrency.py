@@ -374,7 +374,7 @@ def _record_concurrency_evidence(
                 "message": str(result),
             }
         if isinstance(result, str):
-            return {"kind": "native_document", "purchase_invoice": result}
+            return {"kind": "string_result", "value": result}
         return {"kind": "unknown", "value": str(result)}
 
     primary = workers[0] if workers else {}
@@ -530,6 +530,7 @@ def test_a_reservation_does_not_survive_a_rolled_back_transaction(bench):
         frappe.set_user(INTEGRATION_USER)
         # Reserve, then roll the whole transaction back before the invoice is written.
         identity.claim(company=COMPANY, bill_no=bill_no, supplier=SUPPLIER, purchase_invoice="PI-NEVER")
+        rollback_evidence = _database_evidence(frappe)
         frappe.db.rollback()
         _destroy()
 
@@ -537,7 +538,7 @@ def test_a_reservation_does_not_survive_a_rolled_back_transaction(bench):
         assert invoices == []
         assert reservations == []
         _record_concurrency_evidence(
-            "explicit_transaction_rollback", bill_no, ["claim rolled back"], [_database_evidence(frappe)],
+            "explicit_transaction_rollback", bill_no, ["claim rolled back"], [rollback_evidence],
             invoices, reservations, note="The reservation and invoice are both absent from a separate connection.",
         )
 
