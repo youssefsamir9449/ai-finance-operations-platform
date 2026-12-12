@@ -8,7 +8,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from finance_platform.staging.config import StagingConfig
-from finance_platform.staging.site import SiteOperator, is_authenticated_live_site
+from finance_platform.staging.site import (
+    HttpSiteOperator,
+    SiteOperator,
+    is_authenticated_live_site,
+)
 from finance_platform.staging.verify import GateResult
 
 
@@ -42,14 +46,18 @@ def build(
     """Derive origin; callers cannot label a double or an offline run as a Site."""
     if operator is None:
         origin = "no-site"
-    elif is_authenticated_live_site(
-        operator,
-        site_url=config.site_url,
-        frappe_major=config.frappe_major,
-        extension=config.extension.name,
-        extension_version=config.extension.version,
-    ):
-        origin = "site"
+    elif type(operator) is HttpSiteOperator and operator._client is None:
+        origin = (
+            "site"
+            if is_authenticated_live_site(
+                operator,
+                site_url=config.site_url,
+                frappe_major=config.frappe_major,
+                extension=config.extension.name,
+                extension_version=config.extension.version,
+            )
+            else "no-site"
+        )
     else:
         origin = "test-double"
 
