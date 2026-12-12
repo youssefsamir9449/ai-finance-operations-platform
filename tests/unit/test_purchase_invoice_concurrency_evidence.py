@@ -38,6 +38,8 @@ def _worker(connection_id: str) -> dict:
         "innodb_snapshot_isolation": "OFF",
         "runtime_hook_registered": True,
         "runtime_hook_handlers": ["finance_platform_erpnext.identity.reserve_on_validate"],
+        "workflow_run_id": "987654321",
+        "commit_sha": "a" * 40,
     }
 
 
@@ -79,6 +81,12 @@ def test_evidence_writer_appends_five_scenarios_as_parseable_json_exactly_once(
     assert len({item["scenario"] for item in scenarios}) == 5
     assert all(item["workflow_run_id"] == run_id for item in scenarios)
     assert all(item["commit_sha"] == commit_sha for item in scenarios)
+    assert all(worker["workflow_run_id"] == run_id for item in scenarios for worker in item["workers"])
+    assert all(worker["commit_sha"] == commit_sha for item in scenarios for worker in item["workers"])
+    for scenario in scenarios:
+        expected = expected_counts[scenario["scenario"]]
+        persisted = scenario["persisted"]
+        assert (persisted["purchase_invoice_count"], persisted["reservation_count"]) == expected
 
 
 def test_evidence_writer_refuses_to_replace_corrupt_existing_evidence(tmp_path, monkeypatch):
