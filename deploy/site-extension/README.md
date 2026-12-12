@@ -44,6 +44,12 @@ All administrative read and mutation methods require the Site-side deployment au
 `version` method is the sole exception and is readable only by an authenticated non-Guest caller, so
 preflight can discover the installed package before administrative authority is exercised.
 
+The caller-side contract in `src/finance_platform/staging/config.py` defines each method's fully
+qualified name, arguments, response shape, authorization and mutating/read-only classification.
+Configuration loading rejects stale or incomplete method lists. Preflight uses only the methods marked
+read-only; the deployment path alone invokes `apply_permissions` and `restore_state`. Contract tests
+compare every extension function signature against that shared declaration.
+
 The extension's assignable role ceiling is `ASSIGNABLE_ROLES`. Roles outside it, including
 `System Manager` and `Administrator`, are refused.
 
