@@ -21,6 +21,7 @@ one here is the test cleaning up after itself, and it is the only place that is 
 
 from __future__ import annotations
 
+import json
 import os
 import threading
 import time
@@ -348,6 +349,70 @@ def _run_together(bill_no: str, *, native: bool = False) -> tuple[list, list[dic
     return results, evidence
 
 
+def _record_concurrency_evidence(
+    scenario: str,
+    bill_no: str,
+    results: list[Any],
+    workers: list[dict[str, Any]],
+    invoices: list[str],
+    reservations: list[str],
+    *,
+    note: str | None = None,
+) -> None:
+    """Persist auditable outcomes for each real database concurrency scenario."""
+    def describe(result: Any) -> dict[str, Any]:
+        if isinstance(result, dict):
+            return {
+                "kind": "ensure_response",
+                "outcome": result.get("outcome"),
+                "purchase_invoice": result.get("name"),
+            }
+        if isinstance(result, BaseException):
+            return {
+                "kind": "exception",
+                "exception_type": type(result).__name__,
+                "message": str(result),
+            }
+        if isinstance(result, str):
+            return {"kind": "native_document", "purchase_invoice": result}
+        return {"kind": "unknown", "value": str(result)}
+
+    primary = workers[0] if workers else {}
+    record = {
+        "scenario": scenario,
+        "bill_no": bill_no,
+        "workflow_run_id": os.environ.get("GITHUB_RUN_ID", "local"),
+        "commit_sha": os.environ.get("GITHUB_SHA", "local"),
+        "frappe_version": primary.get("frappe_version"),
+        "database_engine": primary.get("database_engine"),
+        "database_version": primary.get("database_version"),
+        "transaction_isolation": sorted(
+            {str(worker.get("transaction_isolation") or "") for worker in workers}
+        ),
+        "workers": workers,
+        "operations": [describe(result) for result in results],
+        "persisted": {
+            "purchase_invoice_count": len(invoices),
+            "reservation_count": len(reservations),
+            "purchase_invoice_names": sorted(invoices),
+            "reservation_names": sorted(reservations),
+        },
+        "note": note,
+    }
+    report_path = os.environ.get("FINPLAT_CONCURRENCY_EVIDENCE", "concurrency-evidence.json")
+    try:
+        previous = json.loads(open(report_path, encoding="utf-8").read()) if os.path.exists(report_path) else {
+            "scenarios": []
+        }
+        previous.setdefault("scenarios", []).append(record)
+        with open(report_path, "w", encoding="utf-8") as stream:
+            json.dump(previous, stream, indent=2, sort_keys=True)
+            stream.write("\\n")
+    except (OSError, ValueError) as exc:
+        raise AssertionError(f"could not persist concurrency evidence to {report_path}: {exc}") from exc
+    print(f"Purchase Invoice concurrency evidence: {json.dumps(record, sort_keys=True)}")
+
+
 def _committed(bill_no: str) -> tuple[list[str], list[str]]:
     _init()
     import frappe
@@ -378,6 +443,9 @@ def test_two_independent_ensure_requests_commit_one_invoice(bench):
         assert all(item.get("committed") is True for item in evidence), evidence
         names = {result["name"] for result in results if isinstance(result, dict)}
         assert names == set(invoices)
+        _record_concurrency_evidence(
+            "platform_ensure_vs_platform_ensure", bill_no, results, evidence, invoices, reservations
+        )
     finally:
         _cleanup(bill_no)
 
@@ -407,6 +475,9 @@ def test_a_native_create_racing_the_endpoint_still_commits_one_invoice(bench):
             assert ensure_result["name"] == native_result
             assert evidence[1].get("committed") is True, evidence
             assert evidence[0].get("committed") is True, evidence
+        _record_concurrency_evidence(
+            "native_document_insert_vs_atomic_ensure", bill_no, results, evidence, invoices, reservations
+        )
     finally:
         _cleanup(bill_no)
 
@@ -465,6 +536,10 @@ def test_a_reservation_does_not_survive_a_rolled_back_transaction(bench):
         invoices, reservations = _committed(bill_no)
         assert invoices == []
         assert reservations == []
+        _record_concurrency_evidence(
+            "explicit_transaction_rollback", bill_no, ["claim rolled back"], [_database_evidence(frappe)],
+            invoices, reservations, note="The reservation and invoice are both absent from a separate connection.",
+        )
 
         # A later, complete request creates exactly one invoice.
         results, evidence = _run_together(bill_no)
@@ -473,6 +548,9 @@ def test_a_reservation_does_not_survive_a_rolled_back_transaction(bench):
         assert len(reservations) == 1
         assert [r for r in results if isinstance(r, dict)][0]["outcome"] in {"created", "existing"}
         assert all(item.get("committed") is True for item in evidence), evidence
+        _record_concurrency_evidence(
+            "post_rollback_retry", bill_no, results, evidence, invoices, reservations
+        )
     finally:
         _cleanup(bill_no)
 
