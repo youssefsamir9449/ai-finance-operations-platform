@@ -7,7 +7,7 @@ manage benches, servers or databases, and it never treats Press state as its own
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Mapping
+from typing import Any, Mapping, cast
 
 from pydantic import SecretStr
 
@@ -60,10 +60,13 @@ class FrappePressClient(HttpAdapter):
             operation="create site",
         )
         body = json_body(response, service=self.service, operation="create_site")
-        message = body.get("message", body) if isinstance(body, Mapping) else {}
+        envelope = cast("Mapping[str, Any]", body) if isinstance(body, Mapping) else None
+        message: object = envelope.get("message", envelope) if envelope is not None else {}
         job_id = None
         if isinstance(message, Mapping):
-            job_id = message.get("job") or message.get("name")
+            job_id = cast("Mapping[str, Any]", message).get("job") or cast(
+                "Mapping[str, Any]", message
+            ).get("name")
         log.info("site provisioning requested", extra={"site": site, "job": job_id})
         return SiteJob(site=site, job_id=str(job_id) if job_id else None, status="requested")
 
@@ -85,10 +88,11 @@ class FrappePressClient(HttpAdapter):
             operation="get job",
         )
         body = json_body(response, service=self.service, operation="get_job")
-        message = body.get("message", body) if isinstance(body, Mapping) else {}
+        envelope = cast("Mapping[str, Any]", body) if isinstance(body, Mapping) else None
+        message: object = envelope.get("message", envelope) if envelope is not None else {}
         if not isinstance(message, Mapping):
             raise PermanentError(self.service, "get_job", "unexpected job payload")
-        return dict(message)
+        return dict(cast("Mapping[str, Any]", message))
 
     def backup_history(self, site: str) -> list[dict[str, Any]]:
         response = self.request(
@@ -99,5 +103,6 @@ class FrappePressClient(HttpAdapter):
             operation="backup history",
         )
         body = json_body(response, service=self.service, operation="backup_history")
-        message = body.get("message", body) if isinstance(body, Mapping) else []
-        return list(message) if isinstance(message, list) else []
+        envelope = cast("Mapping[str, Any]", body) if isinstance(body, Mapping) else None
+        message: object = envelope.get("message", envelope) if envelope is not None else []
+        return list(cast("list[Any]", message)) if isinstance(message, list) else []

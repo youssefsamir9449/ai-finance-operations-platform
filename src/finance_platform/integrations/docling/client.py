@@ -11,7 +11,7 @@ contract; tests use a fake.
 from __future__ import annotations
 
 import hashlib
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Mapping, Protocol, cast, runtime_checkable
 
 from finance_platform.domain.finance_processes.ap_invoice import ExtractedDocument
 from finance_platform.integrations.base import HttpAdapter, PermanentError, json_body
@@ -40,14 +40,15 @@ class DoclingServiceAdapter(HttpAdapter):
         body = json_body(response, service=self.service, operation="convert")
         if not isinstance(body, dict):
             raise PermanentError(self.service, "convert", "unexpected conversion payload")
+        payload = cast("Mapping[str, Any]", body)
         return ExtractedDocument(
             source_sha256=digest,
             filename=filename,
-            text=str(body.get("text", "")),
-            page_count=int(body.get("page_count", 0)),
-            engine=str(body.get("engine", "docling")),
-            engine_version=str(body.get("engine_version", "")),
-            warnings=tuple(body.get("warnings", ())),
+            text=str(payload.get("text", "")),
+            page_count=int(payload.get("page_count", 0)),
+            engine=str(payload.get("engine", "docling")),
+            engine_version=str(payload.get("engine_version", "")),
+            warnings=cast("tuple[str, ...]", tuple(payload.get("warnings", ()))),
         )
 
 
@@ -70,11 +71,12 @@ class DoclingLibraryAdapter:
             raise PermanentError(
                 "docling", "convert", "docling is not installed in this environment"
             ) from exc
-        result = DocumentConverter().convert(
+        converter: Any = cast("Any", DocumentConverter)
+        result: Any = converter().convert(
             _stream(data, filename), max_num_pages=self.max_pages
         )
-        document = result.document
-        text = document.export_to_markdown()
+        document: Any = result.document
+        text: Any = document.export_to_markdown()
         return ExtractedDocument(
             source_sha256=digest,
             filename=filename,
@@ -90,7 +92,8 @@ def _stream(data: bytes, filename: str) -> Any:
 
     import io
 
-    return DocumentStream(name=filename, stream=io.BytesIO(data))
+    stream_class: Any = cast("Any", DocumentStream)
+    return stream_class(name=filename, stream=io.BytesIO(data))
 
 
 def _version() -> str:  # pragma: no cover - depends on environment

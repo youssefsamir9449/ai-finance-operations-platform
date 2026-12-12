@@ -21,7 +21,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 from dataclasses import dataclass, field
-from typing import Any, Mapping, Protocol, Sequence
+from typing import Any, Awaitable, Callable, Mapping, Protocol, Sequence
 
 from finance_platform.integrations.base import CapabilityReason
 from finance_platform.config import (
@@ -146,7 +146,7 @@ class TemporalConnectionProbe:
         *,
         namespace: str = "finance",
         timeout_seconds: float = 5.0,
-        connect=None,  # type: ignore[no-untyped-def]
+        connect: Callable[[str, str], Awaitable[Any]] | None = None,
     ) -> None:
         self.host = host
         self.namespace = namespace
@@ -173,7 +173,7 @@ class TemporalConnectionProbe:
                 await result
 
 
-async def _default_temporal_connect(host: str, namespace: str):  # type: ignore[no-untyped-def]
+async def _default_temporal_connect(host: str, namespace: str) -> Any:
     from temporalio.client import Client
     from temporalio.contrib.pydantic import pydantic_data_converter
 

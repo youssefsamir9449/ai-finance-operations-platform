@@ -7,7 +7,7 @@ falls back to ordinary list requests.
 
 from __future__ import annotations
 
-from typing import Any, Mapping, Protocol, Sequence
+from typing import Any, Mapping, Protocol, Sequence, cast
 
 from finance_platform.integrations.base import MalformedResponse, VerificationError
 
@@ -45,10 +45,12 @@ def read_complete(
     order_by: str = "name asc",
 ) -> list[dict[str, Any]]:
     """Ask the Site for one bounded complete set, or refuse."""
-    if not isinstance(doctype, str) or not doctype.strip():
+    # The annotation is the contract; this checks the value a caller actually passed.
+    if not isinstance(cast("object", doctype), str) or not doctype.strip():
         raise _refuse(operation, "no DocType was named")
-    if not isinstance(fields, (list, tuple)) or not fields or not all(
-        isinstance(field, str) and field.strip() for field in fields
+    if not isinstance(cast("object", fields), (list, tuple)) or not fields or not all(
+        isinstance(field, str) and field.strip()
+        for field in cast("Sequence[object]", fields)
     ):
         raise _refuse(operation, "requested fields are malformed")
     if identity != "name" or identity not in fields:
@@ -71,24 +73,26 @@ def read_complete(
         raise
     if not isinstance(result, list):
         raise _refuse(operation, f"the Site-side result was {type(result).__name__}, not a row list")
-    if len(result) > DEFAULT_MAX_ROWS:
+    rows = cast("list[object]", result)
+    if len(rows) > DEFAULT_MAX_ROWS:
         raise _refuse(operation, f"the Site returned more than the {DEFAULT_MAX_ROWS}-row maximum")
 
     collected: list[dict[str, Any]] = []
     seen: set[str] = set()
-    for index, row in enumerate(result):
+    for index, row in enumerate(rows):
         if not isinstance(row, Mapping):
             raise _refuse(operation, f"row {index} is not an object")
-        name = row.get(identity)
+        row_object = cast("Mapping[str, Any]", row)
+        name = row_object.get(identity)
         if not isinstance(name, str) or not name.strip():
             raise _refuse(operation, f"row {index} has no usable document identity")
-        missing = [field for field in fields if field not in row]
+        missing = [field for field in fields if field not in row_object]
         if missing:
             raise _refuse(operation, f"row {index} is missing requested fields: {', '.join(missing)}")
         if name in seen:
             raise _refuse(operation, f"duplicate document identity {name!r} was returned")
         seen.add(name)
-        collected.append(dict(row))
+        collected.append(dict(row_object))
     return collected
 
 

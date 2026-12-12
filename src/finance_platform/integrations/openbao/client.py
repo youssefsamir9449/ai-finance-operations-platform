@@ -7,7 +7,7 @@ the secret path and version, not the value.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Mapping
+from typing import Any, Mapping, cast
 
 from pydantic import SecretStr
 
@@ -67,13 +67,22 @@ class OpenBaoClient(HttpAdapter):
             operation="read secret",
         )
         body = json_body(response, service=self.service, operation="read_kv")
-        data = body.get("data", {}) if isinstance(body, dict) else {}
-        values = data.get("data", {})
-        metadata = data.get("metadata", {}) if isinstance(data, dict) else {}
+        envelope: Mapping[str, Any] = (
+            cast("Mapping[str, Any]", body) if isinstance(body, dict) else {}
+        )
+        data = envelope.get("data", {})
+        inner: Mapping[str, Any] = (
+            cast("Mapping[str, Any]", data) if isinstance(data, dict) else {}
+        )
+        values = inner.get("data", {})
+        metadata = inner.get("metadata", {})
         if not isinstance(values, Mapping):
             raise PermanentError(self.service, "read_kv", "secret payload was not a mapping")
         return SecretRecord(
             path=path,
             version=int(metadata["version"]) if metadata.get("version") else None,
-            values={str(k): SecretStr(str(v)) for k, v in values.items()},
+            values={
+                str(key): SecretStr(str(value))
+                for key, value in cast("Mapping[object, object]", values).items()
+            },
         )
