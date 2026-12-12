@@ -733,7 +733,12 @@ class ErpNextClient(FrappeClient):
         ):
             raise ErpRequestRefused(operation, "the complete-match result has malformed count or overflow evidence")
         if overflow:
-            if complete or count is not None or lower_bound != PURCHASE_INVOICE_MATCH_MAX_ROWS + 1:
+            if (
+                complete
+                or count is not None
+                or lower_bound != PURCHASE_INVOICE_MATCH_MAX_ROWS + 1
+                or len(matches) != PURCHASE_INVOICE_MATCH_MAX_ROWS
+            ):
                 raise ErpRequestRefused(operation, "the Site's overflow result has inconsistent lower-bound evidence")
             raise ErpRequestRefused(
                 operation, f"the complete-match result overflowed the {PURCHASE_INVOICE_MATCH_MAX_ROWS}-row bound"
