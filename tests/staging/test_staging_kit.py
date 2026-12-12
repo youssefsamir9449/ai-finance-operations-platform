@@ -1378,6 +1378,202 @@ def test_frappe_15_get_versions_metadata_and_single_version_source(monkeypatch):
         sys.modules.pop("finance_platform_staging", None)
 
 
+def _load_site_extension_api(monkeypatch, initial_state, *, db_type="mariadb", isolation="REPEATABLE-READ"):
+    import importlib
+    import sys
+    import types
+    from types import SimpleNamespace
+
+    state = json.loads(json.dumps(initial_state))
+    events = []
+    target_users = sorted(state)
+
+    class FakeValidationError(Exception):
+        pass
+
+    class FakePermissionError(FakeValidationError):
+        pass
+
+    class FakeDB:
+        def __init__(self):
+            self.db_type = db_type
+
+        def exists(self, doctype, name):
+            if doctype == "User":
+                return name in state
+            return True
+
+        def sql(self, query, values=None, **kwargs):
+            values = tuple(values or ())
+            normalized = " ".join(query.split())
+            events.append(("sql", normalized))
+            if "@@transaction_isolation" in normalized:
+                return [{"isolation": isolation}]
+            if "information_schema.TABLES" in normalized:
+                return [
+                    {"table_name": "tabUser", "engine": "InnoDB"},
+                    {"table_name": "tabHas Role", "engine": "InnoDB"},
+                    {"table_name": "tabUser Permission", "engine": "InnoDB"},
+                ]
+            if normalized.startswith("SHOW transaction_isolation"):
+                return [{"transaction_isolation": isolation}]
+            if normalized.startswith("LOCK TABLE"):
+                return []
+            if "FROM `tabUser`" in normalized:
+                return [{"name": user} for user in values if user in state]
+            if "FROM `tabHas Role`" in normalized or 'FROM "tabHas Role"' in normalized:
+                users = set(values)
+                return [
+                    {"parent": user, "role": role, "idx": index}
+                    for user in users
+                    for index, role in enumerate(state[user]["roles"], start=1)
+                ]
+            if "FROM `tabUser Permission`" in normalized or 'FROM "tabUser Permission"' in normalized:
+                if "WHERE `name` IN" in normalized or 'WHERE "name" IN' in normalized:
+                    names = set(values)
+                    return [
+                        {"name": row["name"], "user": user, "allow": row["allow"]}
+                        for user, user_state in state.items()
+                        for row in user_state["company_permissions"]
+                        if row["name"] in names
+                    ]
+                users = set(values)
+                return [
+                    dict(row)
+                    for user, user_state in state.items()
+                    if user in users
+                    for row in user_state["company_permissions"]
+                ]
+            raise AssertionError(f"unexpected SQL in extension test: {normalized}")
+
+    class FakeUser:
+        def __init__(self, user):
+            self.user = user
+            self.roles = [SimpleNamespace(role=role) for role in state[user]["roles"]]
+            self.pending_roles = None
+
+        def set(self, field, rows):
+            assert field == "roles"
+            events.append(("user.set", self.user))
+            self.pending_roles = [row["role"] for row in rows]
+
+        def save(self, **kwargs):
+            events.append(("user.save", self.user))
+            state[self.user]["roles"] = list(self.pending_roles or [])
+
+    class FakePermission:
+        def __init__(self, values):
+            self.values = dict(values)
+
+        def insert(self, **kwargs):
+            name = kwargs.get("set_name")
+            assert name
+            row = {field: self.values[field] for field in (
+                "name", "user", "allow", "for_value", "apply_to_all_doctypes",
+                "applicable_for", "is_default", "hide_descendants",
+            )}
+            row["name"] = name
+            state[row["user"]]["company_permissions"].append(row)
+            state[row["user"]]["company_permissions"].sort(key=lambda item: item["name"])
+            events.append(("permission.insert", row["user"], name))
+
+    fake_db = FakeDB()
+    fake_frappe = types.ModuleType("frappe")
+    fake_frappe.ValidationError = FakeValidationError
+    fake_frappe.PermissionError = FakePermissionError
+    fake_frappe.conf = SimpleNamespace(
+        get=lambda key: {
+            "finance_platform_staging_deployment_users": ["staging-deployer@example.test"],
+            "finance_platform_staging_integration_users": target_users,
+        }.get(key)
+    )
+    fake_frappe.session = SimpleNamespace(user="staging-deployer@example.test")
+    fake_frappe.db = fake_db
+    fake_frappe.parse_json = json.loads
+
+    def fake_whitelist(*args, **kwargs):
+        if args and callable(args[0]):
+            return args[0]
+        return lambda function: function
+
+    def fake_throw(message, exception=None):
+        raise (exception or FakePermissionError)(message)
+
+    def fake_get_doc(doctype_or_values, name=None):
+        if isinstance(doctype_or_values, dict):
+            return FakePermission(doctype_or_values)
+        if doctype_or_values == "User" and name in state:
+            return FakeUser(name)
+        raise AssertionError(f"unexpected get_doc: {doctype_or_values}, {name}")
+
+    def fake_delete_doc(doctype, name, **kwargs):
+        assert doctype == "User Permission"
+        for user, user_state in state.items():
+            before = len(user_state["company_permissions"])
+            user_state["company_permissions"] = [
+                row for row in user_state["company_permissions"] if row["name"] != name
+            ]
+            if len(user_state["company_permissions"]) != before:
+                events.append(("permission.delete", user, name))
+                return
+        raise AssertionError(f"permission {name} was not present for deletion")
+
+    fake_frappe.whitelist = fake_whitelist
+    fake_frappe.throw = fake_throw
+    fake_frappe.get_doc = fake_get_doc
+    fake_frappe.delete_doc = fake_delete_doc
+    fake_permissions = types.ModuleType("frappe.permissions")
+    fake_permissions.validate_desk_user = lambda: None
+    monkeypatch.setitem(sys.modules, "frappe", fake_frappe)
+    monkeypatch.setitem(sys.modules, "frappe.permissions", fake_permissions)
+    monkeypatch.syspath_prepend(str(EXTENSION.parent))
+    sys.modules.pop("finance_platform_staging.api", None)
+    sys.modules.pop("finance_platform_staging", None)
+    api = importlib.import_module("finance_platform_staging.api")
+    return api, state, events
+
+
+def _cas_fixture_states():
+    agency = "finplat-agency@staging.example.test"
+    customer = "finplat-customer@staging.example.test"
+    old_permission = {
+        "name": "UP-ORIGINAL-AGENCY",
+        "user": agency,
+        "allow": "Company",
+        "for_value": "Acme Trading LLC",
+        "apply_to_all_doctypes": 1,
+        "applicable_for": None,
+        "is_default": 0,
+        "hide_descendants": 1,
+    }
+    current_permission = {
+        **old_permission,
+        "name": "UP-DEPLOYED-AGENCY",
+        "for_value": "Beta Logistics LLC",
+    }
+    original = {
+        agency: {
+            "roles": ["Accounts User"],
+            "company_permissions": [old_permission],
+        },
+        customer: {
+            "roles": ["Accounts User"],
+            "company_permissions": [],
+        },
+    }
+    expected_current = {
+        agency: {
+            "roles": ["Sales User"],
+            "company_permissions": [current_permission],
+        },
+        customer: {
+            "roles": ["Accounts User"],
+            "company_permissions": [],
+        },
+    }
+    return original, expected_current
+
+
 def test_extension_refuses_unrestorable_baseline_roles_before_any_mutation(monkeypatch):
     import importlib
     import sys
