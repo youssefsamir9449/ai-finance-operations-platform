@@ -158,9 +158,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "collect-evidence":
         gates = None if args.gate == "all" else (args.gate,)
         results = verify_module.verify_all(config, operator=operator, gates=gates)
-        report = evidence_module.build(
-            config, results, origin="site" if operator is not None else "no-site"
-        )
+        report = evidence_module.build(config, results, operator=operator)
         directory = evidence_module.write(report, args.out)
         print(f"evidence written to {directory}")
         print(f"closed: {', '.join(report.closed) or 'none'}")
