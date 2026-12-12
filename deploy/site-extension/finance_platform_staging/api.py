@@ -380,7 +380,12 @@ def restore_state(state=None):
                 _refuse(f"the snapshot for {target} contains an incomplete permission row")
             if row.get("user") != target or row.get("allow") != "Company":
                 _refuse(f"the snapshot for {target} contains a foreign permission row")
-            if not isinstance(row.get("name"), str) or not row["name"] or not row.get("for_value"):
+            if (
+                not isinstance(row.get("name"), str)
+                or not row["name"]
+                or not isinstance(row.get("for_value"), str)
+                or not row["for_value"]
+            ):
                 _refuse(f"the snapshot for {target} contains a permission without identity")
             if row["name"] in permission_names:
                 _refuse("the rollback snapshot contains duplicate permission identities")
@@ -392,9 +397,7 @@ def restore_state(state=None):
                 )
             for field in ("apply_to_all_doctypes", "is_default", "hide_descendants"):
                 value = row.get(field)
-                if isinstance(value, bool):
-                    continue
-                if value not in (0, 1):
+                if not (_flag_is(value, 0) or _flag_is(value, 1)):
                     _refuse(f"the snapshot for {target} contains an invalid {field} flag")
             if row.get("applicable_for") not in (None, "") and not isinstance(row.get("applicable_for"), str):
                 _refuse(f"the snapshot for {target} contains invalid DocType applicability")
