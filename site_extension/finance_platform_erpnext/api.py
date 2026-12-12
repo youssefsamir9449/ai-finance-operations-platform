@@ -402,6 +402,77 @@ def _database_facts(frappe_major: int) -> tuple[str, str, str]:
     return database, database_version, isolation
 
 
+def _verify_backfill_coverage() -> tuple[int, int]:
+    """Prove every current complete invoice identity has its own verified reservation.
+
+    Historical reservation rows are intentionally permanent: an invoice may have changed identity
+    or been deleted after processing. They remain valid locks and are not treated as failed coverage.
+    The Patch Log alone is not enough because uninstalling the app drops its DocType table while the
+    framework's Patch Log can remain; this read-only scan detects that state after reinstall.
+    """
+    expected: dict[str, str] = {}
+    start = 0
+    while True:
+        invoices = frappe.get_all(
+            "Purchase Invoice",
+            fields=["name", "company", "bill_no", "supplier"],
+            order_by="name asc",
+            limit_start=start,
+            limit_page_length=500,
+        )
+        if not invoices:
+            break
+        for invoice in invoices:
+            if not identity.is_complete(invoice):
+                continue
+            key = identity.identity_key(
+                invoice.get("company"), invoice.get("bill_no"), invoice.get("supplier")
+            )
+            name = invoice.get("name")
+            if not isinstance(name, str) or not name.strip():
+                raise frappe.ValidationError("a complete Purchase Invoice has no valid document name")
+            if key in expected:
+                raise frappe.ValidationError(
+                    f"multiple current Purchase Invoices carry the same identity key {key}"
+                )
+            expected[key] = name
+        start += 500
+
+    actual: dict[str, str] = {}
+    start = 0
+    while True:
+        reservations = frappe.get_all(
+            identity.DOCTYPE,
+            fields=[
+                "name", "company", "bill_no", "supplier", "identity_tuple", "purchase_invoice"
+            ],
+            order_by="name asc",
+            limit_start=start,
+            limit_page_length=500,
+        )
+        if not reservations:
+            break
+        for reservation in reservations:
+            key = reservation.get("name")
+            if not isinstance(key, str) or not key or key in actual:
+                raise frappe.ValidationError("the identity reservation table contains an invalid or repeated key")
+            owner = identity._verified(
+                reservation,
+                company=reservation.get("company"),
+                bill_no=reservation.get("bill_no"),
+                supplier=reservation.get("supplier"),
+            )
+            actual[key] = owner
+        start += 500
+
+    for key, invoice_name in expected.items():
+        if actual.get(key) != invoice_name:
+            raise frappe.ValidationError(
+                f"Purchase Invoice {invoice_name} is missing its verified identity reservation"
+            )
+    return len(expected), len(actual)
+
+
 @frappe.whitelist(methods=["GET"])
 def purchase_invoice_identity_capability():
     """Return readiness only after verifying the installed Site, physical schema and backfill.
@@ -428,6 +499,7 @@ def purchase_invoice_identity_capability():
         raise frappe.ValidationError(
             "the Purchase Invoice identity backfill patch has not completed successfully on this Site"
         )
+    invoice_count, reservation_count = _verify_backfill_coverage()
 
     return {
         "contract": CAPABILITY_CONTRACT,
@@ -447,6 +519,9 @@ def purchase_invoice_identity_capability():
         "schema_verified": True,
         "backfill_patch": BACKFILL_PATCH,
         "backfill_completed": True,
+        "backfill_coverage_verified": True,
+        "backfill_invoice_count": invoice_count,
+        "backfill_reservation_count": reservation_count,
         "ready": True,
         "authorized_as": principal,
     }
