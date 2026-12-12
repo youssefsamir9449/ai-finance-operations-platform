@@ -370,6 +370,14 @@ workflow_dispatch; it is not attached to push or pull_request, and the existing 
 workflow is unchanged. The workflow checks out the selected ref, verifies it equals github.sha,
 and prints the full ref and commit. Live runs are serialized and are not cancelled mid-test.
 
+**Default-branch prerequisite:** GitHub only accepts `workflow_dispatch` events when this
+workflow file is present on the repository's default branch. PR #7 remains open and unmerged,
+so this PR's copy is not manually dispatchable yet. Do not attempt a live run from this PR alone.
+After the workflow definition has been added to the default branch through the repository's
+normal release process, select `feat/staging-deployment-kit` (or the exact reviewed ref) in the
+Run workflow branch selector. This platform requirement does not add any automatic trigger and
+does not authorize merging this PR.
+
 ### GitHub Environment and secret names
 
 Create the GitHub Actions Environment named staging-live-acceptance. Configure these
