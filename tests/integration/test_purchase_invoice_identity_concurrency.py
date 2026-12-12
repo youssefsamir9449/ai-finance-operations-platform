@@ -320,9 +320,11 @@ def _run_together(bill_no: str, *, native: bool = False) -> tuple[list, list[dic
     assert all(item.get("database_version") for item in evidence), evidence
     assert all(item.get("frappe_version") for item in evidence), evidence
     for item in evidence:
+        isolation = item["transaction_isolation"].replace("-", " ").strip().upper()
         if item["database_engine"] == "mariadb":
-            isolation = item["transaction_isolation"].replace("-", " ").upper()
             assert isolation == "REPEATABLE READ", item
+        elif item["database_engine"] == "postgres":
+            assert isolation == "READ COMMITTED", item
     print(f"Concurrent transaction evidence: {evidence}")
     return results, evidence
 
@@ -549,11 +551,21 @@ def test_the_backfill_refuses_a_site_that_already_holds_duplicates(bench):
 
         frappe.set_user("Administrator")
         names = []
-        for _ in range(2):
-            document = frappe.get_doc(_document(bill_no))
-            document.insert()
-            names.append(document.name)
-        frappe.db.delete(IDENTITY_DOCTYPE, {"bill_no": bill_no})
+        first = frappe.get_doc(_document(bill_no))
+        first.insert()
+        names.append(first.name)
+        second_bill_no = f"{bill_no}-LEGACY"
+        second = frappe.get_doc(_document(second_bill_no))
+        second.insert()
+        names.append(second.name)
+
+        # Recreate the legacy pre-app state: two valid invoices whose identity now collides,
+        # with the reservations removed. set_value bypasses validate intentionally for test setup.
+        frappe.db.set_value(
+            "Purchase Invoice", second.name, "bill_no", bill_no, update_modified=False
+        )
+        for name in names:
+            frappe.db.delete(IDENTITY_DOCTYPE, {"purchase_invoice": name})
         frappe.db.commit()
         _destroy()
 
