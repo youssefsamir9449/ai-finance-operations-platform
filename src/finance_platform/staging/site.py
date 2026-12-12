@@ -12,7 +12,8 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from typing import Any, Mapping, Protocol, Sequence
+from typing import Any, Mapping, Protocol
+import weakref, Sequence
 
 import httpx
 
@@ -205,7 +206,6 @@ class HttpSiteOperator:
         self._api_secret = api_secret
         self._timeout = timeout
         self._client = client
-        self._probed_facts: SiteFacts | None = None
 
     @classmethod
     def from_references(
@@ -225,12 +225,13 @@ class HttpSiteOperator:
 
     # -- the operator protocol -------------------------------------------
     def probe(self) -> SiteFacts:
-        # Never let a successful probe from an earlier run survive a failed new probe.
-        self._probed_facts = None
+        # Keep proof outside the mutable operator object. A test double cannot set a flag or field
+        # on the operator to claim a successful authenticated probe.
+        _AUTHENTICATED_SITE_PROBES.pop(self, None)
         facts = parse_versions(
             self.call("frappe.utils.change_log.get_versions"), site=self._base_url
         )
-        self._probed_facts = facts
+        _AUTHENTICATED_SITE_PROBES[self] = facts
         return facts
 
     def call(self, method: str, *, params: Mapping[str, Any] | None = None) -> Any:
@@ -348,9 +349,10 @@ def is_authenticated_live_site(
     """
     if type(operator) is not HttpSiteOperator or operator._client is not None:
         return False
-    facts = operator._probed_facts
+    facts = _AUTHENTICATED_SITE_PROBES.get(operator)
     return bool(
         facts
+        and operator._base_url.rstrip("/") == site_url.rstrip("/")
         and facts.site.rstrip("/") == site_url.rstrip("/")
         and facts.major == frappe_major
         and facts.version_of(extension) == extension_version
