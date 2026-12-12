@@ -89,6 +89,8 @@ class JournalEntry:
     state: str
     detail: str = ""
     verified_by: str = ""
+    readback: Mapping[str, Any] = field(default_factory=dict)
+    changes: Mapping[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -277,7 +279,7 @@ def _apply_step(
         )
         _write_journal(journal, journal_path)
         raise
-    verified, detail, uncertain = _verify_step(
+    verified, detail, uncertain, readback = _verify_step(
         operator, config, step, mutation_answer=mutation_answer
     )
     journal = journal.with_entry(
@@ -288,6 +290,8 @@ def _apply_step(
             state=CONFIRMED if verified else (UNCERTAIN if uncertain else FAILED),
             detail=detail,
             verified_by="user_state + isolation read-back",
+            readback=readback,
+            changes=_permission_changes(journal.snapshot, readback),
         )
     )
     _write_journal(journal, journal_path)
@@ -302,10 +306,10 @@ def _verify_step(
     step: Step,
     *,
     mutation_answer: Any,
-) -> tuple[bool, str, bool]:
+) -> tuple[bool, str, bool, Mapping[str, Any]]:
     """Read roles and complete Company permission rows back from the Site."""
     if step.name != APPLY_PERMISSIONS:
-        return False, f"{step.name} has no verification this kit knows", False
+        return False, f"{step.name} has no verification this kit knows", False, {}
     users = users_argument(config)
     try:
         state = operator.call(
@@ -317,11 +321,11 @@ def _verify_step(
             params={"users": json.dumps(users)},
         )
     except SiteUnavailable as exc:
-        return False, f"the Site read-back could not be completed: {exc}", True
+        return False, f"the Site read-back could not be completed: {exc}", True, {}
 
     expected_names = {user.name for user in config.users}
     if not isinstance(state, Mapping) or set(state) != expected_names:
-        return False, "the Site user_state response has missing or unexpected users", False
+        return False, "the Site user_state response has missing or unexpected users", False, {}
     if (
         not isinstance(isolation, Mapping)
         or set(isolation) != {"isolated", "per_user"}
@@ -329,7 +333,7 @@ def _verify_step(
         or not isinstance(isolation.get("per_user"), Mapping)
         or set(isolation["per_user"]) != expected_names
     ):
-        return False, "the Site isolation response is malformed or has missing users", False
+        return False, "the Site isolation response is malformed or has missing users", False, state
 
     problems = []
     expected_order = [user.name for user in config.users]
@@ -451,8 +455,52 @@ def _verify_step(
     ):
         problems.append("the Site isolation summary contradicts per-user results")
     if problems:
-        return False, "; ".join(problems), False
-    return True, "roles and exact global Company permissions match for every configured user", False
+        return False, "; ".join(problems), False, state
+    return True, "roles and exact global Company permissions match for every configured user", False, state
+
+
+def _permission_changes(
+    before: Mapping[str, Any], after: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Record permission identities created, removed or changed by a verified read-back."""
+    changes: dict[str, Any] = {}
+    for user in sorted(set(before) | set(after)):
+        old_state = before.get(user) or {}
+        new_state = after.get(user) or {}
+        old_roles = sorted(old_state.get("roles") or [])
+        new_roles = sorted(new_state.get("roles") or [])
+        old_rows = {
+            str(row["name"]): dict(row)
+            for row in old_state.get("company_permissions") or []
+            if isinstance(row, Mapping) and row.get("name")
+        }
+        new_rows = {
+            str(row["name"]): dict(row)
+            for row in new_state.get("company_permissions") or []
+            if isinstance(row, Mapping) and row.get("name")
+        }
+        created = [new_rows[name] for name in sorted(set(new_rows) - set(old_rows))]
+        removed = [old_rows[name] for name in sorted(set(old_rows) - set(new_rows))]
+        changed = [
+            {"before": old_rows[name], "after": new_rows[name]}
+            for name in sorted(set(old_rows) & set(new_rows))
+            if old_rows[name] != new_rows[name]
+        ]
+        if old_roles != new_roles or created or removed or changed:
+            changes[user] = {
+                "roles": {
+                    "before": old_roles,
+                    "after": new_roles,
+                    "added": sorted(set(new_roles) - set(old_roles)),
+                    "removed": sorted(set(old_roles) - set(new_roles)),
+                },
+                "company_permissions": {
+                    "created": created,
+                    "removed": removed,
+                    "changed": changed,
+                },
+            }
+    return changes
 
 
 def rollback(
@@ -591,6 +639,8 @@ def load_journal(path: str | Path) -> Journal:
                 state=str(entry.get("state") or ""),
                 detail=str(entry.get("detail") or ""),
                 verified_by=str(entry.get("verified_by") or ""),
+                readback=dict(entry.get("readback") or {}),
+                changes=dict(entry.get("changes") or {}),
             )
         )
     snapshot_version = raw.get("snapshot_version", 1)
