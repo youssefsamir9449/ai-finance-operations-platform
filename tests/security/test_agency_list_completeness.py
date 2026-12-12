@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from typing import Any, Sequence
 
+import httpx
 import pytest
 
 from finance_platform.integrations.erpnext.agency import (
@@ -133,7 +134,7 @@ def test_the_site_result_is_returned_in_the_deterministic_order_requested():
 def test_a_missing_snapshot_attestation_is_refused():
     fake = FakeFrappeSite()
     fake.rows[PROJECT] = rows("PROJ-0001")
-    fake.overrides[AGENCY_COMPLETE_READ_PATH] = lambda _request: __import__("httpx").Response(
+    fake.overrides[AGENCY_COMPLETE_READ_PATH] = lambda _request: httpx.Response(
         200,
         json={
             "message": {
@@ -151,7 +152,7 @@ def test_a_missing_snapshot_attestation_is_refused():
 
 def test_a_site_without_the_named_endpoint_fails_closed_without_a_legacy_fallback():
     fake = FakeFrappeSite()
-    fake.overrides[AGENCY_COMPLETE_READ_PATH] = lambda _request: __import__("httpx").Response(
+    fake.overrides[AGENCY_COMPLETE_READ_PATH] = lambda _request: httpx.Response(
         404, json={"exc_type": "NotFound", "exception": "missing"}
     )
 
@@ -190,7 +191,7 @@ def test_a_company_filter_is_added_and_the_returned_company_is_checked():
 def test_the_site_answering_for_another_company_is_refused():
     fake = FakeFrappeSite()
     fake.rows[PROJECT] = rows("PROJ-0001")
-    fake.overrides[AGENCY_COMPLETE_READ_PATH] = lambda _request: __import__("httpx").Response(
+    fake.overrides[AGENCY_COMPLETE_READ_PATH] = lambda _request: httpx.Response(
         200,
         json={
             "message": {
@@ -202,7 +203,7 @@ def test_the_site_answering_for_another_company_is_refused():
         },
     )
 
-    with pytest.raises(AgencyRequestRefused, match="not.*agency"):
+    with pytest.raises(AgencyRequestRefused, match="Other Company LLC"):
         _client(fake).list_complete(PROJECT, [])
 
 
