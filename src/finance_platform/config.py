@@ -256,7 +256,7 @@ PRODUCTION_REQUIRED: tuple[str, ...] = (
 #: What a readiness probe of the global integrations cannot establish. Kept in one place so the
 #: documentation, the endpoint and the release gates say the same thing.
 READINESS_UNVERIFIED: tuple[str, ...] = (
-    "per-customer ERPNext Site capability (resolved per customer at execution time)",
+    "per-customer Purchase Invoice complete-match capability and its real Site-side authorization contract",
     "write, submit and cancel permission of the integration users",
     "operation authorization on the Sites (a read-only DocType probe proves no write permission)",
     "live end-to-end behaviour against a real Frappe, ERPNext or Temporal deployment",
