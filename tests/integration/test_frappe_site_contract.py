@@ -270,7 +270,19 @@ def test_installed_extension_exposes_exact_authorized_user_state(site: HttpSiteO
             and row.get("hide_descendants") == 1
             for row in rows
         )
-        assert isolation["per_user"][user]["ok"] is True
+        expected_companies = set(entry["companies"])
+        actual_companies = {row["for_value"] for row in rows}
+        assert actual_companies == expected_companies
+        assert len(rows) == len(expected_companies)
+        assert len({row["name"] for row in rows}) == len(rows)
+        isolation_row = isolation["per_user"][user]
+        assert isolation_row["ok"] is True
+        assert isolation_row["missing"] == []
+        assert isolation_row["unexpected"] == []
+        assert isolation_row["duplicates"] == []
+        assert isolation_row["invalid"] == []
+        assert {row["for_value"] for row in isolation_row["expected"]} == expected_companies
+        assert isolation_row["actual"] == rows
         assert state[user]["roles"] == sorted(entry["roles"])
         assert state[user]["company_permissions"] == rows
 
