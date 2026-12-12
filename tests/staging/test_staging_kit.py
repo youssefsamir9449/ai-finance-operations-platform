@@ -961,6 +961,24 @@ def test_the_extension_api_parameters_match_the_declared_contract():
         for contract in EXTENSION_API_CONTRACT.values()
     )
 
+    from finance_platform.staging.config import ASSIGNABLE_ROLES
+
+    api_tree = ast.parse((EXTENSION / "api.py").read_text(encoding="utf-8"))
+    api_roles_node = next(
+        node.value for node in api_tree.body
+        if isinstance(node, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id == "ASSIGNABLE_ROLES" for target in node.targets)
+    )
+    assert isinstance(api_roles_node, ast.Call)
+    assert frozenset(ast.literal_eval(api_roles_node.args[0])) == ASSIGNABLE_ROLES
+
+
+def test_configuration_rejects_roles_the_site_extension_cannot_assign():
+    raw = raw_config()
+    raw["users"][0]["roles"] = ["Stock Manager"]
+    with pytest.raises(config_module.StagingConfigError, match="outside the extension allowlist"):
+        config_module.from_mapping(raw)
+
 
 def test_the_extension_separates_deployment_principals_from_target_accounts():
     source = (EXTENSION / "api.py").read_text(encoding="utf-8")
