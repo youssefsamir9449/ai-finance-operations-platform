@@ -1,0 +1,19 @@
+# A Frappe 15 app package. The package version is derived from the app's
+# __version__, which is also the value exposed through hooks.py and Frappe get_versions().
+[project]
+name = "finance_platform_staging"
+description = "Staging-only operations the finance platform's deployment kit calls"
+requires-python = ">=3.10"
+dynamic = ["version", "dependencies"]
+
+[tool.setuptools.dynamic]
+version = {attr = "finance_platform_staging.__version__"}
+dependencies = {file = ["requirements.txt"]}
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["finance_platform_staging*"]

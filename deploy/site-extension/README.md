@@ -1,0 +1,210 @@
+# Staging Site extension
+
+`finance_platform_staging` is a Frappe 15 app exposing the narrow, fully qualified API contract used by
+the staging deployment kit. It must be installed on the Bench by an operator:
+
+```bash
+bench --site staging.example.test get-app /path/to/finance_platform_staging
+bench --site staging.example.test install-app finance_platform_staging
+bench --site staging.example.test migrate
+```
+
+A Site API request cannot put Python on a Bench. There is no `install` or `remove` endpoint.
+
+## Frappe 15 app metadata
+
+Frappe 15's `frappe.utils.change_log.get_versions()` reads `app_title` and `app_description` from the
+hooks. It obtains the version from `finance_platform_staging.__version__`. All three values are
+non-empty. The endpoint also calls `frappe.permissions.validate_desk_user()`; the configured Site
+credential must therefore be an enabled Desk/System User. `hooks.py` imports `app_version` from that single authoritative `__version__`, and
+`pyproject.toml` declares a dynamic version derived from the same attribute.
+
+## Site-side security configuration
+
+The app requires two independent lists in the Site configuration:
+
+```json
+{
+  "finance_platform_staging_deployment_users": [
+    "staging-deployer@example.test"
+  ],
+  "finance_platform_staging_integration_users": [
+    "finplat-agency@staging.example.test",
+    "finplat-customer@staging.example.test"
+  ]
+}
+```
+
+The API caller must be a member of the deployment-principal list. The target usernames must exactly equal
+the separately configured integration-account list. These lists must be disjoint. A deployment principal
+is not automatically allowed to administer arbitrary ordinary users. Requests cannot extend the
+allowlist; unknown targets and protected identities (`Administrator`, `Guest`, and `frappe`) are
+refused.
+
+Every administrative read and mutation method calls Frappe 15's `validate_desk_user()` and then
+requires the Site-side deployment authority. The configured principal must be an enabled Desk/System
+User. It does not need the generic `System Manager` role because the extension's narrowly scoped write
+path is guarded by the independent deployment-principal and integration-target lists. The
+`version` method is the sole exception and is readable only by an authenticated non-Guest caller, so
+preflight can discover the installed package before administrative authority is exercised.
+
+The small set of writes uses `ignore_permissions=True` only after the authenticated deployment principal
+and exact Site-side target allowlist are verified. It writes only the target User's roles and Company
+User Permission rows using fixed field names and values. The endpoint accepts no arbitrary DocType,
+document body, field list or shell command, and cannot be used to administer unregistered users.
+
+The caller-side contract in `src/finance_platform/staging/config.py` defines each method's fully
+qualified name, arguments, response shape, authorization and mutating/read-only classification.
+Configuration loading rejects stale or incomplete method lists. Preflight uses only the methods marked
+read-only; the deployment path alone invokes `apply_permissions` and `restore_state`. Contract tests
+compare every extension function signature against that shared declaration.
+
+The extension's assignable role ceiling is `ASSIGNABLE_ROLES`, shared with the staging
+configuration and contract-tested for exact equality. Roles outside it, including `System Manager` and
+`Administrator`, are refused. Before any mutation, the extension also checks every target's current role
+set and refuses the whole operation when a baseline contains an unassignable role, so deployment never
+captures a role snapshot that this same restricted endpoint cannot later restore.
+
+## Exact method contract
+
+Callers must use these fully qualified method names and arguments:
+
+| Method | Arguments | Response / behavior |
+| --- | --- | --- |
+| `finance_platform_staging.api.version` | none | `{app, version}`. |
+| `finance_platform_staging.api.user_roles` | `user` | Role-name list for one allowlisted integration user. |
+| `finance_platform_staging.api.company_permissions` | `users` | Exact user map to full Company User Permission rows. |
+| `finance_platform_staging.api.isolation` | `users` | Strict per-user comparison of expected and actual permission rows. |
+| `finance_platform_staging.api.user_state` | `users` | Exact user map to `{roles, company_permissions}`. |
+| `finance_platform_staging.api.non_company_permissions` | `users` | Complete, identity-preserving non-Company User Permission rows for the exact allowlisted targets. |
+| `finance_platform_staging.api.mariadb_runtime` | none | Fixed MariaDB version, session isolation, locking-table engines and selected User Permission BTREE index metadata. Refuses non-MariaDB Sites. |
+| `finance_platform_staging.api.apply_permissions` | `users` | Converges roles and Company User Permission rows. |
+| `finance_platform_staging.api.restore_state` | `state`, `expected_current` | POST-only compare-and-swap restore; returns `{restored}` or HTTP 409 without mutation. |
+
+The `users` value is a JSON list of structured objects with `user`, `roles` and `companies`. Every
+method that accepts target users verifies the requested set against the Site-side allowlist. The restore
+method independently validates that its snapshot covers exactly that same target set.
+
+## Frappe 15 Company User Permissions
+
+The extension manages only User Permission rows with `allow="Company"`. Unrelated User Permission rows
+are left untouched. The authenticated `non_company_permissions` read returns the complete fixed permission
+fields for the exact Site-side integration allowlist so a live test can compare row identities and values
+before apply, after apply and after restore. It accepts no DocType or field selection from the caller.
+
+The converged row contract is:
+
+- `user`: the allowlisted integration account.
+- `allow`: `Company`.
+- `for_value`: one of the configured Company names.
+- `apply_to_all_doctypes`: `1`.
+- `applicable_for`: blank, so the restriction is global.
+- `is_default`: `0`.
+- `hide_descendants`: `1`, so nested-set descendants are not implicitly added.
+
+In Frappe 15, a non-empty `applicable_for` scopes a User Permission to the named DocType; such a row does
+not prove global Company isolation. The User Permission loader expands descendants for nested-set
+DocTypes when `hide_descendants` is false. Default rows also participate in default-document selection.
+The API and the kit therefore compare these behavior fields, not only the Company value.
+
+There must be exactly one canonical Company row per expected Company. Missing, unexpected, duplicate,
+DocType-specific, default or descendant-visible rows make isolation false.
+
+## Snapshot and rollback behavior
+
+The deployment journal stores snapshot schema version `2`. Each target captures its exact role set and
+the complete Company permission rows, including:
+
+`name`, `user`, `allow`, `for_value`, `apply_to_all_doctypes`, `applicable_for`,
+`is_default` and `hide_descendants`.
+
+The journal also records the complete post-change read-back and a per-user diff of permission rows
+created, removed or changed, including before/after values for changed row identities. The apply response
+must match the independent read-back before deployment is confirmed.
+
+Rollback is compare-and-swap, not unconditional snapshot replay. The caller supplies the original
+captured `state` separately from `expected_current`, which must be the exact post-deployment `user_state`
+read-back in the confirmed journal. Both maps must cover the exact Site allowlist and contain complete,
+version-2-compatible role/permission records.
+
+Inside one Frappe request transaction, the extension locks all target state, reads current roles and
+Company permission records using locking reads, and compares exact identities and values against
+`expected_current`. If any user differs, the endpoint raises HTTP 409 with a conflict description and
+performs no User or User Permission mutation. It does not continue with other targets after one conflict.
+The client preserves and reports the conflict; an operator must inspect and reconcile the Site.
+
+Database locking is deliberately bounded to verified configurations:
+- MariaDB: Frappe v15 supports MariaDB 10.6.6 and later. MariaDB 11.1.1 introduced
+  `transaction_isolation` to replace the legacy `tx_isolation` session variable. One shared helper is
+  used by both `mariadb_runtime` and `restore_state`: it probes the current variable first and probes
+  the legacy name only when the current-name `SHOW SESSION VARIABLES LIKE` result is empty. SQL
+  execution errors are not treated as absence and never trigger fallback. Missing, ambiguous,
+  malformed, empty or unsupported values fail closed. The normalized session isolation must be
+  `REPEATABLE READ`. The tables `tabUser`, `tabHas Role` and `tabUser Permission` must use InnoDB.
+  Before locking reads, the endpoint inspects the active database's `information_schema.STATISTICS`
+  metadata and deterministically selects a valid BTREE index whose leading column is `user`. It
+  validates the index identifier before using it in `FORCE INDEX`; no suitable, malformed or
+  ambiguous metadata causes fail-closed refusal before mutation. No fixed index name is assumed. The
+  endpoint then locks parent User rows, uses locking reads for Has Role rows, and performs
+  `FOR UPDATE` current/next-key reads on the discovered User Permission `user` range.
+- PostgreSQL: the session must be `READ COMMITTED`; the endpoint takes
+  `SHARE ROW EXCLUSIVE` locks on User, Has Role and User Permission before reading current state.
+
+The locks remain held until Frappe commits the successful request. Other database engines, table
+engines or isolation levels are refused before mutation. This is the implemented concurrency boundary;
+it has not yet been verified against a real live Site in this PR.
+
+On success, the extension restores roles and exact Company permission row names/attributes, then returns
+the resulting state for an independent client read-back. If the actual state is already identical to
+the desired original snapshot, it is a no-op. An attempted/failed/uncertain deployment without a
+confirmed post-deployment read-back cannot be blindly restored: the caller first reconciles the Site and
+only accepts a no-op when the original state is already present. A v1 or incomplete snapshot is rejected
+rather than guessed. Non-Company User Permission rows are not changed.
+
+## Deliberate limits
+
+- The extension creates and submits no financial document.
+- It does not implement durable approvals or atomic posting claims. C10 and C11 remain `BLOCKED` until
+  the platform exposes authoritative durable approval state and an exact posting claim.
+- C12 requires an actual submitted voucher and a non-empty, complete, stable GL Entry set. Zero GL rows
+  are never success evidence.
+- Unit tests use doubles for response validation and refusal behavior. Only the live integration tests
+  against an installed Frappe 15 Site can establish actual app/API compatibility. Skipped tests are not
+  live verification.
+
+The extension defines no custom DocType, fixture or scheduler. Its explicit methods write only normal User
+and User Permission records when the authorized deployment call is made.
+
+## Live acceptance tests
+
+The authenticated, read-only `mariadb_runtime` method returns only the MariaDB server version, current
+session isolation, the engines of `tabUser`, `tabHas Role` and `tabUser Permission`, and the chosen
+User Permission BTREE index name/type/ordered columns. It calls the same index metadata validator and
+deterministic selector as `restore_state`. This diagnostic is not proof that the locking SQL executed;
+the real `restore_state` path must also complete successfully.
+
+The authenticated `non_company_permissions` method returns all fixed permission fields and row identities
+for the exact integration-account allowlist. It accepts no arbitrary DocType, field list or SQL. Live
+tests compare these records before apply, after apply, and after restore. Preservation is not claimed when
+the disposable Site has no non-Company rows for the configured integration accounts.
+
+Mutating live tests include the direct CAS round-trip, two independently authenticated concurrent restore
+requests synchronized at a start barrier, and the actual client-side `deploy.rollback` implementation
+using a confirmed journal and a separate Site read-back. Each test keeps an explicit list of states it
+has actually produced or submitted as valid concurrent targets. Cleanup restores only when the full
+current Company state exactly matches the original state or one of those known test outcomes, and a
+separate read confirms all non-Company User Permission rows still match their captured baseline. Unknown
+Company drift, unrelated permission drift, malformed/failed reads or a CAS conflict refuse cleanup and
+require manual reconciliation. A cleanup restore is accepted only after validating its response and
+independently reading back both permission domains.
+
+Every mutating test requires both:
+
+- `FINPLAT_STAGING_ALLOW_MUTATING_LIVE_TESTS=1`
+- `FINPLAT_STAGING_DISPOSABLE_SITE_CONFIRMED=1`
+
+The second value is an explicit operator attestation that the configured Site is isolated and disposable,
+the extension version is correct, the deployment credential is authorized, and the configured integration
+accounts are dedicated test accounts. It must never be set merely because the hostname looks like staging
+or because authentication succeeded. Normal pull-request CI does not receive these Site credentials or
+enable the mutating tests.
