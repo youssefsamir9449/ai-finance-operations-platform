@@ -108,16 +108,17 @@ def find_purchase_invoice_matches(company=None, bill_no=None, supplier=None):
     guard.require_principal(roles=[match_role])
     company, bill_no, supplier = _match_identity(company, bill_no, supplier)
 
-    # Fetch one sentinel row beyond the response bound. Two rows are a complete result;
-    # three prove overflow without an unbounded count or an unbounded response.
+    filters = {"company": company, "bill_no": bill_no, "supplier": supplier}
+    # COUNT is an exact, bounded database aggregate. The document query remains capped at two rows;
+    # if the count says more exist, the response is explicitly overflowed and cannot be adopted.
+    exact_count = frappe.db.count("Purchase Invoice", filters=filters)
     rows = frappe.get_all(
         "Purchase Invoice",
-        filters={"company": company, "bill_no": bill_no, "supplier": supplier},
+        filters=filters,
         fields=list(MATCH_FIELDS),
         order_by="name asc",
-        limit_page_length=3,
+        limit_page_length=2,
     )
-    overflow = len(rows) > 2
     matches = [
         {
             "doctype": "Purchase Invoice",
@@ -125,18 +126,18 @@ def find_purchase_invoice_matches(company=None, bill_no=None, supplier=None):
             "company": row.get("company"),
             "docstatus": row.get("docstatus"),
         }
-        for row in rows[:2]
+        for row in rows
     ]
-    exact_count = None if overflow else len(matches)
+    overflow = exact_count > 2
+    complete = not overflow and exact_count == len(matches)
     return {
         "contract": MATCH_CONTRACT,
         "authorized": True,
         "company": company,
         "identity": {"bill_no": bill_no, "supplier": supplier},
-        "complete": not overflow,
+        "complete": complete,
         "overflow": overflow,
         "match_count": exact_count,
-        "match_count_lower_bound": 3 if overflow else len(matches),
         "matches": matches,
     }
 
@@ -298,7 +299,7 @@ def _recover(company: str, bill_no: str, supplier: str, conflict: identity.Ident
 def _version_components(value: Any, *, label: str) -> tuple[int, int, int]:
     if not isinstance(value, str):
         raise frappe.ValidationError(f"{label} is not an identifiable version")
-    match = re.match(r"^(\\d+)\\.(\\d+)(?:\\.(\\d+))?", value.strip())
+    match = re.match(r"^(\d+)\.(\d+)(?:\.(\d+))?", value.strip())
     if match is None:
         raise frappe.ValidationError(f"{label} is not an identifiable version")
     return int(match.group(1)), int(match.group(2)), int(match.group(3) or 0)
@@ -433,7 +434,7 @@ def purchase_invoice_identity_capability():
         "transaction_isolation": isolation,
         "frappe_version": frappe_version,
         "doctype_installed": True,
-        "schema_columns": sorted(REQUIRED_IDENTITY_COLUMNS),
+        "schema_columns": columns,
         "identity_primary_key": primary_key,
         "identity_autoname": "field:reservation_key",
         "identity_unique_field": "reservation_key",
