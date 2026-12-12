@@ -264,6 +264,9 @@ def test_agency_provisioning_is_lock_driven_and_keeps_customer_sites_separate() 
         'settings.enabled = 1',
         'settings.create_customer_on_status_change = 0',
         'settings.is_erpnext_in_different_site = 0',
+        "skip_character_set_client_handshake",
+        "innodb_snapshot_isolation",
+        "AGENCY_APPLY_CRM_SETTINGS",
     ):
         assert required in script, f"provisioning must include {required!r}"
 
