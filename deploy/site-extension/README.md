@@ -102,6 +102,10 @@ the complete Company permission rows, including:
 `name`, `user`, `allow`, `for_value`, `apply_to_all_doctypes`, `applicable_for`,
 `is_default` and `hide_descendants`.
 
+The journal also records the complete post-change read-back and a per-user diff of permission rows
+created, removed or changed, including before/after values for changed row identities. The apply response
+must match the independent read-back before deployment is confirmed.
+
 Rollback replaces only the target user's Company permission rows with the captured records, retaining
 their original record names and access-relevant fields, restores roles, then reads the state back for an
 exact comparison. A v1 or incomplete snapshot is rejected rather than guessed. The endpoint does not
