@@ -249,19 +249,26 @@ The journal remains available for inspection and reconciliation. A non-conflict 
 by itself prove that a mutation did not occur; the operator must use the reported state and journal to
 reconcile before retrying.
 
-The compare and restore run inside one Frappe request transaction. For MariaDB, the endpoint requires
-`tabUser`, `tabHas Role` and `tabUser Permission` to use InnoDB and the transaction isolation to be
-`REPEATABLE READ`. Before locking reads, it inspects `information_schema.statistics` in the active
-database and verifies the table, schema, index name, index type and indexed-column order. It selects a
-usable BTREE index whose leading column is `user` deterministically, validates the identifier before
-quoting it in `FORCE INDEX`, and uses that index for the `FOR UPDATE` next-key range read. The
-implementation does not assume a fixed index name such as `user` or `user_index`; missing,
-malformed, ambiguous or unsuitable metadata causes rollback to be refused before mutation. For
-PostgreSQL, it requires `READ COMMITTED` and takes `SHARE ROW EXCLUSIVE` locks on all three tables
-before the current-state reads; that locking path remains distinct and unchanged. These locks remain
-held through the Site request's commit. Other database engines, storage engines, or isolation levels
-are refused before mutation. This is the implemented conflict-safety boundary; no live Site test has
-yet verified it.
+The compare and restore run inside one Frappe request transaction. Frappe v15 supports MariaDB
+10.6.6 and later. MariaDB 11.1.1 introduced the session variable `transaction_isolation` and replaced
+the older `tx_isolation` name. The extension uses one shared read-only discovery helper for both
+`mariadb_runtime` and the locking path: it prefers `SHOW SESSION VARIABLES LIKE
+'transaction_isolation'` and probes `tx_isolation` only when the current name returns no rows.
+A SQL execution error, malformed/ambiguous response, missing value, or unsupported isolation is a
+fail-closed refusal; an unexpected query error is never hidden by fallback. Values are normalized
+before comparison, and the MariaDB locking path still requires exactly `REPEATABLE READ`.
+
+For MariaDB, `tabUser`, `tabHas Role` and `tabUser Permission` must use InnoDB. Before locking reads,
+the endpoint inspects `information_schema.statistics` in the active database and verifies the table,
+schema, index name, index type and indexed-column order. It selects a usable BTREE index whose leading
+column is `user` deterministically, validates the identifier before quoting it in `FORCE INDEX`, and
+uses that index for the `FOR UPDATE` next-key range read. The implementation does not assume a fixed
+index name such as `user` or `user_index`; missing, malformed, ambiguous or unsuitable metadata causes
+rollback to be refused before mutation. For PostgreSQL, it requires `READ COMMITTED` and takes
+`SHARE ROW EXCLUSIVE` locks on all three tables before the current-state reads; that locking path
+remains distinct and unchanged. These locks remain held through the Site request's commit. Other
+database engines, storage engines, or isolation levels are refused before mutation. This is the
+implemented conflict-safety boundary; no live Site test has yet verified it.
 
 After a successful restore, the endpoint returns its restored state and the caller obtains a separate
 `user_state` read-back and compares it with the original snapshot. If the Site is already at the original
@@ -327,15 +334,24 @@ opt-in through both `FINPLAT_STAGING_ALLOW_MUTATING_LIVE_TESTS=1` and
 `FINPLAT_STAGING_DISPOSABLE_SITE_CONFIRMED=1`. The second variable is an explicit operator attestation,
 not an inference from the hostname or successful authentication. Set it only after confirming that the
 Site is isolated and disposable, the extension version is correct, the deployment principal is authorized,
-and all target accounts are dedicated integration users. Run them only against that disposable Site. It captures the full original state, applies the configured roles/Companies, verifies real read-back and
-isolation, and in `finally` obtains a fresh Site read-back before using that exact state as the CAS
-precondition for restoration. It then checks an independent read-back against the original snapshot.
+and all target accounts are dedicated integration users. Run them only against that disposable Site.
+
+Before any cleanup write, each test records its exact original state, the apply result and independent
+post-apply read-back, and any valid restore state actually returned and independently verified. The
+concurrent test also records both complete target states submitted by its synchronized workers. Cleanup
+then reads complete Company state and non-Company User Permission rows independently. It may restore only
+when the current Company state exactly matches the original state or one of those explicitly recorded test
+outcomes, and the non-Company rows still exactly match the original baseline. Unknown roles, Company row
+identities/values, unrelated User Permission drift, incomplete responses or read failures cause cleanup
+to refuse without sending `restore_state`. An allowed restore must return the original state and pass
+independent Company and non-Company read-backs. CAS conflicts are reported as cleanup refusals, not
+successful cleanup.
+
 The concurrency test starts two independent authenticated HTTP requests behind a barrier using distinct
 valid target maps and expects one winner and one HTTP 409 loser. The client rollback test invokes the real
 `deploy.rollback` with a confirmed journal, verifies stale and attempted-journal refusal, then checks the
 original state independently. A non-Company preservation test skips when the Site has no such rows, rather
-than treating an empty set as demonstrated preservation. Each skip reason
-names the missing setting. Skipped tests are not reported as passing.
+than treating an empty set as demonstrated preservation. Skipped tests are not reported as passing.
 
 ## Current external prerequisites
 
