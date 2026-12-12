@@ -1044,7 +1044,7 @@ def test_the_deployment_authority_requires_a_frappe_desk_user():
     source = (EXTENSION / "api.py").read_text(encoding="utf-8")
     authority = source.split("def _require_authority():", 1)[1].split("\ndef ", 1)[0]
     assert "from frappe.permissions import validate_desk_user" in authority
-    assert authority.index("validate_desk_user()") < authority.index("frappe.session.user")
+    assert authority.index("validate_desk_user()") < authority.index("_session_user()")
 
 
 def test_the_extension_separates_deployment_principals_from_target_accounts():
