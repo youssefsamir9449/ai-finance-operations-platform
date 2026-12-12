@@ -59,37 +59,37 @@ EXTENSION_API_CONTRACT: dict[str, ExtensionEndpoint] = {
     "user_roles": ExtensionEndpoint(
         arguments=("user",),
         response="list[str] of exact role names",
-        authorization="Site deployment principal; target must be allowlisted",
+        authorization="Authenticated Frappe Desk/System User in the deployment-principal list; target must be allowlisted",
         mutating=False,
     ),
     "company_permissions": ExtensionEndpoint(
         arguments=("users",),
         response="exact map[user, list[complete Company User Permission row]]",
-        authorization="Site deployment principal; targets must match the integration allowlist",
+        authorization="Authenticated Frappe Desk/System User in the deployment-principal list; targets must match the integration allowlist",
         mutating=False,
     ),
     "isolation": ExtensionEndpoint(
         arguments=("users",),
         response="{isolated: bool, per_user: exact permission comparison}",
-        authorization="Site deployment principal; targets must match the integration allowlist",
+        authorization="Authenticated Frappe Desk/System User in the deployment-principal list; targets must match the integration allowlist",
         mutating=False,
     ),
     "user_state": ExtensionEndpoint(
         arguments=("users",),
         response="exact map[user, {roles: list[str], company_permissions: list[row]}]",
-        authorization="Site deployment principal; targets must match the integration allowlist",
+        authorization="Authenticated Frappe Desk/System User in the deployment-principal list; targets must match the integration allowlist",
         mutating=False,
     ),
     "apply_permissions": ExtensionEndpoint(
         arguments=("users",),
         response="{applied: list[user], state: exact read-back map}",
-        authorization="Site deployment principal; targets must match the integration allowlist",
+        authorization="Authenticated Frappe Desk/System User in the deployment-principal list; targets must match the integration allowlist",
         mutating=True,
     ),
     "restore_state": ExtensionEndpoint(
         arguments=("state",),
         response="{restored: exact read-back map}",
-        authorization="Site deployment principal; targets must match the integration allowlist",
+        authorization="Authenticated Frappe Desk/System User in the deployment-principal list; targets must match the integration allowlist",
         mutating=True,
     ),
 }
