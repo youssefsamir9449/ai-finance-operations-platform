@@ -39,10 +39,13 @@ jobs:
           pip install -e ".[dev]"
       - name: Compile the app and its tests
         run: python -m compileall -q site_extension tests
+      - name: Compile the platform package and tests
+        run: python -m compileall -q src tests
       - name: The app's structure and logic
         run: |
           python -m pytest -o addopts='' -q \
             tests/unit/test_site_extension_identity.py \
+            tests/unit/test_purchase_invoice_concurrency_evidence.py \
             tests/contracts/test_purchase_invoice_identity.py
       - name: No secrets in the app
         run: |
@@ -64,6 +67,7 @@ jobs:
           FINPLAT_FRAPPE_SITES_PATH: ${{ vars.FINPLAT_FRAPPE_SITES_PATH }}
           FINPLAT_FRAPPE_SITE: ${{ vars.FINPLAT_FRAPPE_SITE }}
           FINPLAT_FRAPPE_COMPANY: ${{ vars.FINPLAT_FRAPPE_COMPANY }}
+          FINPLAT_FRAPPE_SECOND_COMPANY: ${{ vars.FINPLAT_FRAPPE_SECOND_COMPANY }}
           FINPLAT_FRAPPE_SUPPLIER: ${{ vars.FINPLAT_FRAPPE_SUPPLIER }}
           FINPLAT_FRAPPE_INTEGRATION_USER: ${{ vars.FINPLAT_FRAPPE_INTEGRATION_USER }}
           FINPLAT_EXPECTED_DB: mariadb
@@ -76,17 +80,17 @@ jobs:
         if: always()
         run: |
           python - <<'PY'
+          import json
+          import re
           import sys
           import xml.etree.ElementTree as ET
-
-          import json
           from pathlib import Path
 
           evidence_path = Path("concurrency-evidence.json")
           if not evidence_path.is_file():
               sys.exit("the requested Bench run produced no persisted concurrency evidence")
           evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
-          scenarios = evidence.get("scenarios")
+          scenarios = evidence.get("scenarios") if isinstance(evidence, dict) else None
           required = {
               "platform_ensure_vs_platform_ensure",
               "native_document_insert_vs_atomic_ensure",
@@ -94,9 +98,12 @@ jobs:
               "post_rollback_retry",
               "backfill_existing_duplicates",
           }
-          observed = {item.get("scenario") for item in scenarios or []}
-          if not required.issubset(observed):
-              sys.exit(f"database evidence omitted required scenarios: {sorted(required - observed)}")
+          if not isinstance(scenarios, list) or len(scenarios) != len(required):
+              sys.exit("database evidence must contain exactly five scenario records")
+          observed = [item.get("scenario") if isinstance(item, dict) else None for item in scenarios]
+          if set(observed) != required or len(set(observed)) != len(required):
+              sys.exit("database evidence must contain each required scenario exactly once")
+
           expected_counts = {
               "platform_ensure_vs_platform_ensure": (1, 1),
               "native_document_insert_vs_atomic_ensure": (1, 1),
@@ -104,24 +111,92 @@ jobs:
               "post_rollback_retry": (1, 1),
               "backfill_existing_duplicates": (2, 0),
           }
-          for name, counts in expected_counts.items():
-              matches = [item for item in scenarios if item.get("scenario") == name]
-              if len(matches) != 1:
-                  sys.exit(f"database evidence must contain one {name} record")
-              persisted = matches[0].get("persisted") or {}
-              actual = (
-                  persisted.get("purchase_invoice_count"),
-                  persisted.get("reservation_count"),
-              )
-              if actual != counts:
-                  sys.exit(f"{name} persisted {actual}, expected {counts}")
+
+          def version_tuple(value):
+              if not isinstance(value, str):
+                  sys.exit(f"invalid server version in evidence: {value!r}")
+              match = re.match(r"^(\\d+)\\.(\\d+)(?:\\.(\\d+))?(?:[-+][A-Za-z0-9._-]+)?$", value.strip())
+              if not match:
+                  sys.exit(f"unrecognized server version in evidence: {value!r}")
+              return tuple(int(part or 0) for part in match.groups())
+
+          snapshot_introduced = {
+              (10, 6): 18,
+              (10, 11): 8,
+              (11, 0): 6,
+              (11, 1): 5,
+              (11, 2): 4,
+              (11, 4): 2,
+          }
+
+          def snapshot_available(version):
+              branch = version[:2]
+              if branch in snapshot_introduced:
+                  return version[2] >= snapshot_introduced[branch]
+              if version >= (11, 6, 2):
+                  return True
+              return None
+
+          race_scenarios = {
+              "platform_ensure_vs_platform_ensure",
+              "native_document_insert_vs_atomic_ensure",
+              "post_rollback_retry",
+          }
           for item in scenarios:
+              name = item["scenario"]
               if (
                   item.get("workflow_run_id") != "${{ github.run_id }}"
                   or item.get("commit_sha") != "${{ github.sha }}"
                   or item.get("database_engine") != "mariadb"
+                  or item.get("runtime_hook_registered") is not True
               ):
-                  sys.exit("database concurrency evidence does not match this workflow run, commit or engine")
+                  sys.exit(f"{name} evidence does not match this run or lacks runtime-hook readiness")
+              frappe_version = version_tuple(item.get("frappe_version"))
+              db_version = version_tuple(item.get("database_version"))
+              frappe_major = frappe_version[0]
+              if frappe_major not in {15, 16}:
+                  sys.exit(f"{name} used unsupported Frappe version {item.get('frappe_version')!r}")
+              minimum = (10, 6, 6) if frappe_major == 15 else (11, 8, 0)
+              if db_version < minimum:
+                  sys.exit(f"{name} used unsupported MariaDB version {item.get('database_version')!r}")
+              isolation = item.get("transaction_isolation")
+              if not isinstance(isolation, list) or {
+                  str(value).replace("-", " ").strip().upper() for value in isolation
+              } != {"REPEATABLE READ"}:
+                  sys.exit(f"{name} did not prove REPEATABLE READ: {isolation!r}")
+              snapshot_values = item.get("innodb_snapshot_isolation")
+              expected_snapshot = snapshot_available(db_version)
+              if expected_snapshot is None:
+                  sys.exit(f"{name} uses a MariaDB release with unverified snapshot-setting availability")
+              expected_value = "OFF" if expected_snapshot else "not_available"
+              if snapshot_values != [expected_value]:
+                  sys.exit(f"{name} snapshot-isolation evidence {snapshot_values!r}, expected {[expected_value]!r}")
+              workers = item.get("workers")
+              if not isinstance(workers, list) or not workers:
+                  sys.exit(f"{name} has no worker connection evidence")
+              worker_ids = []
+              for worker in workers:
+                  if (
+                      not isinstance(worker, dict)
+                      or worker.get("database_engine") != "mariadb"
+                      or worker.get("workflow_run_id") != "${{ github.run_id }}"
+                      or worker.get("commit_sha") != "${{ github.sha }}"
+                      or worker.get("runtime_hook_registered") is not True
+                      or worker.get("innodb_snapshot_isolation") != expected_value
+                      or str(worker.get("transaction_isolation", "")).replace("-", " ").strip().upper() != "REPEATABLE READ"
+                  ):
+                      sys.exit(f"{name} contains incomplete or inconsistent worker evidence")
+                  worker_ids.append(str(worker.get("connection_id") or ""))
+              if name in race_scenarios and (len(worker_ids) != 2 or len(set(worker_ids)) != 2 or "" in worker_ids):
+                  sys.exit(f"{name} must prove two independent database connections")
+              persisted = item.get("persisted") or {}
+              actual = (
+                  persisted.get("purchase_invoice_count"),
+                  persisted.get("reservation_count"),
+              )
+              if actual != expected_counts[name]:
+                  sys.exit(f"{name} persisted {actual}, expected {expected_counts[name]}")
+
           report = Path("concurrency.xml")
           if not report.is_file():
               sys.exit("the requested Bench test run produced no JUnit report")
@@ -129,10 +204,10 @@ jobs:
           suites = [root] if root.tag == "testsuite" else list(root.iter("testsuite"))
           if not suites:
               sys.exit("the requested Bench test run produced an empty JUnit report")
-          suite = suites[0]
-          skipped = int(suite.get("skipped") or 0)
-          failures = int(suite.get("failures") or 0) + int(suite.get("errors") or 0)
-          print(f"tests={suite.get('tests')} failures={failures} skipped={skipped}")
+          tests = sum(int(suite.get("tests") or 0) for suite in suites)
+          skipped = sum(int(suite.get("skipped") or 0) for suite in suites)
+          failures = sum(int(suite.get("failures") or 0) + int(suite.get("errors") or 0) for suite in suites)
+          print(f"tests={tests} failures={failures} skipped={skipped}")
           if failures:
               sys.exit("the concurrency tests failed")
           if skipped:
@@ -149,4 +224,4 @@ jobs:
           path: |
             concurrency.xml
             concurrency-evidence.json
-          if-no-files-found: warn
+          if-no-files-found: error
