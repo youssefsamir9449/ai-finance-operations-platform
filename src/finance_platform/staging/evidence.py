@@ -6,6 +6,7 @@ import json
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 from finance_platform.staging.config import StagingConfig
 from finance_platform.staging.site import (
@@ -15,13 +16,16 @@ from finance_platform.staging.site import (
 )
 from finance_platform.staging.verify import GateResult
 
+#: The origin a report carries only when the concrete HTTP operator probed the configured Site.
+LIVE_SITE_ORIGIN = "site"
+
 
 @dataclass(frozen=True)
 class EvidenceReport:
     site: str
     site_name: str
     generated_at: str
-    gates: tuple[dict, ...]
+    gates: tuple[dict[str, Any], ...]
     origin: str = "no-site"
     extension: str = ""
     extension_version: str = ""
@@ -44,11 +48,12 @@ def build(
     now: datetime | None = None,
 ) -> EvidenceReport:
     """Derive origin; callers cannot label a double or an offline run as a Site."""
+    origin: str
     if operator is None:
         origin = "no-site"
     elif type(operator) is HttpSiteOperator and operator._client is None:
         origin = (
-            "site"
+            LIVE_SITE_ORIGIN
             if is_authenticated_live_site(
                 operator,
                 site_url=config.site_url,
@@ -62,7 +67,9 @@ def build(
         origin = "test-double"
 
     for result in results:
-        if result.status == "CLOSED" and (origin != "site" or result.origin != "site"):
+        if result.status == "CLOSED" and (
+            origin != LIVE_SITE_ORIGIN or result.origin != LIVE_SITE_ORIGIN
+        ):
             raise ValueError(
                 f"{result.gate} cannot be reported CLOSED without authenticated live Site evidence"
             )
