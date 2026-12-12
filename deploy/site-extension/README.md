@@ -168,3 +168,33 @@ rather than guessed. Non-Company User Permission rows are not changed.
 
 The extension defines no custom DocType, fixture or scheduler. Its explicit methods write only normal User
 and User Permission records when the authorized deployment call is made.
+
+## Live acceptance tests
+
+The authenticated, read-only `mariadb_runtime` method returns only the MariaDB server version, current
+session isolation, the engines of `tabUser`, `tabHas Role` and `tabUser Permission`, and the chosen
+User Permission BTREE index name/type/ordered columns. It calls the same index metadata validator and
+deterministic selector as `restore_state`. This diagnostic is not proof that the locking SQL executed;
+the real `restore_state` path must also complete successfully.
+
+The authenticated `non_company_permissions` method returns all fixed permission fields and row identities
+for the exact integration-account allowlist. It accepts no arbitrary DocType, field list or SQL. Live
+tests compare these records before apply, after apply, and after restore. Preservation is not claimed when
+the disposable Site has no non-Company rows for the configured integration accounts.
+
+Mutating live tests include the direct CAS round-trip, two independently authenticated concurrent restore
+requests synchronized at a start barrier, and the actual client-side `deploy.rollback` implementation
+using a confirmed journal and a separate Site read-back. Each test reads the actual current state in its
+`finally` path and uses that fresh result as the CAS precondition. If it cannot establish current state,
+it sends no cleanup mutation and reports that manual reconciliation is required.
+
+Every mutating test requires both:
+
+- `FINPLAT_STAGING_ALLOW_MUTATING_LIVE_TESTS=1`
+- `FINPLAT_STAGING_DISPOSABLE_SITE_CONFIRMED=1`
+
+The second value is an explicit operator attestation that the configured Site is isolated and disposable,
+the extension version is correct, the deployment credential is authorized, and the configured integration
+accounts are dedicated test accounts. It must never be set merely because the hostname looks like staging
+or because authentication succeeded. Normal pull-request CI does not receive these Site credentials or
+enable the mutating tests.
