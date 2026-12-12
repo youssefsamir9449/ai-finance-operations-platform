@@ -1471,10 +1471,11 @@ def test_c12_rejects_an_extra_gl_row_beyond_the_reported_count(tmp_path):
     from tests.unit.test_gl import correct_entries
 
     rows = correct_entries()
+    rows.append(dict(rows[0], name="GLE-EXTRA-ROW"))
     result = verify_module.verify(
         "C12",
         posting_config(tmp_path),
-        operator=gl_site(gl_rows=rows, count_values=[2]),
+        operator=gl_site(gl_rows=rows, count_values=[len(rows) - 1]),
     )
     assert result.status == verify_module.BLOCKED
     completeness = next(check for check in result.checks if check.name == "count:complete")
