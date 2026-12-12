@@ -15,6 +15,21 @@ restart there. A13 cannot go further here: there is no identity provider in this
 verifier is written, tested against keys the tests control, and never exercised against a provider. C10
 depends on both, and on a real Site.
 
+## What is verified, what is only shipped, and what is still missing
+
+Three different things are easy to read as one, so they are separated here:
+
+| Layer | What it is | What it proves | What it does not |
+| --- | --- | --- | --- |
+| SQLite, automated tests | `storage/sql_approvals.py` driven by the test suite: create-or-get on the primary key, compare-and-set on the version, transition history, `ApprovalStoreUnavailable` on a store that cannot answer, and the contention runner over real threads and one file | the store's contract as the code implements it, on SQLite, in this repository | nothing about another database engine, a staging deployment, or a real Site |
+| PostgreSQL DDL, shipped not executed | `migrations/0002_approvals.sql` - the same schema for the Postgres deployment | that the schema is written and reviewed | that it has ever been run: **no PostgreSQL server has executed it here**, so PostgreSQL compatibility is unverified, not proven |
+| Staging, not performed | a durable backend configured in the target staging environment, a restart survived, the contention check run there | would show the store durable and atomic where it actually runs | it has not been done, and no result from it exists |
+| Production path and Site evidence, missing | an approval recorded through the production path and read back after a worker restart, one approval claimed by two posting attempts at once from the staging backend, a replay and a second operation refused, the same cases against the Site's own posting path, and the audit trail for each | would close A12 and C10 | none of it exists yet, which is why both gates stay open |
+
+Nothing in this repository is evidence that PostgreSQL, a staging deployment or a Site behaves like the
+SQLite store the tests exercise. Where this page says "verified", it means a test in this repository
+ran and passed, and nothing more.
+
 ## A12: the durable approval store
 
 `finance_platform/storage/sql_approvals.py`, with the same DDL shipped in
@@ -42,8 +57,9 @@ without a durable store. Settings validation reports the same gap before a proce
 
 What is not proven here: that the file survives a real process restart in staging, that the Postgres
 DDL behaves like the SQLite one under real concurrency, or that the deployment's backup and restore
-cover the approvals table. Those are the staging items, and they are why A12 is
-`IMPLEMENTED_NOT_VERIFIED` rather than `CLOSED`.
+cover the approvals table. `migrations/0002_approvals.sql` has never been executed against a PostgreSQL
+server in this environment, so its compatibility is shipped, not verified. Those are the staging items,
+and they are why A12 is `IMPLEMENTED_NOT_VERIFIED` rather than `CLOSED`.
 
 ## A13: the approver identity verifier
 
@@ -89,9 +105,16 @@ The runnable part that does not need a Site:
 python -m finance_platform.storage.approval_contention --db /path/to/approvals.sqlite3 --attempts 8
 ```
 
-It seeds an approval, starts the attempts at once, and prints the winners, the refusals and the final
-status. It exits non-zero unless exactly one attempt won. It proves the store and nothing else: run it
-against the staging database and keep its output as one line of the C10 evidence, not as the gate.
+It seeds an approval, starts the attempts at once, then reads the approval back and prints the winners,
+the refusals, the final status and the claim that was persisted. It exits non-zero unless exactly one
+attempt won **and** the store's own state proves it: one winner, every other attempt refused with
+`ConcurrentModification`, a final status of `posting_claimed`, a persisted claim whose operation id and
+`claimed_by` name that same winner. A worker that raises anything else fails the check instead of being
+counted as a refusal, so a store that cannot answer cannot look like a store that answered "someone else
+won".
+
+It proves the store and nothing else. Run against SQLite it is a property of this code; run against the
+staging database it becomes one line of the C10 evidence, and still not the gate.
 
 ## What refuses today
 

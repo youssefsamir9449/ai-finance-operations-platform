@@ -661,14 +661,56 @@ def test_a_worker_failure_is_never_counted_as_a_refusal(store):
 
 
 def test_every_worker_failure_is_kept_when_several_fail(store):
+    """Three workers fail with three different exceptions; the caller keeps all of them.
+
+    Each worker raises its own instance, keyed by its own claim label, so the assertion is about
+    identity rather than about three copies of one object. Which worker fails first is a race, so the
+    test asserts over the set of retained failures rather than over their order.
+    """
     from finance_platform.storage.approval_contention import run
+
+    created: dict[str, RuntimeError] = {}
+    lock = threading.Lock()
+
+    class Distinct:
+        """A store where every claiming worker fails with its own exception."""
+
+        durable = True
+
+        def __init__(self, seed) -> None:  # type: ignore[no-untyped-def]
+            self._seed = seed
+
+        def get(self, approval_id):  # type: ignore[no-untyped-def]
+            return self._seed
+
+        def compare_and_set(self, approval_id, **kw):  # type: ignore[no-untyped-def]
+            label = kw["changes"]["claim"].claimed_by
+            with lock:
+                error = created.setdefault(label, RuntimeError(f"worker {label} failed"))
+            raise error
 
     _svc, state = approved(store)
     with pytest.raises(RuntimeError) as raised:
-        run(_FailingWorker(state, RuntimeError("the same failure in every worker")), state, attempts=3)
-    others = getattr(raised.value, "additional_failures", ())
-    assert len(others) == 2
-    assert all(isinstance(error, RuntimeError) for error in others)
+        run(Distinct(state), state, attempts=3)
+
+    first = raised.value
+    others = tuple(getattr(first, "additional_failures", ()))
+    assert len(created) == 3, created
+    assert len(others) == 2, others
+
+    retained = (first, *others)
+    # Every retained failure is one of the instances a worker actually raised: none was invented,
+    # and none of the three was dropped.
+    assert {id(error) for error in retained} == {id(error) for error in created.values()}
+    assert all(isinstance(error, RuntimeError) for error in retained)
+    # The messages are distinguishable, so a reader can tell which worker failed.
+    assert {str(error) for error in retained} == {
+        f"worker {label} failed" for label in created
+    }
+    assert len({str(error) for error in retained}) == 3
+    # The caller-visible failure is the original object, not a copy or a wrapper.
+    assert first in created.values()
+    assert first.__traceback__ is not None
 
 
 def test_a_mixed_worker_outcome_still_propagates_the_failure(store):
