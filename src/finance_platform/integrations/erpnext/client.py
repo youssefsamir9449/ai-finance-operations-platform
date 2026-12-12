@@ -1176,7 +1176,13 @@ class ErpNextClient(FrappeClient):
         if response_check == "draft_document_company":
             if not isinstance(json, Mapping) or json.get("company") != self.company:
                 raise ErpRequestRefused(label, "Company-scoped create requires explicit matching Company")
-        if route.operation == "update" and scoped and "company" in json and json.get("company") != self.company:
+        if (
+            route.operation == "update"
+            and scoped
+            and isinstance(json, Mapping)
+            and "company" in json
+            and json.get("company") != self.company
+        ):
             raise ErpRequestRefused(label, "update cannot assign another Company")
         if response_check == "owned_draft_update":
             current = self.get_document(route.doctype, route.name)
@@ -1259,20 +1265,22 @@ class ErpNextClient(FrappeClient):
     ) -> list[Mapping[str, Any]]:
         """A malformed list is a GL refusal, not a generic one, so callers keep one error type."""
         try:
-            rows = super().find_documents(
-                doctype,
-                filters,
-                fields=fields,
-                limit=limit,
-                limit_start=limit_start,
-                order_by=order_by,
+            rows: list[Mapping[str, Any]] = list(
+                super().find_documents(
+                    doctype,
+                    filters,
+                    fields=fields,
+                    limit=limit,
+                    limit_start=limit_start,
+                    order_by=order_by,
+                )
             )
             policy = CUSTOMER_DOCTYPE_POLICY.get(doctype)
             if policy is not None and policy.company_scoped and (
                 fields is None or "company" not in fields
             ):
                 # The boundary's Company column is internal unless the typed caller asked for it.
-                rows = [{key: value for key, value in row.items() if key != "company"} for row in rows]
+                rows[:] = [{key: value for key, value in row.items() if key != "company"} for row in rows]
             return rows
         except ErpRequestRefused as exc:
             if doctype == "GL Entry":
@@ -1365,7 +1373,7 @@ class ErpNextClient(FrappeClient):
                         + ", ".join(missing)
                     )
                 seen.add(name)
-                collected.append(row)
+                collected.append(dict(row))
         if len(collected) != initial:
             raise GLResultIncomplete(
                 f"the Site reported {initial} GL entries for {voucher_no} and {len(collected)} were "
@@ -1570,7 +1578,9 @@ class ErpNextClient(FrappeClient):
                         f"multiple matching {doctype} documents were found; refusing ambiguous adoption",
                     )
 
-                row = existing[0]
+                row = next(iter(existing), None)
+                if row is None:
+                    return None
                 name = row.get("name")
                 if not isinstance(name, str) or not name.strip():
                     raise ErpRequestRefused(
@@ -1766,7 +1776,7 @@ class ErpNextClient(FrappeClient):
 
         entries = self.gl_entries(name, company=company, voucher_type=voucher_type)
         result = verify_gl(
-            entries,
+            tuple(entries),
             expected,
             company=company,
             voucher_no=name,
