@@ -110,10 +110,10 @@ def _integration_users(users):
         outside = sorted(set(roles) - ASSIGNABLE_ROLES)
         if outside:
             _refuse(f"{user}: {outside} is outside the roles this app may assign")
-        if not isinstance(companies, list) or not companies or not all(
+        if not isinstance(companies, list) or not all(
             isinstance(company, str) and company.strip() for company in companies
         ):
-            _refuse(f"{user} must be restricted to a non-empty list of Companies")
+            _refuse(f"the Companies for {user} must be a list of Company names")
         if len(set(companies)) != len(companies):
             _refuse(f"the Companies for {user} contain duplicates")
         supplied.append(user)
@@ -305,6 +305,8 @@ def user_state(users=None):
 def apply_permissions(users=None):
     _require_authority()
     entries = _integration_users(users)
+    if any(not entry["companies"] for entry in entries):
+        _refuse("every integration account must be assigned at least one Company")
     applied = []
     for entry in entries:
         roles = sorted(entry["roles"])
