@@ -263,7 +263,7 @@ def _apply_step(
     journal = journal.with_entry(intent)
     _write_journal(journal, journal_path)
     try:
-        operator.call(step.method, params=dict(step.params))
+        mutation_answer = operator.call(step.method, params=dict(step.params))
     except SiteUnavailable as exc:
         # The request may have reached the Site and completed there. That is not a failure this kit
         # may treat as "nothing happened", so the step is recorded as uncertain and reconciliation is
@@ -279,7 +279,9 @@ def _apply_step(
         )
         _write_journal(journal, journal_path)
         raise
-    verified, detail, uncertain = _verify_step(operator, config, step)
+    verified, detail, uncertain = _verify_step(
+        operator, config, step, mutation_answer=mutation_answer
+    )
     journal = journal.with_entry(
         JournalEntry(
             step=step.name,
@@ -297,7 +299,11 @@ def _apply_step(
 
 
 def _verify_step(
-    operator: SiteOperator, config: StagingConfig, step: Step
+    operator: SiteOperator,
+    config: StagingConfig,
+    step: Step,
+    *,
+    mutation_answer: Any,
 ) -> tuple[bool, str, bool]:
     """Read roles and complete Company permission rows back from the Site."""
     if step.name != APPLY_PERMISSIONS:
@@ -320,6 +326,7 @@ def _verify_step(
         return False, "the Site user_state response has missing or unexpected users", False
     if (
         not isinstance(isolation, Mapping)
+        or set(isolation) != {"isolated", "per_user"}
         or not isinstance(isolation.get("isolated"), bool)
         or not isinstance(isolation.get("per_user"), Mapping)
         or set(isolation["per_user"]) != expected_names
@@ -327,6 +334,15 @@ def _verify_step(
         return False, "the Site isolation response is malformed or has missing users", False
 
     problems = []
+    expected_order = [user.name for user in config.users]
+    if (
+        not isinstance(mutation_answer, Mapping)
+        or set(mutation_answer) != {"applied", "state"}
+        or mutation_answer.get("applied") != expected_order
+        or not isinstance(mutation_answer.get("state"), Mapping)
+        or set(mutation_answer["state"]) != expected_names
+    ):
+        problems.append("apply_permissions returned a malformed or incomplete response")
     expected_companies = {company.name for company in config.companies}
     permission_fields = {
         "name", "user", "allow", "for_value", "apply_to_all_doctypes",
@@ -334,7 +350,7 @@ def _verify_step(
     }
     for configured in config.users:
         actual = state[configured.name]
-        if not isinstance(actual, Mapping):
+        if not isinstance(actual, Mapping) or set(actual) != {"roles", "company_permissions"}:
             problems.append(f"{configured.name}: malformed user state")
             continue
         roles = actual.get("roles")
@@ -350,7 +366,7 @@ def _verify_step(
             continue
         companies = []
         for row in permissions:
-            if not isinstance(row, Mapping) or not permission_fields.issubset(row):
+            if not isinstance(row, Mapping) or set(row) != permission_fields:
                 problems.append(f"{configured.name}: incomplete Company permission row")
                 continue
             company = str(row.get("for_value") or "")
@@ -370,12 +386,33 @@ def _verify_step(
                 f"{configured.name}: Companies expected {sorted(expected_companies)}, found {sorted(companies)}"
             )
         report = isolation["per_user"][configured.name]
-        if not isinstance(report, Mapping) or report.get("ok") is not True:
-            problems.append(f"{configured.name}: the Site isolation result is not successful")
+        required_report = {
+            "ok", "expected", "actual", "missing", "unexpected", "duplicates", "invalid"
+        }
+        if not isinstance(report, Mapping) or set(report) != required_report:
+            problems.append(f"{configured.name}: the Site isolation result has an invalid schema")
+        else:
+            if not isinstance(report.get("ok"), bool):
+                problems.append(f"{configured.name}: the Site isolation result has no boolean status")
+            for field in ("expected", "actual", "missing", "unexpected", "duplicates", "invalid"):
+                if not isinstance(report.get(field), list):
+                    problems.append(f"{configured.name}: the Site isolation field {field} is malformed")
+            if all(isinstance(report.get(field), list) for field in ("missing", "unexpected", "duplicates", "invalid")):
+                if any(not isinstance(value, str) for field in ("missing", "unexpected", "duplicates", "invalid") for value in report[field]):
+                    problems.append(f"{configured.name}: the Site isolation details are malformed")
+            if isinstance(report.get("actual"), list) and report["actual"] != permissions:
+                problems.append(f"{configured.name}: isolation and user_state permission rows disagree")
+            if report.get("ok") is not True:
+                problems.append(f"{configured.name}: the Site isolation result is not successful")
+
+        if isinstance(mutation_answer, Mapping) and isinstance(mutation_answer.get("state"), Mapping):
+            if mutation_answer["state"].get(configured.name) != actual:
+                problems.append(f"{configured.name}: apply response and read-back state disagree")
+
     if isolation["isolated"] is not all(
-        isolation["per_user"][name].get("ok") is True
+        isinstance(isolation["per_user"].get(name), Mapping)
+        and isolation["per_user"][name].get("ok") is True
         for name in expected_names
-        if isinstance(isolation["per_user"][name], Mapping)
     ):
         problems.append("the Site isolation summary contradicts per-user results")
     if problems:
