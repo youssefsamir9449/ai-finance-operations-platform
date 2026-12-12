@@ -72,6 +72,8 @@ class FakeSite:
         ignore_company_update: bool = False,
         partial_user_update: bool = False,
         readback_fails: bool = False,
+        malformed_apply_response: bool = False,
+        malformed_restore_response: bool = False,
     ) -> None:
         self.installed = installed
         self.frappe_version = frappe_version
@@ -94,6 +96,8 @@ class FakeSite:
         self.ignore_company_update = ignore_company_update
         self.partial_user_update = partial_user_update
         self.readback_fails = readback_fails
+        self.malformed_apply_response = malformed_apply_response
+        self.malformed_restore_response = malformed_restore_response
         self.apply_called = False
         self.count_calls = 0
         self.calls: list[tuple[str, dict[str, Any]]] = []
@@ -268,10 +272,11 @@ class FakeSite:
                 )
                 self.state[entry["user"]] = {"roles": roles, "companies": companies}
             self.apply_called = True
-            return {
+            response = {
                 "applied": [entry["user"] for entry in entries],
                 "state": {entry["user"]: self._user_state(entry["user"]) for entry in entries},
             }
+            return {"applied": response["applied"]} if self.malformed_apply_response else response
         if name == "restore_state":
             for user, snapshot in json.loads(params.get("state") or "{}").items():
                 permissions = [dict(row) for row in snapshot.get("company_permissions") or []]
@@ -284,7 +289,11 @@ class FakeSite:
                 user: self._user_state(user)
                 for user in json.loads(params["state"])
             }
-            return {"restored": restored}
+            return (
+                {"restored": list(restored)}
+                if self.malformed_restore_response
+                else {"restored": restored}
+            )
         return {"ok": True}
 
 
@@ -670,6 +679,7 @@ def test_a_step_is_journalled_before_it_is_sent_and_confirmed_after(tmp_path):
         {"ignore_company_update": True},
         {"partial_user_update": True},
         {"verify_mismatch": True},
+        {"malformed_apply_response": True},
     ],
 )
 def test_deploy_never_confirms_silent_or_partial_permission_convergence(tmp_path, mismatch):
@@ -708,6 +718,13 @@ def test_rollback_restores_the_captured_state(tmp_path):
         "roles": [], "company_permissions": [], "companies": []
     }
 
+
+
+def test_rollback_rejects_a_malformed_restore_envelope(tmp_path):
+    fake = FakeSite(state={}, malformed_restore_response=True)
+    journal = deploy_module.deploy(config(), operator=fake)
+    with pytest.raises(SiteUnavailable, match="malformed rollback response"):
+        deploy_module.rollback(journal, operator=fake)
 
 
 def test_rollback_round_trips_every_company_permission_attribute(tmp_path):
