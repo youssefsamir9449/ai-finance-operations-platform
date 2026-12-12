@@ -305,7 +305,12 @@ def _company(entry: Any) -> CompanyConfig:
 def _user(entry: Any) -> IntegrationUser:
     if not isinstance(entry, Mapping):
         raise StagingConfigError(f"an integration user must be an object, not {entry!r}")
-    roles = tuple(str(role).strip() for role in _list(entry, "roles"))
+    raw_roles = _list(entry, "roles")
+    if not all(isinstance(role, str) and role.strip() for role in raw_roles):
+        raise StagingConfigError(f"{entry.get('name')!r} roles must be non-empty role names")
+    roles = tuple(role.strip() for role in raw_roles)
+    if len(roles) != len(set(roles)):
+        raise StagingConfigError(f"{entry.get('name')!r} has duplicate roles")
     unsupported = sorted(set(roles) - ASSIGNABLE_ROLES)
     if unsupported:
         raise StagingConfigError(
