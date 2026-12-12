@@ -49,6 +49,7 @@ from finance_platform.security.gateway import IntegrationGateway
 from finance_platform.storage import ObjectStore
 from finance_platform.storage.sql_approvals import SqlApprovalStore
 from finance_platform.storage.sql_idempotency import SqlIdempotencyStore
+from finance_platform.storage.sql_registry import SqlClientRegistry
 from finance_platform.temporal.activities.ap_invoice import APInvoiceActivities, Extractor
 from finance_platform.temporal.workflows.ap_invoice import SupplierInvoiceWorkflow
 
@@ -85,6 +86,25 @@ def idempotency_store(settings: Settings) -> IdempotencyStore:
     return SqlIdempotencyStore(path)
 
 
+def customer_registry(settings: Settings) -> ClientRegistry:
+    """The customer bindings this deployment reads, or a refusal.
+
+    Staging and Production read them from the durable registry: an in-memory map there would be empty
+    after a restart, different in every process, and blind to a customer provisioned while the worker
+    runs. Local and CI use the in-memory registry, which says in its own name that it is a
+    development convenience.
+    """
+    path = settings.registry_db_path
+    if path:
+        return SqlClientRegistry(path)
+    if settings.environment in (Environment.LOCAL, Environment.CI):
+        return InMemoryClientRegistry()
+    raise ConfigurationError(
+        "no durable customer registry is configured (FINPLAT_REGISTRY_DB_PATH): this deployment "
+        "would run with no customer bindings and a service account that could authorize nothing"
+    )
+
+
 def service_account_for(registry: ClientRegistry) -> ActorContext:
     """The identity privileged activities execute as.
 
@@ -108,7 +128,7 @@ def service_account_for(registry: ClientRegistry) -> ActorContext:
 def build_activities(
     settings: Settings,
     *,
-    registry: InMemoryClientRegistry | None = None,
+    registry: ClientRegistry | None = None,
     store: ObjectStore | None = None,
     extractor: Extractor | None = None,
     idempotency: IdempotencyStore | None = None,
@@ -131,14 +151,7 @@ def build_activities(
         )
 
     if registry is None:
-        if settings.environment not in (Environment.LOCAL, Environment.CI):
-            raise ConfigurationError(
-                "no durable customer registry is configured: this deployment would run with an "
-                "empty in-memory registry, no customer bindings and a service account that could "
-                "authorize nothing. The worker refuses to start instead"
-            )
-        # Local and CI only: an empty registry is a development convenience, named as one.
-        registry = InMemoryClientRegistry()
+        registry = customer_registry(settings)
 
     openbao = OpenBaoClient(
         settings.openbao.base_url or "",
