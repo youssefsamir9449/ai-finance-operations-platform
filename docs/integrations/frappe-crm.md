@@ -1,8 +1,8 @@
 # Frappe CRM integration contract
 
-Upstream: `frappe/crm`, pinned at commit `804e87c532a2ca28d85d0345cdf3f6ff415f9ffc`, licence AGPL-3.0
-(`license.txt` at the pin). Consumed over the Frappe HTTP API, deployed unmodified, and never linked
-into this repository.
+Upstream: `frappe/crm`, pinned for the Agency Site at tag `v16.8.0`, commit
+`b625726a5a02a1610c8e4d79ddc907a5a7220638` (CRM `16.8.0`), licence AGPL-3.0 (`license.txt` at the
+pin). Consumed over the Frappe HTTP API, deployed unmodified, and never linked into this repository.
 
 ## Role in the platform
 
@@ -31,7 +31,7 @@ rescue an empty policy either: the empty allowlist is refused before any create-
 | --- | --- | --- | --- | --- |
 | `CRM Organization` | Yes, `ensure_organization` | No typed update exists, so no | Yes | `organization_name` |
 | `CRM Lead` | Yes, `ensure_lead` | Yes, `update_lead` | Yes | the lead's writable fields: names, contact details, organization, source, industry, job title, website, status, owner, lost reason and notes. `converted` is the CRM's, never the platform's |
-| `CRM Deal` | Yes, `ensure_deal` | No typed update exists, so no | Yes | organization, status, lead, owner, expected value and closure date, currency, and the opportunity-identity field |
+| `CRM Deal` | Yes, `ensure_deal` | Yes, `link_customer` only | Yes | organization, status, lead, owner, expected value and closure date, currency, the opportunity-identity field, and the `erpnext_customer` link. The update policy is exactly `erpnext_customer`: no other Deal field is updatable through this client |
 | `Contact`, `CRM Lead Status`, `CRM Deal Status` | No | No | Yes | read-only: no typed write exists for them |
 
 `platform_operation_key` is create-only and DocType-specific: it is permitted only on the three DocTypes
@@ -42,6 +42,53 @@ it, which is unchanged.
 CRM and the agency's ERPNext are apps on **one agency Frappe Site**, so they share one connection,
 one credential and one transport. They are separated by typed clients and by the roles the
 integration user holds, not by two deployments.
+
+## Customer creation and linking
+
+Upstream CRM 16.8.0 creates an ERPNext `Customer` from a Deal on more than one path. Read at the pin:
+
+| Upstream path | What triggers it | What gates it |
+| --- | --- | --- |
+| `create_customer_in_erpnext` | a `CRM Deal` `on_update` | `ERPNext CRM Settings.enabled`, `create_customer_on_status_change`, and the Deal reaching `deal_status` |
+| `create_customer_on_sales_order` | a `Sales Order` `before_validate` whose `customer` is empty and whose items point at a Quotation carrying `crm_deal` | `enabled` only. It does **not** consult `create_customer_on_status_change` |
+| `check_customer_for_quotation` | a whitelisted call when a Sales Order form is opened from a Deal Quotation with no customer | `enabled` only |
+| `get_local_customer` | not a creation path: the lookup the two above use | returns `Customer.crm_deal`, else `CRM Deal.erpnext_customer` |
+
+So disabling `create_customer_on_status_change` disables the first path and nothing else. The Sales
+Order and Quotation paths still create a Customer for any Deal that has none. The safe control is not a
+setting: it is that the Deal already names a Customer before any commercial document exists, which is
+what `get_local_customer` reads first.
+
+**The platform is the one creation authority.** `onboarding/customer_lifecycle.py` runs one sequence:
+read the Deal and its organization, create or adopt the Customer through
+`AgencyErpNext.ensure_customer` (durable idempotency key `agency:customer:<name>`), write
+`CRM Deal.erpnext_customer`, record `Customer.crm_deal` when the Site has the field and it is empty, and
+only then store the references in the customer registry. Every step reads before it writes, refuses a
+conflict rather than overwriting, and reads back after writing.
+
+**The Customer's identity is the Organization, not a name.** `Customer.platform_crm_organization`
+holds the CRM Organization's document name and is unique on the Site (see
+[erpnext.md](erpnext.md#the-customer-organization-identity-field)); creation is keyed on it, so two
+attempts cannot produce two Customers, and the loser of a unique conflict reads the winner back and
+adopts it. A display name is never an identity: two Organizations may share one.
+
+**One Customer per CRM Organization, not per Deal.** An Organization is the legal counterparty; its
+Deals are opportunities. A second Deal for the same Organization reuses the same Customer and leaves
+`Customer.crm_deal` naming the Deal that created it. A Deal in a different Organization is never
+treated as the same customer: the Deal's own `organization` is read from the CRM and compared, and a
+mismatch is refused.
+
+**The competing hook is disabled, and the platform checks that it is.** Before anything is written, the
+lifecycle reads `ERPNext CRM Settings` through its own resource route
+(`/api/resource/ERPNext CRM Settings/ERPNext CRM Settings`, a read behind Frappe's permission check -
+no RPC is opened for it) and refuses unless `enabled` is set, `create_customer_on_status_change` is
+clear and `is_erpnext_in_different_site` is clear. The first setting is the competing status-change
+hook; the third decides whether the platform's links mean anything on this Site at all. A Site in any
+other shape cannot onboard a customer.
+
+What is not claimed: this is the platform's sequence against the fake Site in `tests/frappe_fake.py`.
+The CRM's native paths have not been exercised on a real Agency Site, and no live Site has confirmed
+that `Customer.crm_deal` exists on it. That remains part of the disposable Bench/Site acceptance run.
 
 ## What was verified, and how
 
@@ -56,14 +103,14 @@ product page, and nothing was exercised against a running Site.
 | `CRM Deal` is autonamed by `naming_series`; `status` is required; `organization`, `lead`, `contact`, `deal_owner`, `expected_deal_value`, `expected_closure_date`, `currency` exist | `crm/fcrm/doctype/crm_deal/crm_deal.json` |
 | `CRM Organization` is autonamed by its `organization_name` field | `crm/fcrm/doctype/crm_organization/crm_organization.json` |
 | `CRM Contacts` is a child table (`istable: 1`); contact records are the framework's `Contact` DocType, which the app extends | `crm/fcrm/doctype/crm_contacts/crm_contacts.json`, `crm/api/contact.py` |
-| The app declares `frappe >=16.63.0,<=17.0.0-dev` and no hard ERPNext dependency | `pyproject.toml` (`[tool.bench.frappe-dependencies]`) |
+| The app declares `frappe >=16.0.0,<17.0.0` and no hard ERPNext dependency | `pyproject.toml` (`[tool.bench.frappe-dependencies]`) |
 | The app integrates with ERPNext rather than merely tolerating it: `crm/integrations/erpnext/*`, doc events on `Quotation` and `Sales Order`, CRM-to-document prefill scripts, and `ERPNext CRM Settings.create_customer_in_erpnext` | `crm/hooks.py`, `crm/fcrm/doctype/erpnext_crm_settings/` |
 | Authentication is the framework's API key/secret pair (`Authorization: token <key>:<secret>`) | the framework's REST layer, used identically by the ERPNext adapter |
 
-The Frappe pin (`fcf94125c523f1eecbd84f5fa4d59233a096b2b9`) is `17.0.0-dev`, which satisfies both the
-CRM app's declared ceiling and ERPNext's declared floor. That is a compatibility statement about the
-pinned source and its declared constraints, not a claim that a Site with all three apps installed
-has been exercised.
+The Agency Site Frappe pin (`314dec450f578db4f4cd1987b152563648b32010`) reports `16.65.0`.
+It satisfies CRM's `>=16.0.0,<17.0.0` and ERPNext's `>=16.60.0,<17.0.0` declared ranges.
+This is source-level compatibility only, not a claim that a Site with all three apps installed has
+been exercised.
 
 ## Authentication and authorization
 

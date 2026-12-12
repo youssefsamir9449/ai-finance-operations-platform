@@ -31,7 +31,7 @@ from finance_platform.integrations.frappe_crm.client import (
     FrappeCrmClient,
 )
 from finance_platform.storage.sql_idempotency import SqlIdempotencyStore
-from tests.frappe_fake import FakeFrappeSite
+from tests.frappe_fake import FakeFrappeSite, frappe_metadata_missing_field_response
 from tests.harness import agency_actor
 
 AGENCY = "Agency Studio LLC"
@@ -97,8 +97,8 @@ def test_an_ensure_is_one_logical_write_even_across_adapter_instances(tmp_path):
     store = SqlIdempotencyStore(tmp_path / "idem.db")
     site = site_with(AGENCY_REQUIRED_DOCTYPES)
 
-    first = agency(site, store).ensure_customer("Acme Trading LLC")
-    second = agency(site, store).ensure_customer("Acme Trading LLC")
+    first = agency(site, store).ensure_customer("Acme Trading LLC", crm_organization="CRM-ORG-0001")
+    second = agency(site, store).ensure_customer("Acme Trading LLC", crm_organization="CRM-ORG-0001")
 
     assert first.name == second.name
     assert first.created is True
@@ -161,7 +161,7 @@ def test_an_ambiguous_create_is_recorded_and_never_retried():
 def test_an_adapter_without_a_store_refuses_to_write():
     site = site_with(AGENCY_REQUIRED_DOCTYPES)
     with pytest.raises(IdempotencyStoreUnavailable):
-        agency(site, None).ensure_customer("Acme Trading LLC")
+        agency(site, None).ensure_customer("Acme Trading LLC", crm_organization="CRM-ORG-0001")
     assert site.writes() == []
 
 
@@ -181,9 +181,7 @@ def test_the_operation_key_is_not_sent_when_the_site_does_not_support_it():
     def handle(request):  # type: ignore[no-untyped-def]
         fields = request.url.params.get("fields", "")
         if "platform_operation_key" in fields:
-            return httpx.Response(
-                417, json={"exc_type": "ValidationError", "exception": "Unknown column"}
-            )
+            return frappe_metadata_missing_field_response("platform_operation_key")
         return original(request)
 
     site.handle = handle  # type: ignore[assignment]

@@ -6,7 +6,7 @@ configured with a different number format, silently produces a false verificatio
 
 The resolution follows the pinned source exactly:
 
-    frappe@fcf94125c523f1eecbd84f5fa4d59233a096b2b9:frappe/model/meta.py::get_field_precision
+    frappe@314dec450f578db4f4cd1987b152563648b32010:frappe/model/meta.py::get_field_precision
       1. an explicit DocField `precision` wins
       2. otherwise a Currency field takes `get_currency_precision()`
       3. otherwise `get_precision_from_currency_format(currency)`

@@ -108,6 +108,20 @@ AGENCY_REQUIRED_DOCTYPES: tuple[str, ...] = (
 #: retried, because nothing could tell a retry from a duplicate.
 AGENCY_OPERATION_KEY_FIELD = "platform_operation_key"
 
+#: The custom field that makes an agency Customer identifiable by the CRM Organization it belongs to.
+#: It holds the CRM Organization's *document name*, never its display name: two Organizations may share
+#: a display name, and a name is not an identity. The field must be unique on the Site - the unique
+#: index is the final control against two Customers for one Organization - and
+#: `customer_organization_identity_supported` is the check that it exists. See
+#: docs/integrations/erpnext.md for the exact definition and the readiness validation.
+CUSTOMER_ORGANIZATION_FIELD = "platform_crm_organization"
+
+#: The custom field Frappe CRM adds to Customer to record the Deal a customer came from. It is the
+#: reverse of the Deal's own `erpnext_customer` field, and it is read-only upstream: the CRM sets it
+#: when the CRM creates a Customer. The platform sets it only when it created the Customer itself and
+#: the field is empty, which is why the write is a single allowlisted field and nothing else.
+CUSTOMER_DEAL_FIELD = "crm_deal"
+
 CUSTOMER_TYPES = ("Company", "Individual")
 PAYMENT_TYPES = ("Receive", "Pay", "Internal Transfer")
 
@@ -999,39 +1013,221 @@ class AgencyErpNext:
         self,
         customer_name: str,
         *,
+        crm_organization: str,
         customer_type: str = "Company",
         customer_group: str = "",
         territory: str = "",
     ) -> AgencyRecord:
-        """Return the agency ERPNext Customer with this name, creating it once.
+        """Return the Customer that belongs to this CRM Organization, creating it once.
 
-        `Customer` is autonamed by a naming series, so the name is the business identity the
-        platform can match on; a replay finds the existing record instead of creating a second one.
+        The identity is the CRM Organization's document name, stored in `platform_crm_organization`,
+        not the Customer's display name: two Organizations may share a display name, and a lookup by
+        name can return the Customer of the wrong one. The field is unique on the Site, so two
+        concurrent creates cannot both succeed - the loser's unique violation is caught here, the
+        winner is read back by identity, and it is adopted rather than a second Customer being made.
         """
         name = _text(customer_name, "customer_name", "ensure_customer")
+        organization = _text(crm_organization, "crm_organization", "ensure_customer")
         if customer_type not in CUSTOMER_TYPES:
             raise AgencyRequestRefused(
                 "ensure_customer",
                 f"customer_type must be one of {', '.join(CUSTOMER_TYPES)}, not {customer_type!r}",
             )
+        existing = self.find_customer_by_organization(organization)
+        if existing:
+            return AgencyRecord(CUSTOMER, existing, created=False)
         self._authorize(AGENCY_READ_OPERATION)
         payload = {
             "customer_name": name,
             "customer_type": customer_type,
             "customer_group": customer_group,
             "territory": territory,
+            CUSTOMER_ORGANIZATION_FIELD: organization,
         }
-        result = self._create_once(
-            operation="ensure_customer",
-            key=f"agency:customer:{name}",
-            doctype=CUSTOMER,
-            payload=payload,
-            identity_keyed=True,
-            find_existing=lambda: self._first_name(
-                CUSTOMER, [["customer_name", "=", name]]
-            ),
-        )
+        try:
+            result = self._create_once(
+                operation="ensure_customer",
+                key=f"agency:customer:{organization}",
+                doctype=CUSTOMER,
+                payload=payload,
+                identity_keyed=True,
+                find_existing=lambda: self.find_customer_by_organization(organization),
+            )
+        except PermanentError:
+            # A unique violation is the other attempt winning the race, not a failure to create.
+            adopted = self.find_customer_by_organization(organization)
+            if adopted:
+                return AgencyRecord(CUSTOMER, adopted, created=False)
+            raise
         return AgencyRecord(CUSTOMER, result.remote_ref, created=result.created)
+
+    def customer_organization_identity_supported(self) -> bool:
+        """Whether the Site's Customer carries the CRM Organization identity field.
+
+        False only when the Site says the field is not there. A credential, permission, transient or
+        malformed failure propagates from the probe, so a probe that could not be taken stops the
+        caller instead of being read as "add a custom field".
+        """
+        return bool(self._transport.supports_field(CUSTOMER, CUSTOMER_ORGANIZATION_FIELD))
+
+    def _require_customer_identity(self, operation: str) -> None:
+        if not self.customer_organization_identity_supported():
+            raise AgencyRequestRefused(
+                operation,
+                f"this Site's {CUSTOMER} has no {CUSTOMER_ORGANIZATION_FIELD} field, so a Customer "
+                "cannot be identified by its CRM Organization. Add the unique custom field described "
+                "in docs/integrations/erpnext.md before onboarding a customer",
+            )
+
+    def find_customer_by_organization(self, crm_organization: str) -> str | None:
+        """The one Customer that belongs to this CRM Organization, or None.
+
+        More than one is a refusal rather than a choice: the identity is supposed to be unique on the
+        Site, and two Customers carrying one Organization is exactly the duplicate this exists to
+        prevent. Neither is adopted.
+        """
+        organization = _text(crm_organization, "crm_organization", "find_customer_by_organization")
+        self._require_customer_identity("find_customer_by_organization")
+        self._authorize(AGENCY_READ_OPERATION)
+        rows = read_complete(
+            self._transport,
+            doctype=CUSTOMER,
+            filters=[[CUSTOMER_ORGANIZATION_FIELD, "=", organization]],
+            fields=["name"],
+            operation="find Customer by CRM Organization",
+        )
+        if not rows:
+            return None
+        if len(rows) > 1:
+            raise AgencyRequestRefused(
+                "find_customer_by_organization",
+                f"{len(rows)} customers carry CRM Organization {organization!r}; the identity is not "
+                "unique on this Site, so none of them is adopted",
+            )
+        name = rows[0].get("name")
+        return str(name) if name else None
+
+    def find_customer_by_deal(self, deal: str) -> str | None:
+        """The Customer that records this Deal as its origin, or None.
+
+        This is the lookup upstream performs first (`Customer.crm_deal`). It matters here because a
+        Customer created before the Organization identity field existed still carries its originating
+        Deal, and adopting it is the difference between one Customer and two.
+        """
+        name = _text(deal, "deal", "find_customer_by_deal")
+        if not self.customer_deal_link_supported():
+            return None
+        self._authorize(AGENCY_READ_OPERATION)
+        rows = read_complete(
+            self._transport,
+            doctype=CUSTOMER,
+            filters=[[CUSTOMER_DEAL_FIELD, "=", name]],
+            fields=["name"],
+            operation="find Customer by originating Deal",
+        )
+        if not rows:
+            return None
+        if len(rows) > 1:
+            raise AgencyRequestRefused(
+                "find_customer_by_deal",
+                f"{len(rows)} customers record Deal {name!r} as their origin; none of them is adopted",
+            )
+        found = rows[0].get("name")
+        return str(found) if found else None
+
+    def customer_organization_link(self, customer: str) -> str:
+        """The CRM Organization this Customer records, or an empty string when it records none."""
+        name = _text(customer, "customer", "customer_organization_link")
+        self._require_customer_identity("customer_organization_link")
+        self._authorize(AGENCY_READ_OPERATION)
+        document = self._transport.get_document(CUSTOMER, name)
+        return str(document.get(CUSTOMER_ORGANIZATION_FIELD) or "")
+
+    def link_customer_organization(self, customer: str, crm_organization: str) -> str:
+        """Record the CRM Organization on a Customer that was created before the field existed.
+
+        Only an empty field is written. A Customer that already names another Organization is refused:
+        rewriting it would move a customer's identity, which is the thing this field exists to stop.
+        """
+        name = _text(customer, "customer", "link_customer_organization")
+        organization = _text(crm_organization, "crm_organization", "link_customer_organization")
+        self._require_customer_identity("link_customer_organization")
+        current = self.customer_organization_link(name)
+        if current:
+            if current != organization:
+                raise AgencyRequestRefused(
+                    "link_customer_organization",
+                    f"customer {name} already records CRM Organization {current!r}; refusing to "
+                    f"replace it with {organization!r}",
+                )
+            return name
+        self._authorize(AGENCY_WRITE_OPERATION)
+        self._transport.update_document(
+            CUSTOMER, name, {CUSTOMER_ORGANIZATION_FIELD: organization}
+        )
+        verified = self.customer_organization_link(name)
+        if verified != organization:
+            raise AgencyRequestRefused(
+                "link_customer_organization",
+                f"the Site did not keep the CRM Organization on customer {name}: it reports "
+                f"{verified!r} after the write",
+            )
+        return name
+
+    def customer_deal_link_supported(self) -> bool:
+        """Whether the Site's Customer carries the CRM's `crm_deal` field.
+
+        A Site without it cannot record which Deal a Customer came from, and the platform does not
+        invent the field: the answer decides whether that link is written or reported as absent.
+        """
+        return bool(self._transport.supports_field(CUSTOMER, CUSTOMER_DEAL_FIELD))
+
+    def customer_deal_link(self, customer: str) -> str:
+        """The Deal this Customer records as its origin, or an empty string when it records none."""
+        name = _text(customer, "customer", "customer_deal_link")
+        self._authorize(AGENCY_READ_OPERATION)
+        document = self._transport.get_document(CUSTOMER, name)
+        return str(document.get(CUSTOMER_DEAL_FIELD) or "")
+
+    def link_customer_to_deal(self, customer: str, deal: str) -> str:
+        """Record the originating Deal on a Customer the platform created, once.
+
+        Upstream sets this field when it creates the Customer. The platform creates the Customer
+        instead, so the field is empty and the provenance would be lost. This writes it, and only it:
+        the read first, the conflict check, the single-field update and the read-back are all here
+        because a silently overwritten link is a customer attached to the wrong deal.
+
+        A Customer that already records a Deal is not rewritten. Whether that Deal is the same one,
+        another Deal of the same organization, or a conflict is the caller's decision, so this method
+        refuses rather than choosing.
+        """
+        customer_name = _text(customer, "customer", "link_customer_to_deal")
+        deal_name = _text(deal, "deal", "link_customer_to_deal")
+        if not self.customer_deal_link_supported():
+            raise AgencyRequestRefused(
+                "link_customer_to_deal",
+                f"this Site's {CUSTOMER} has no {CUSTOMER_DEAL_FIELD} field, so the originating Deal "
+                "cannot be recorded; see docs/integrations/frappe-crm.md",
+            )
+        current = self.customer_deal_link(customer_name)
+        if current:
+            if current != deal_name:
+                raise AgencyRequestRefused(
+                    "link_customer_to_deal",
+                    f"customer {customer_name} already records Deal {current!r}; refusing to replace "
+                    f"it with {deal_name!r}",
+                )
+            return customer_name
+        self._authorize(AGENCY_WRITE_OPERATION)
+        self._transport.update_document(CUSTOMER, customer_name, {CUSTOMER_DEAL_FIELD: deal_name})
+        verified = self.customer_deal_link(customer_name)
+        if verified != deal_name:
+            raise AgencyRequestRefused(
+                "link_customer_to_deal",
+                f"the Site did not keep the Deal link on customer {customer_name}: it reports "
+                f"{verified!r} after the write",
+            )
+        return customer_name
 
     def ensure_project(
         self, project_name: str, *, naming_series: str, company: str = ""

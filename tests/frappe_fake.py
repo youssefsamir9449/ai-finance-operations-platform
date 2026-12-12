@@ -23,6 +23,30 @@ CONDITIONAL_UPDATE_PATH = "/api/method/finance_platform_staging.company_update.c
 COMPLETE_READ_PATH = "/api/method/finance_platform_staging.agency_reads.complete_read"
 COMPANY_SCOPED_DOCTYPES = {"Quotation", "Project", "Timesheet", "Sales Invoice", "Payment Entry"}
 
+def frappe_metadata_missing_field_response(
+    fieldname: str,
+    *,
+    include_exception: bool = False,
+    message: str | None = None,
+) -> httpx.Response:
+    """Build the Frappe 16 REST v1 DataError response for metadata field validation."""
+    error_message = message if message is not None else f"Field not permitted in query: {fieldname}"
+    message_log_entry: dict[str, Any] = {
+        "message": error_message,
+        "title": "Message",
+        "indicator": "red",
+        "raise_exception": 1,
+        "__frappe_exc_id": "missing-field-contract",
+    }
+    body: dict[str, Any] = {
+        "exc_type": "DataError",
+        "_server_messages": json.dumps([json.dumps(message_log_entry)]),
+    }
+    if include_exception:
+        body["exception"] = f"frappe.exceptions.DataError: {error_message}"
+    return httpx.Response(417, json=body)
+
+
 
 @dataclass
 class FakeFrappeSite:

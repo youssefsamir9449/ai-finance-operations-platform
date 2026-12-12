@@ -1,7 +1,8 @@
 # ERPNext integration contract
 
-Upstream: `frappe/erpnext`, reviewed at commit `58f9eef4af9a05a9a37e20d095716f0da49e7edf`
-(default branch `develop`), licence GPL-3.0. Consumed over its HTTP API. No source code copied.
+Upstream: `frappe/erpnext`, pinned for the Agency Site at commit
+`316a03a7b660b672b40f23c75c920128a924669e` (`version-16`, ERPNext `16.63.0`), licence GPL-3.0.
+Consumed over its HTTP API. No source code copied.
 
 The HTTP API itself belongs to the **Frappe framework**, a separate project. Its surface is
 reviewed and pinned in the next section, because the submit path this adapter uses is defined there,
@@ -57,6 +58,12 @@ accounts, reconciliation, accounting periods and financial statements.
 The platform creates drafts, submits only after an authorised approval, and verifies the result by
 reading it back. It stores no balances.
 
+An agency `Customer` is created through `AgencyErpNext.ensure_customer` and nowhere else in the
+platform: the call is keyed by the Customer's business name through the durable idempotency writer, so a
+replay finds the record it created rather than a second one. `onboarding/customer_lifecycle.py` is the
+one caller that ties that creation to a CRM Deal; see `docs/integrations/frappe-crm.md` for the
+upstream CRM paths it has to pre-empt and for the link fields it writes.
+
 ## What was verified in the source
 
 | Fact | Where |
@@ -76,10 +83,11 @@ was **not** verified against a running Site in this bootstrap, because no Site e
 | Fact | Value |
 | --- | --- |
 | Repository | `frappe/frappe` |
-| Pinned commit | `fcf94125c523f1eecbd84f5fa4d59233a096b2b9` (tip of `develop` on 2026-12-11) |
-| Version at that commit | `17.0.0-dev` (`frappe/__init__.py`) |
+| Pinned commit | `314dec450f578db4f4cd1987b152563648b32010` (Agency Site pin on `version-16`, reviewed 2026-12-12) |
+| Version at that commit | `16.65.0` (`frappe/__init__.py`) |
 | Licence | MIT (`LICENSE`) |
-| Compatibility with the pinned ERPNext | ERPNext's `pyproject.toml` declares `[tool.bench.frappe-dependencies] frappe = ">=17.0.0-dev,<18.0.0"`, which is the 17 development line this commit is on |
+| Python requirement | `>=3.14,<3.15` |
+| Compatibility with the pinned ERPNext | ERPNext `16.63.0` declares Frappe `>=16.60.0,<17.0.0`, satisfied by `16.65.0` |
 
 ### Two API versions exist at the same time
 
@@ -91,21 +99,16 @@ was **not** verified against a running Site in this bootstrap, because no Site e
 | Update | `PUT /api/resource/<DocType>/<name>` | `PUT /api/v2/document/<DocType>/<name>` |
 | Run a document method (submit, cancel) | `POST /api/method/frappe.client.submit` | `POST /api/v2/document/<DocType>/<name>/method/<method>` (`frappe/api/v2.py::execute_doc_method`) |
 | Authentication | `Authorization: token <api_key>:<api_secret>` (or a session cookie) | same |
-| Permissions | the calling user's role permissions and document-level rules | same, plus `doc.check_permission(...)` before the method runs (`frappe/api/v2.py:453`) |
+| Permissions | the calling user's role permissions and document-level rules | same, plus `doc.check_permission(...)` before the method runs (`frappe/api/v2.py::execute_doc_method`) |
 | Error shape | HTTP status with a JSON body carrying `exc_type`, `exception`, and `_server_messages` for validation failures | same family |
 
-### `frappe.client.submit` is deprecated
+### Submit path on the Frappe 16 baseline
 
-At the pinned commit, `frappe/client.py:392` defines `submit(doc)` and calls:
-
-```
-deprecation_warning("2026-12-03", "v18",
-    "frappe.client.submit is deprecated, use POST /api/v2/document/<doctype>/<name>/method/submit.")
-```
-
-So the RPC still works today and is scheduled for removal in v18. Pinning a new integration on it
-would be pinning on a deprecated call. The adapter therefore uses the **v2 document method by
-default** and keeps the v1 RPC only as an explicit compatibility path.
+The pinned Frappe 16 source still exposes `frappe.client.submit(doc)` through the v1 RPC and does
+not carry the deprecation warning added on a later development line. The platform nevertheless
+uses the **v2 document method by default** for ERPNext submission, while retaining the v1 RPC as an
+explicit compatibility path for customer Sites whose configured adapter version is `v1`. The API
+version is a Site-level adapter setting, not a global customer-site upgrade requirement.
 
 ## Contract implemented by this platform
 
@@ -121,7 +124,7 @@ the verification step depends on.
 | Create a draft | `POST /api/resource/{doctype}` | Create the Purchase Invoice draft from the approved payload |
 | Update a draft | `PUT /api/resource/{doctype}/{name}` | Correct a draft before approval |
 | Submit (default) | `POST /api/v2/document/<DocType>/<name>/method/submit` | Submit after approval, on a Site that exposes v2 |
-| Submit (v1 compatibility) | `POST /api/method/frappe.client.submit` with `{"doc": {...}}` | Submit on a Site without v2; deprecated upstream, removed in v18 |
+| Submit (v1 compatibility) | `POST /api/method/frappe.client.submit` with `{"doc": {...}}` | Supported by the pinned Frappe 16.65.0 Site when v2 is unavailable; later Frappe development lines deprecate it for removal in v18 |
 | List with filters | `GET /api/resource/{doctype}?filters=[...]&fields=[...]&limit_start=N&order_by=...` | Ordinary permission-filtered reads and paged reads of GL entries; **not** proof of complete Purchase Invoice matching |
 | Complete Purchase Invoice matching | `GET /api/method/finance_platform.api.find_purchase_invoice_matches?company=...&bill_no=...&supplier=...` | Establish the complete matching set before adoption, through the required Site-side extension |
 | Atomic Purchase Invoice ensure | `POST /api/method/finance_platform.api.ensure_purchase_invoice_draft` (body: `company`, `bill_no`, `supplier`, `document`) | Create the Draft or return the invoice that already owns the identity, in one Site transaction |
@@ -443,9 +446,10 @@ GET /api/v2/doctype/GL Entry/count?filters=[["voucher_no","=","PI-0001"],...]
 -> {"data": 3}
 ```
 
-The v1 `frappe.client.get_count` RPC is deprecated upstream and is **not** used, not even as a
-fallback: the adapter reads only the `data` envelope, and a `message` envelope, a null, a boolean, a
-string, a negative number or a missing key all fail closed.
+The v1 `frappe.client.get_count` RPC remains present in the pinned Frappe 16.65.0 source, but
+this adapter does **not** use it or fall back to it. It uses the v2 count route above. Later Frappe
+development lines deprecate the v1 RPC for removal in v18. The adapter reads only the `data` envelope,
+and a `message` envelope, a null, a boolean, a string, a negative number or a missing key all fail closed.
 
 A count alone cannot prove a set is complete in either direction, so the adapter:
 
@@ -605,6 +609,34 @@ needs the Site to carry the platform's key, which stock ERPNext does not do:
   platform prefers a blocked operation to a duplicate invoice.
 - No claim is made that this field exists on any real Site: none has been inspected.
 
+### The Customer Organization identity field
+
+An agency `Customer` is identified by the CRM Organization it belongs to, never by its display name:
+two Organizations may share a name, and a lookup by name can return the wrong one. The identity is a
+custom field the Agency Site administrator adds as part of the deployment.
+
+| Property | Value |
+| --- | --- |
+| DocType | `Customer` |
+| Fieldname | `platform_crm_organization` |
+| Label | CRM Organization |
+| Fieldtype | `Data` |
+| Unique | **yes.** The unique index is what makes two Customers for one Organization impossible rather than unlikely, and it is the final control under concurrent creation |
+| Read only | no: the platform writes it once, when it adopts a Customer created before the field existed |
+| Hidden, no copy | yes: hidden on the Customer form and excluded from copy, so a duplicated Customer cannot carry another customer's identity |
+
+What it holds is the CRM Organization's **document name** (`CRM Organization.name`), not its
+`organization_name` display name.
+
+Readiness: `AgencyErpNext.customer_organization_identity_supported()` probes the field with
+`supports_field`, and both `find_customer_by_organization` and `ensure_customer` refuse when it is
+missing - an Agency Site without the field cannot onboard a customer at all. The platform does not
+create the field itself: it does not write DocType metadata.
+
+What the platform cannot establish through the REST surface is whether the Site actually enforces the
+unique index under concurrent inserts. That is a deployment prerequisite and part of the disposable
+Site acceptance run, not something this repository assumes.
+
 ## What the platform never does
 
 - Never writes to a Site other than the one bound to the customer in the client-site registry.
@@ -620,7 +652,7 @@ needs the Site to carry the platform's key, which stock ERPNext does not do:
 
 Four states, kept apart on purpose. Nothing below claims live verification.
 
-**Confirmed against the pinned upstream source** (`frappe@fcf9412`, `erpnext@58f9eef`):
+**Confirmed against the pinned upstream source** (`frappe@314dec4`, `erpnext@316a03a`):
 
 - the GL Entry field list, `debit`/`credit` as Currency fields on `Company:company:default_currency`
   with no explicit `precision`;

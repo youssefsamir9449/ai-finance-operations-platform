@@ -30,6 +30,7 @@ from pydantic import SecretStr
 from finance_platform.integrations.base import (
     AuthenticationError,
     CapabilityReason,
+    ExternalServiceError,
     ForbiddenError,
     HttpAdapter,
     MalformedResponse,
@@ -483,20 +484,45 @@ class FrappeClient(HttpAdapter):
     def supports_field(self, doctype: str, fieldname: str) -> bool:
         """Whether this Site can return and filter on `fieldname` for `doctype`.
 
-        Used for the custom fields the platform relies on for remote idempotency and opportunity
-        identity. Frappe refuses a query that names a field the DocType does not have, so an
-        explicit refusal means "not supported", and any other failure propagates: a probe that could
-        not be taken must not be read as support.
+        Used for the custom fields the platform relies on for remote idempotency, opportunity identity
+        and the customer's Organization identity. Three answers, not two: True when the probe
+        succeeded, False only when the Site positively said the field is not on the DocType, and an
+        exception when the probe could not be taken. The distinction matters because the two negative
+        answers lead to different decisions - "the field is missing" lets a caller work without it, and
+        "the probe failed" must stop the caller rather than let it proceed as if the field were absent.
         """
         try:
             self.find_documents(
                 doctype, [], fields=["name", fieldname], limit=1, order_by="modified desc"
             )
-        except PermanentError:
-            return False
+        except ExternalServiceError as exc:
+            if _names_a_missing_field(exc, fieldname):
+                return False
+            raise
         return True
 
 
+def _names_a_missing_field(error: ExternalServiceError, fieldname: str) -> bool:
+    """Whether Frappe metadata validation rejected exactly the requested field.
+
+    GET /api/resource/<doctype> reaches frappe.client.get_list(), whose validate_args() calls
+    reportview.validate_fields(). A field absent from DocType metadata is raised as DataError
+    (HTTP 417). The REST v1 response carries exc_type="DataError" and its message in
+    _server_messages; when traceback disclosure is enabled, exception contains the final
+    DataError line instead. Accept only those exact structured signatures.
+
+    MariaDB OperationalError 1054 is deliberately not treated as field absence: it means
+    metadata accepted the field but the physical table column is missing, a separate schema
+    failure that must propagate.
+    """
+    if error.status_code != 417 or error.code != "DataError":
+        return False
+
+    expected = f"Field not permitted in query: {fieldname}"
+    return error.message in {
+        f"417: {expected}",
+        f"417: frappe.exceptions.DataError: {expected}",
+    }
 def _same_authority(left: OperationAuthorizer, right: OperationAuthorizer) -> bool:
     """Whether two authorizers describe the same boundary, Site and subject."""
     if left is right:

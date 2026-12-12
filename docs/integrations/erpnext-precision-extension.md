@@ -7,7 +7,7 @@ it, no customer Site runs it, and precision verification stays unavailable until
 
 ## Why standard REST is not enough
 
-Confirmed at `frappe/frappe@fcf94125c523f1eecbd84f5fa4d59233a096b2b9`:
+Confirmed at `frappe/frappe@314dec450f578db4f4cd1987b152563648b32010`:
 
 | Fact | Source |
 | --- | --- |

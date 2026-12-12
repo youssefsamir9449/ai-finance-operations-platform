@@ -7,7 +7,7 @@ name = "finance-platform"
 version = "0.1.0"
 description = "Thin integration platform for an AI-operated finance operations agency"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.14,<3.15"
 license = { text = "Proprietary" }
 dependencies = [
     "fastapi>=0.110",
@@ -44,7 +44,7 @@ markers = [
 
 [tool.pyright]
 include = ["src/finance_platform"]
-pythonVersion = "3.10"
+pythonVersion = "3.14"
 typeCheckingMode = "strict"
 reportMissingImports = "error"
 reportMissingTypeStubs = "none"

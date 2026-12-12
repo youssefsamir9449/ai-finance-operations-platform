@@ -14,6 +14,7 @@ reference preserved.
 | Agency projects, tasks and timesheets | Agency ERPNext | `agency_project` reference, and a task reference on a process step that created one | Status and time are ERPNext's; the platform does not mirror them |
 | Agency staff and teams | Agency ERPNext / Frappe HR (optional) | nothing | Approver identity comes from platform identity |
 | Customer identity mapping | This platform | `customer_id`, the agency ERPNext `Customer` name, the customer's Site name and legal entity codes | The one place the cross-system mapping lives |
+| Creation of an agency ERPNext `Customer` for a CRM-originated customer | This platform (`onboarding/customer_lifecycle.py`) | the `crm_organization`, `crm_deal` and `erpnext_customer` references, once the links exist on both sides | The CRM can also create a Customer from a Deal on its own Sales Order and Quotation paths; the platform links the Customer to the Deal first so those paths find it instead of creating a second one. One Customer per CRM Organization, not per Deal |
 | Finance process instance state | Temporal | a derived, rebuildable projection for the control interface | Projection rows carry `workflow_id`, `run_id`, `state`, `updated_at`, marked derived |
 | Finance process definitions and policies | This platform | versioned policy documents, rule configuration | Code and config in this repository |
 | Agent definitions, teams, runs, tool calls, budgets | Euron | `euron_project_id`, `euron_agent_id`, `euron_run_id` references | Run history is never mirrored |

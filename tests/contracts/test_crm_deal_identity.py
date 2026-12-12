@@ -20,7 +20,7 @@ from finance_platform.integrations.frappe_crm.client import (
     DEAL_IDENTITY_FIELD,
     FrappeCrmClient,
 )
-from tests.frappe_fake import FakeFrappeSite
+from tests.frappe_fake import FakeFrappeSite, frappe_metadata_missing_field_response
 from tests.harness import agency_actor
 
 AGENCY = "Agency Studio LLC"
@@ -136,10 +136,7 @@ def test_a_site_without_the_identity_field_cannot_create_a_deal():
         if request.method == "GET" and DEAL_IDENTITY_FIELD in request.url.params.get(
             "fields", ""
         ):
-            return httpx.Response(
-                417,
-                json={"exc_type": "ValidationError", "exception": "Unknown column"},
-            )
+            return frappe_metadata_missing_field_response(DEAL_IDENTITY_FIELD)
         return original(request)
 
     site.handle = handle  # type: ignore[assignment]

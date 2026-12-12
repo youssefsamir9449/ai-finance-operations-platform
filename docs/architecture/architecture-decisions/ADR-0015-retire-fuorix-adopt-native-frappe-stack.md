@@ -46,6 +46,8 @@ systems that own the records.
 - **Isolation stays where it was.** The agency's Frappe Site is not a customer Site. Customer
   finance work still runs per customer, against that customer's own Site, with its own credentials.
 
+> **Version-baseline note (2026-12-12):** The pins below record the original 2026-12-11 decision. The Agency Site version baseline is superseded by [ADR-0016](ADR-0016-agency-site-frappe-16-baseline.md); the system ownership and customer-isolation decisions in this ADR remain in force.
+
 ### Version compatibility (verified from the pins, not from product pages)
 
 | App | Pin | Declared Frappe dependency |

@@ -1,15 +1,16 @@
 # Source repository inventory
 
-Every repository below was cloned at its default branch and pinned to the exact commit shown.
-"Verified" means the fact was read in the checked-out source at that commit, not taken from a
-README. Shallow clones (`--depth 1`, tree-only for the largest repositories) were used; the SHA is
-the tip of the default branch at review time (2026-12-11).
+Every repository below was inspected at the exact source ref and commit shown. "Verified" means the
+fact was read in the checked-out source at that commit, not taken from a README. Shallow clones
+(`--depth 1`, tree-only for the largest repositories) were used. The Agency Site Frappe stack pins
+were refreshed from their `version-16` refs and the CRM `v16.8.0` tag on 2026-12-12; other entries
+retain their recorded review pins.
 
 | # | Repository | Role | Default branch | Pinned commit | Licence | Language |
 | --- | --- | --- | --- | --- | --- | --- |
 | 1 | `ahmadshahzadl/agency-ops` (Fuorix) | Agency operations — **retired, see ADR-0015** | `main` | `4237e223377564f1bc3fbbc4e944d259ea48608d` | GPL-3.0 | Python / TypeScript |
 | 2 | `euron-sde-team/euron-open-agent-os` | Agent runtime | `main` | `5b5545edb03871171eaaa1dc78fed252e7c5cf87` | MIT | Python / TypeScript |
-| 3 | `frappe/erpnext` | Accounting system of record | `develop` | `58f9eef4af9a05a9a37e20d095716f0da49e7edf` | GPL-3.0 | Python |
+| 3 | `frappe/erpnext` | Accounting system of record and agency ERP | `version-16` | `316a03a7b660b672b40f23c75c920128a924669e` | GPL-3.0 | Python |
 | 4 | `frappe/press` | Site infrastructure | `develop` | `f8fd8382f5e10ab9a50f1d3f56d161ff3375da46` | AGPL-3.0 | Python |
 | 5 | `temporalio/temporal` | Process engine | `main` | `16fab0b0b03fe213cb1aa4a107643c52a52395e4` | MIT | Go |
 | 6 | `docling-project/docling` | Document extraction | `main` | `b7d528cc60cfd43866ffe592d7de0eb7e258e50d` | MIT | Python |
@@ -19,7 +20,8 @@ the tip of the default branch at review time (2026-12-11).
 | 10 | `seaweedfs/seaweedfs` | Optional object storage | `master` | `cce38ad8752f127a54bd5b98ec7c98b25ee87be1` | Apache-2.0 | Go |
 | 11 | `langfuse/langfuse` | Optional LLM traces | `main` | `7960405b5ccea0da2dd41272f317ee71d3143502` | MIT + separate `ee/` terms | TypeScript |
 | 12 | `youssefsamir9449/ai-finance-operations-company` | Previous implementation, reference only | `main` | `412d7e89e177bb4bb3d100a177e68a8e80dc6` | none declared | Python / TypeScript |
-| 13 | `frappe/frappe` | The HTTP API and permission layer under ERPNext | `develop` | `fcf94125c523f1eecbd84f5fa4d59233a096b2b9` | MIT | Python |
+| 13 | `frappe/frappe` | The HTTP API and permission layer under ERPNext | `version-16` | `314dec450f578db4f4cd1987b152563648b32010` | MIT | Python |
+| 14 | `frappe/crm` | Agency sales CRM | `v16.8.0` | `b625726a5a02a1610c8e4d79ddc907a5a7220638` | AGPL-3.0 | Python / TypeScript |
 
 ## What was inspected, per repository
 
@@ -57,7 +59,9 @@ here is an active dependency, and no Fuorix code was ever copied into this repos
 
 ### 3. ERPNext (`frappe/erpnext`) — GPL-3.0
 
-- 6,126 files at the pinned commit.
+- Agency Site pin: `316a03a7b660b672b40f23c75c920128a924669e` (`version-16`); `erpnext/__init__.py` reports `16.63.0`.
+- `pyproject.toml` requires Python `>=3.14` and declares Frappe `>=16.60.0,<17.0.0`, satisfied by the Agency Site's Frappe 16.65.0 pin.
+- The v16 pin was checked specifically for Purchase Invoice, GL Entry and GL posting behaviour.
 - `erpnext/accounts/doctype/purchase_invoice/{purchase_invoice.py,purchase_invoice.json}`:
   controller with `validate`, `before_submit`, `on_submit`; document schema.
 - `erpnext/accounts/doctype/journal_entry/journal_entry.py`: `validate`, `submit`, `on_submit`.
@@ -141,18 +145,31 @@ here is an active dependency, and no Fuorix code was ever copied into this repos
 Added because ERPNext's HTTP API is the framework's, not ERPNext's: the submit path, the two API
 versions and the permission checks all live here.
 
-- Pinned `fcf94125c523f1eecbd84f5fa4d59233a096b2b9`, the tip of `develop` on 2026-12-11;
-  `frappe/__init__.py` reports `__version__ = "17.0.0-dev"`; `LICENSE` is MIT.
-- Compatibility: the pinned ERPNext declares `[tool.bench.frappe-dependencies] frappe =
-  ">=17.0.0-dev,<18.0.0"` in its `pyproject.toml`, which this commit satisfies.
-- `frappe/client.py:392`: `submit(doc)` carries `deprecation_warning("2026-12-03", "v18",
-  "frappe.client.submit is deprecated, use POST /api/v2/document/<doctype>/<name>/method/submit.")`.
-- `frappe/api/v2.py:436`: `execute_doc_method(doctype, name, method)`, which loads the document,
-  checks `doc.is_whitelisted(method)`, then `doc.check_permission(PERMISSION_MAP[request.method])`
-  before running the method.
+- Agency Site pin: `314dec450f578db4f4cd1987b152563648b32010` on `version-16`; `frappe/__init__.py`
+  reports `__version__ = "16.65.0"`; `pyproject.toml` requires Python `>=3.14,<3.15`; `LICENSE` is MIT.
+- Compatibility: the Agency ERPNext pin declares Frappe `>=16.60.0,<17.0.0`, which this commit
+  satisfies. Frappe CRM `v16.8.0` declares `>=16.0.0,<17.0.0`, also satisfied.
+- `frappe/api/v2.py`: `execute_doc_method(doctype, name, method)` loads the document, checks the
+  whitelisted method and the permission required for the request before running it; the same module
+  defines the v2 document and DocType-count routes used by the adapters.
 - `frappe/api/__init__.py`: `/api/method/*` and `/api/resource/*` (v1) and a submount at `/api/v2`.
-- Not inspected: the ORM, the background job system, the UI, the site layer. Only the HTTP surface
-  and the permission call site were read.
+- The adapter-facing API paths were inspected at this pin. This is source-level compatibility, not
+  evidence from a running Site.
+
+### 14. Frappe CRM (`frappe/crm`) — AGPL-3.0
+
+- Agency Site pin: tag `v16.8.0`, exact commit `b625726a5a02a1610c8e4d79ddc907a5a7220638`;
+  `crm/__init__.py` reports `16.8.0`; `LICENSE` is AGPL-3.0.
+- `pyproject.toml` declares Frappe `>=16.0.0,<17.0.0` and Python `>=3.10`; the shared Agency
+  Bench uses Python 3.14 because the Frappe Framework pin requires it.
+- `crm/fcrm/doctype/` contains `CRM Lead`, `CRM Deal`, `CRM Organization`, `CRM Lead Status`,
+  `CRM Deal Status` and `ERPNext CRM Settings`; the v16.8.0 hooks include ERPNext document events
+  and the Quotation/Sales Order CRM integration.
+- The CRM app is installed only on the agency Site by this baseline.
+
+The Frappe 16 / ERPNext 16 / CRM 16.8.0 source pins used by the Agency Site are recorded in
+[ADR-0016](../architecture/architecture-decisions/ADR-0016-agency-site-frappe-16-baseline.md)
+and [the Agency Site lock](../../deploy/agency-site/apps.lock.json).
 
 ## Review limitations
 
