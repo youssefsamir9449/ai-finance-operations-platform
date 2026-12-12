@@ -339,20 +339,25 @@ they are not interchangeable:
 It calls exactly one named POST endpoint,
 `finance_platform_staging.agency_reads.complete_read`, and the platform has no fallback to the old
 multi-request algorithm. The Site validates the fixed agency DocType allowlist, filter operators and
-fields against Frappe metadata, then uses permission-aware `frappe.get_list()` in deterministic
-`name asc` order. It verifies MariaDB, an active non-autocommit Frappe request transaction, session
-`REPEATABLE READ`, and InnoDB for the document and permission tables before reading. Every bounded
-page is therefore evaluated inside the same transaction-level snapshot. Short non-empty pages advance
-by the count actually returned; the endpoint completes only on an empty page in that snapshot. It
-refuses malformed rows, missing or duplicate identities, missing requested fields, foreign Company
-rows, unverifiable transaction/engine settings and any result beyond the 500-row maximum.
+fields against Frappe metadata, then invokes permission-aware `frappe.get_list()` exactly once with
+`order_by="name asc"`, `start=0` and `page_length=501`. The accepted maximum is fixed at 500;
+501 or more visible rows cause immediate refusal. There is no OFFSET pagination, page accumulation,
+second COUNT or overflow query.
 
-For Company-scoped agency DocTypes, the transport supplies its bound Company filter and the Site
-independently checks it against `frappe.conf["finance_platform_staging_agency_company"]`. Frappe's
-permission-aware list API continues to enforce the integration user's document permissions, User
-Permissions, shares and permission-query conditions. This describes the endpoint's fail-closed code
-contract; no live Frappe Site or MariaDB execution has verified it yet, so Gate A18 remains
-`BLOCKED`.
+Frappe 15's `get_list()` delegates to `DatabaseQuery.execute()`, which checks read permission,
+builds role/User Permission, owner/share and permission-query conditions, applies field-level read
+permissions, and executes the bounded list query. One invocation prevents page-to-page rebuilding of
+those effective conditions. It does not snapshot Redis caches, invalidations or arbitrary permission
+hook state inside MariaDB. Those inputs are evaluated according to Frappe's normal semantics during
+the single call. If field-level permissions remove a requested field, the endpoint refuses the result.
+
+The Site retains its MariaDB, active non-autocommit request transaction, session `REPEATABLE READ`
+and InnoDB prerequisites for the document and checked permission tables. For Company-scoped agency
+DocTypes, the transport supplies its bound Company filter and the Site independently checks it against
+`frappe.conf["finance_platform_staging_agency_company"]`. Frappe's permission-aware list API continues
+to enforce the integration user's document permissions, User Permissions, shares and permission-query
+conditions. No live Frappe Site or MariaDB execution has verified these requirements yet, so Gate A18
+remains `BLOCKED`.
 
 
 The pre-reads that decide whether a record is adopted (`ensure_customer`, `ensure_project`,
