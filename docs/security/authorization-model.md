@@ -203,17 +203,24 @@ Site: no real Site has been read, so nothing here establishes what a Site's own 
 ### Updates, and the ownership they require
 
 An update payload that omits `company` says nothing about which Company the document on the Site
-belongs to: the field is simply not changed. So a Company-scoped update first establishes ownership
-through the same authorized, Company-checked read path, and refuses a document that belongs to another
-Company, names none, or cannot be read at all - all before the `PUT` is sent. The response is checked
-again, so an update whose answer names another Company, or names none, is refused rather than reported
-as a successful, verified write. An update therefore needs read authority as well as write authority.
+belongs to: the field is simply not changed. A read followed by a `PUT` cannot close that either: the
+read proves something that may no longer be true when the write lands, and Frappe's REST resource
+routes offer no conditional update on a field value.
 
-This is a precondition check, not a lock. Frappe's REST surface offers no conditional update on a field
-value, so a Company change between that read and the `PUT` is not prevented here. Closing that residual
-needs controls outside this process: the Site's own role permissions (Gate A18, never inspected on a
-real Site) and the network policy in front of it. It is stated here rather than presented as atomicity
-the platform does not have.
+So a Company-scoped document is not written through the resource routes at all. The transport refuses
+that path and sends one named Site-side method instead
+(`finance_platform_staging.company_update.conditional_update`), which takes a row lock on the document,
+reads the Company that lock protects, refuses a document in another Company or in none, refuses any
+attempt to change the Company, checks the calling user's own write permission, and applies an
+allowlisted field set inside that one transaction. The client refuses a payload outside the allowlist,
+refuses a response that does not name the transport's Company, and refuses a response that does not say
+the change was applied. An update therefore needs write authority, and the atomicity it relies on is the
+Site's transaction, not the platform's ordering.
+
+What this does not establish: that the Site-side method behaves as documented. It has never run on a
+Site, so the platform treats it as absent until a Site reports it installed and refuses a
+Company-scoped update rather than falling back to the unlocked path. That evidence is Gate A18, and it
+is `BLOCKED`; `docs/security/a18-site-permissions.md` states what would close it.
 
 ### Call sites reviewed, and the ones that stay outside this boundary
 

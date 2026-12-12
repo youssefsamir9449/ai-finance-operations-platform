@@ -370,14 +370,15 @@ def test_a_direct_update_cannot_move_a_record_to_another_company():
     assert fake.requests == []
 
 
-def test_a_direct_update_that_does_not_touch_the_company_is_allowed():
+def test_a_direct_update_that_does_not_touch_the_company_is_refused_too():
+    """The rule is in the choke point, so reaching it directly changes nothing."""
     fake = site()
     fake.rows[PROJECT] = [{"name": "PROJ-0001", "company": AGENCY}]
-    response = site_client(fake).request(
-        "PUT", f"/api/resource/{PROJECT}/PROJ-0001", json={"status": "Open"}
-    )
-    assert response.status_code == 200
-    assert fake.requests[-1][3] == {"status": "Open"}
+    with pytest.raises(AgencyRequestRefused):
+        site_client(fake).request(
+            "PUT", f"/api/resource/{PROJECT}/PROJ-0001", json={"status": "Open"}
+        )
+    assert fake.requests == []
 
 
 def test_a_direct_single_document_read_is_company_checked():
@@ -557,52 +558,81 @@ def _json_response(body: Any):  # type: ignore[no-untyped-def]
     return httpx.Response(200, json=body)
 
 
-# -- updates: ownership is established before the PUT --------------------
+# -- updates: a PUT cannot prove the Company, so a Company-scoped update is not a PUT ----
 def _owned(doctype: str, name: str, company: str) -> dict[str, Any]:
     return {"name": name, "company": company, "status": "Open"}
 
 
 @pytest.mark.parametrize("doctype", sorted(AGENCY_COMPANY_SCOPED_DOCTYPES))
-def test_a_partial_update_of_an_agency_owned_document_is_allowed(doctype: str):
+def test_a_partial_update_of_an_agency_owned_document_is_applied_through_the_site_method(
+    doctype: str,
+):
+    """The update happens, and it happens in one Site-side operation that answers with the Company."""
     fake = site()
     fake.rows[doctype] = [_owned(doctype, f"{doctype}-1", AGENCY)]
-    updated = site_client(fake).update_document(doctype, f"{doctype}-1", {"status": "Closed"})
-    assert updated["status"] == "Closed"
-    assert [method for method, _path, _params, _payload in fake.requests] == ["GET", "PUT"]
+    answered = site_client(fake).conditional_company_update(
+        doctype, f"{doctype}-1", {"status": "Closed"}
+    )
+    assert answered["updated"] is True
+    assert answered["company"] == AGENCY
+    assert fake.rows[doctype][0]["status"] == "Closed"
+    assert [method for method, _path, _params, _payload in fake.requests] == ["POST"]
 
 
 @pytest.mark.parametrize("doctype", sorted(AGENCY_COMPANY_SCOPED_DOCTYPES))
-def test_a_partial_update_of_another_companys_document_is_refused_before_the_put(doctype: str):
+def test_a_resource_route_update_of_a_company_scoped_document_is_refused(doctype: str):
+    """The REST update path is closed, not documented: nothing is sent, so there is no window."""
+    fake = site()
+    fake.rows[doctype] = [_owned(doctype, f"{doctype}-1", AGENCY)]
+    with pytest.raises(AgencyRequestRefused):
+        site_client(fake).update_document(doctype, f"{doctype}-1", {"status": "Closed"})
+    assert fake.requests == []
+
+
+@pytest.mark.parametrize("doctype", sorted(AGENCY_COMPANY_SCOPED_DOCTYPES))
+def test_a_partial_update_of_another_companys_document_is_refused(doctype: str):
+    """The Site refuses it, and the refusal is the platform's: the change is not reported as made."""
     fake = site()
     fake.rows[doctype] = [_owned(doctype, f"{doctype}-1", OTHER_COMPANY)]
     with pytest.raises(AgencyRequestRefused):
-        site_client(fake).update_document(doctype, f"{doctype}-1", {"status": "Closed"})
-    assert [method for method, _path, _params, _payload in fake.requests] == ["GET"]
+        site_client(fake).conditional_company_update(doctype, f"{doctype}-1", {"status": "Closed"})
+    assert fake.rows[doctype][0]["status"] == "Open"
 
 
-def test_an_update_of_a_document_that_names_no_company_is_refused_before_the_put():
+def test_an_update_of_a_document_that_names_no_company_is_refused():
     fake = site()
     fake.rows[PROJECT] = [{"name": "PROJ-0001", "project_name": "Unattributed"}]
     with pytest.raises(AgencyRequestRefused):
-        site_client(fake).update_document(PROJECT, "PROJ-0001", {"status": "Closed"})
-    assert [method for method, _path, _params, _payload in fake.requests] == ["GET"]
+        site_client(fake).conditional_company_update(PROJECT, "PROJ-0001", {"status": "Closed"})
+    assert fake.rows[PROJECT][0].get("status") is None
 
 
-def test_an_update_whose_ownership_cannot_be_established_is_refused_before_the_put():
-    """A document the Site does not have cannot be shown to be the agency's, so nothing is sent."""
-    from finance_platform.integrations.base import NotFoundError
-
+def test_an_update_of_a_document_the_site_does_not_have_is_refused():
     fake = site()
-    with pytest.raises(NotFoundError):
-        site_client(fake).update_document(PROJECT, "PROJ-MISSING", {"status": "Closed"})
-    assert [method for method, _path, _params, _payload in fake.requests] == ["GET"]
+    with pytest.raises(AgencyRequestRefused):
+        site_client(fake).conditional_company_update(PROJECT, "PROJ-MISSING", {"status": "Closed"})
+
+
+def test_an_update_on_a_site_without_the_endpoint_fails_closed():
+    """A Site that cannot do the locked update refuses it; the platform does not fall back to a PUT."""
+    fake = site()
+    fake.rows[PROJECT] = [_owned(PROJECT, "PROJ-0001", AGENCY)]
+    import httpx
+
+    fake.overrides["company_update.conditional_update"] = lambda _request: httpx.Response(
+        404, json={"exc_type": "DoesNotExistError", "exception": "method not found"}
+    )
+    with pytest.raises(AgencyRequestRefused):
+        site_client(fake).conditional_company_update(PROJECT, "PROJ-0001", {"status": "Closed"})
+    assert [method for method, _path, _params, _payload in fake.requests] == ["POST"]
+    assert fake.rows[PROJECT][0]["status"] == "Open"
 
 
 def test_an_update_payload_cannot_assign_another_company():
     fake = site()
     fake.rows[PROJECT] = [_owned(PROJECT, "PROJ-0001", AGENCY)]
     with pytest.raises(AgencyRequestRefused):
-        site_client(fake).update_document(
+        site_client(fake).conditional_company_update(
             PROJECT, "PROJ-0001", {"company": OTHER_COMPANY, "status": "Closed"}
         )
     assert fake.requests == []
@@ -612,30 +642,56 @@ def test_an_update_response_naming_another_company_is_rejected():
     fake = site()
     name = "PROJ-0001"
     fake.rows[PROJECT] = [_owned(PROJECT, name, AGENCY)]
-
-    def responder(request):  # type: ignore[no-untyped-def]
-        if request.method == "PUT":
-            return _json_response({"data": _owned(PROJECT, name, OTHER_COMPANY)})
-        return _json_response({"data": _owned(PROJECT, name, AGENCY)})
-
-    fake.overrides[f"/api/resource/{PROJECT}/{name}"] = responder
+    fake.overrides["company_update.conditional_update"] = lambda _request: _json_response(
+        {"message": {"updated": True, "company": OTHER_COMPANY}}
+    )
     with pytest.raises(AgencyRequestRefused):
-        site_client(fake).update_document(PROJECT, name, {"status": "Closed"})
+        site_client(fake).conditional_company_update(PROJECT, name, {"status": "Closed"})
 
 
 def test_an_update_response_without_a_company_is_rejected():
     fake = site()
     name = "PROJ-0001"
     fake.rows[PROJECT] = [_owned(PROJECT, name, AGENCY)]
-
-    def responder(request):  # type: ignore[no-untyped-def]
-        if request.method == "PUT":
-            return _json_response({"data": {"name": name, "status": "Closed"}})
-        return _json_response({"data": _owned(PROJECT, name, AGENCY)})
-
-    fake.overrides[f"/api/resource/{PROJECT}/{name}"] = responder
+    fake.overrides["company_update.conditional_update"] = lambda _request: _json_response(
+        {"message": {"updated": True, "status": "Closed"}}
+    )
     with pytest.raises(AgencyRequestRefused):
-        site_client(fake).update_document(PROJECT, name, {"status": "Closed"})
+        site_client(fake).conditional_company_update(PROJECT, name, {"status": "Closed"})
+
+
+def test_an_update_response_that_does_not_confirm_the_change_is_rejected():
+    fake = site()
+    name = "PROJ-0001"
+    fake.rows[PROJECT] = [_owned(PROJECT, name, AGENCY)]
+    fake.overrides["company_update.conditional_update"] = lambda _request: _json_response(
+        {"message": {"updated": False, "company": AGENCY, "reason": "locked by another session"}}
+    )
+    with pytest.raises(AgencyRequestRefused):
+        site_client(fake).conditional_company_update(PROJECT, name, {"status": "Closed"})
+
+
+def test_an_update_response_that_is_not_an_object_is_rejected():
+    fake = site()
+    name = "PROJ-0001"
+    fake.rows[PROJECT] = [_owned(PROJECT, name, AGENCY)]
+    fake.overrides["company_update.conditional_update"] = lambda _request: _json_response({"message": "ok"})
+    with pytest.raises(AgencyRequestRefused):
+        site_client(fake).conditional_company_update(PROJECT, name, {"status": "Closed"})
+
+
+def test_the_site_method_is_the_only_rpc_the_transport_sends():
+    """Every other RPC path stays refused: the exception is this one path, not a category."""
+    fake = site()
+    for path in (
+        "/api/method/frappe.client.submit",
+        "/api/method/finance_platform_staging.api.install",
+        "/api/method/finance_platform_staging.company_update.conditional_update ",
+        "/api/method/FINANCE_PLATFORM_STAGING.COMPANY_UPDATE.CONDITIONAL_UPDATE",
+    ):
+        with pytest.raises(AgencyRequestRefused):
+            site_client(fake).request("POST", path, json={})
+    assert fake.requests == []
 
 
 def test_a_create_response_naming_another_company_is_rejected():
