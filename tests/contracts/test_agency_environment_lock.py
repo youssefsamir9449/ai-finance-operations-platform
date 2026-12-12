@@ -298,5 +298,13 @@ def test_agency_real_site_validator_checks_crm_runtime_and_http_route() -> None:
         "is_erpnext_in_different_site",
         "curl",
         "HTTP_STATUS",
+        "REPO_ROOT",
+        "env/bin/python",
+        "Host Python",
+        "Bench Python",
+        "EXPECTED_MARIADB",
+        "@@character_set_server",
+        "@@skip_character_set_client_handshake",
+        "@@innodb_snapshot_isolation",
     ):
         assert required in validator, f"real-Site validator must check {required!r}"
