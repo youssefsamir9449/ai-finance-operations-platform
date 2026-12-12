@@ -16,13 +16,6 @@ on:
         description: "Run the database-backed concurrency tests on a self-hosted Frappe bench runner"
         type: boolean
         default: false
-      database_engine:
-        description: "Database engine configured on the selected Frappe Bench Site"
-        type: choice
-        options:
-          - mariadb
-          - postgres
-        default: mariadb
 
 permissions:
   contents: read
@@ -73,7 +66,7 @@ jobs:
           FINPLAT_FRAPPE_COMPANY: ${{ vars.FINPLAT_FRAPPE_COMPANY }}
           FINPLAT_FRAPPE_SUPPLIER: ${{ vars.FINPLAT_FRAPPE_SUPPLIER }}
           FINPLAT_FRAPPE_INTEGRATION_USER: ${{ vars.FINPLAT_FRAPPE_INTEGRATION_USER }}
-          FINPLAT_EXPECTED_DB: ${{ inputs.database_engine }}
+          FINPLAT_EXPECTED_DB: mariadb
           GITHUB_RUN_ID: ${{ github.run_id }}
           GITHUB_SHA: ${{ github.sha }}
         run: |
@@ -110,6 +103,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: purchase-invoice-concurrency-${{ inputs.database_engine }}-${{ github.run_id }}
+          name: purchase-invoice-concurrency-mariadb-${{ github.run_id }}
           path: concurrency.xml
           if-no-files-found: warn
