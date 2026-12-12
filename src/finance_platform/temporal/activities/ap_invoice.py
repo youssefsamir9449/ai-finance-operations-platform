@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal
-from typing import Any, Callable, Mapping, Protocol
+from typing import Any, Callable, Mapping, Protocol, cast
 
 from temporalio import activity
 from temporalio.exceptions import ApplicationError
@@ -416,7 +416,7 @@ class APInvoiceActivities:
             },
             wait_seconds=60,
         )
-        output = dict(run.output or {})
+        output: dict[str, Any] = dict(run.output or {})
         # Numbers an agent returns are discarded: only narrative fields survive validation.
         analysis = AgentAnalysis(
             narrative=str(output.get("narrative", "")),
@@ -426,8 +426,11 @@ class APInvoiceActivities:
                     detail=str(f.get("detail", "")),
                     severity=str(f.get("severity", "info")),
                 )
-                for f in output.get("findings", [])
-                if isinstance(f, Mapping)
+                for f in (
+                    cast("Mapping[str, Any]", raw)
+                    for raw in cast("list[object]", output.get("findings") or [])
+                    if isinstance(raw, Mapping)
+                )
             ),
             open_questions=tuple(str(q) for q in output.get("open_questions", [])),
             run_id=run.run_id,
@@ -622,7 +625,7 @@ class APInvoiceActivities:
                 type="NormalizedDocumentMissing",
                 non_retryable=True,
             )
-        if not isinstance(normalized, NormalizedInvoice):
+        if not isinstance(cast("object", normalized), NormalizedInvoice):
             raise ApplicationError(
                 "the normalized document is not the expected record",
                 type="NormalizedDocumentMissing",

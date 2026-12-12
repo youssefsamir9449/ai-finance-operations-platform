@@ -13,7 +13,7 @@ refuses to start, rather than starting with a container whose privileged activit
 from __future__ import annotations
 
 import asyncio
-from typing import Callable
+from typing import Any
 
 from finance_platform.domain.finance_processes.ap_invoice import ExtractedDocument
 
@@ -169,7 +169,7 @@ def build_activities(
             record.euron.agent_ids[0],
         )
 
-    def erpnext_for(binding) -> ErpNextClient:  # type: ignore[no-untyped-def]
+    def erpnext_for(binding: Any) -> ErpNextClient:
         """One customer's Site client, with that customer's own credential.
 
         The credential comes from the binding's OpenBao path, never from a global setting and never
