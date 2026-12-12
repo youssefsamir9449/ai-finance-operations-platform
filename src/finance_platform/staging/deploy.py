@@ -230,8 +230,12 @@ def _capture_state(operator: SiteOperator, config: StagingConfig) -> dict[str, A
             raise SiteUnavailable(f"the Site returned malformed state for {user}")
         roles = state.get("roles")
         permissions = state.get("company_permissions")
-        if not isinstance(roles, list) or not all(isinstance(role, str) for role in roles):
-            raise SiteUnavailable(f"the Site returned malformed roles for {user}")
+        if (
+            not isinstance(roles, list)
+            or not all(isinstance(role, str) and role for role in roles)
+            or len(roles) != len(set(roles))
+        ):
+            raise SiteUnavailable(f"the Site returned malformed or duplicate roles for {user}")
         if not isinstance(permissions, list):
             raise SiteUnavailable(f"the Site returned no complete Company permission rows for {user}")
         for row in permissions:
@@ -242,6 +246,13 @@ def _capture_state(operator: SiteOperator, config: StagingConfig) -> dict[str, A
                 raise SiteUnavailable(f"the Site returned an incomplete Company permission snapshot for {user}")
             if row.get("user") != user or row.get("allow") != "Company" or not row.get("name"):
                 raise SiteUnavailable(f"the Site returned a foreign or unidentified permission row for {user}")
+            if any(
+                isinstance(row.get(field), bool) is False and row.get(field) not in (0, 1)
+                for field in ("apply_to_all_doctypes", "is_default", "hide_descendants")
+            ):
+                raise SiteUnavailable(f"the Site returned invalid permission flags for {user}")
+            if row.get("applicable_for") not in (None, "") and not isinstance(row.get("applicable_for"), str):
+                raise SiteUnavailable(f"the Site returned invalid DocType applicability for {user}")
         snapshot[str(user)] = {
             "roles": sorted(roles),
             "company_permissions": [dict(row) for row in permissions],
@@ -462,7 +473,7 @@ def _verify_step(
 def _permission_changes(
     before: Mapping[str, Any], after: Mapping[str, Any]
 ) -> dict[str, Any]:
-    """Record permission identities created, removed or changed by a verified read-back."""
+    """Record permission identities created, removed or changed in the observed read-back."""
     changes: dict[str, Any] = {}
     for user in sorted(set(before) | set(after)):
         old_state = before.get(user)
@@ -600,16 +611,31 @@ def _validate_journal(journal: Journal) -> None:
         permissions = state.get("company_permissions")
         if not isinstance(permissions, list):
             raise ValueError(f"the snapshot for {user} lacks complete Company permission rows")
+        roles = state["roles"]
+        if not all(isinstance(role, str) and role for role in roles) or len(roles) != len(set(roles)):
+            raise ValueError(f"the snapshot for {user} contains invalid or duplicate roles")
+        permission_names = set()
         for row in permissions:
             if (
                 not isinstance(row, Mapping)
-                or not permission_fields.issubset(row)
+                or set(row) != permission_fields
                 or row.get("user") != user
                 or row.get("allow") != "Company"
+                or not isinstance(row.get("name"), str)
                 or not row.get("name")
                 or not row.get("for_value")
             ):
                 raise ValueError(f"the snapshot for {user} contains an incomplete permission record")
+            if row["name"] in permission_names:
+                raise ValueError(f"the snapshot for {user} contains duplicate permission identities")
+            permission_names.add(row["name"])
+            if any(
+                isinstance(row.get(field), bool) is False and row.get(field) not in (0, 1)
+                for field in ("apply_to_all_doctypes", "is_default", "hide_descendants")
+            ):
+                raise ValueError(f"the snapshot for {user} contains invalid permission flags")
+            if row.get("applicable_for") not in (None, "") and not isinstance(row.get("applicable_for"), str):
+                raise ValueError(f"the snapshot for {user} contains invalid DocType applicability")
     for entry in journal.entries:
         if entry.step not in UNDO_METHODS:
             raise ValueError(f"the journal names a step this kit cannot undo: {entry.step!r}")
@@ -635,6 +661,10 @@ def load_journal(path: str | Path) -> Journal:
     for entry in entries_raw:
         if not isinstance(entry, Mapping):
             raise ValueError("a journal entry is not an object")
+        readback = entry.get("readback") or {}
+        changes = entry.get("changes") or {}
+        if not isinstance(readback, Mapping) or not isinstance(changes, Mapping):
+            raise ValueError("a journal entry's read-back or permission changes are malformed")
         entries.append(
             JournalEntry(
                 step=str(entry.get("step") or ""),
@@ -643,8 +673,8 @@ def load_journal(path: str | Path) -> Journal:
                 state=str(entry.get("state") or ""),
                 detail=str(entry.get("detail") or ""),
                 verified_by=str(entry.get("verified_by") or ""),
-                readback=dict(entry.get("readback") or {}),
-                changes=dict(entry.get("changes") or {}),
+                readback=dict(readback),
+                changes=dict(changes),
             )
         )
     snapshot_version = raw.get("snapshot_version", 1)
