@@ -157,18 +157,42 @@ def test_the_capability_probe_reads_the_sites_contract():
 @pytest.mark.parametrize(
     ("change", "value"),
     [
-        ("contract", "finance-platform.purchase-invoice-identity-capability.v2"),
+        ("contract", "finance-platform.purchase-invoice-identity-capability.v3"),
         ("ensure_contract", "finance-platform.purchase-invoice-ensure.v0"),
         ("match_contract", "finance-platform.purchase-invoice-match.v0"),
         ("identity_doctype", "Something Else"),
         ("uniqueness", "a python lock"),
         ("database", "sqlite"),
+        ("frappe_version", "17.0.0"),
+        ("frappe_version", "not-a-version"),
+        ("database_version", "10.5.9-MariaDB"),
+        ("transaction_isolation", ""),
+        ("doctype_installed", False),
+        ("schema_columns", ["name", "reservation_key"]),
+        ("identity_primary_key", ["reservation_key"]),
+        ("identity_autoname", "hash"),
+        ("identity_unique_field", "bill_no"),
+        ("schema_verified", False),
+        ("backfill_patch", "another.patch"),
+        ("backfill_completed", False),
+        ("ready", False),
+        ("authorized_as", ""),
     ],
 )
 def test_a_site_that_cannot_honour_the_contract_is_refused(change, value):
     site = FakeErpNextSite()
     site.capability_response = {**site._capability_message(), change: value}
     with pytest.raises(ErpRequestRefused):
+        client(site).probe_purchase_invoice_ensure_capability()
+
+
+def test_capability_rejects_missing_readiness_fields():
+    site = FakeErpNextSite()
+    site.capability_response = {
+        key: value for key, value in site._capability_message().items()
+        if key != "backfill_completed"
+    }
+    with pytest.raises(ErpRequestRefused, match="malformed envelope"):
         client(site).probe_purchase_invoice_ensure_capability()
 
 
