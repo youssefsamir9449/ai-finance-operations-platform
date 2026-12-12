@@ -177,6 +177,9 @@ def test_the_capability_probe_reads_the_sites_contract():
         ("schema_verified", False),
         ("backfill_patch", "another.patch"),
         ("backfill_completed", False),
+        ("backfill_coverage_verified", False),
+        ("backfill_invoice_count", -1),
+        ("backfill_reservation_count", 0),
         ("ready", False),
         ("authorized_as", ""),
     ],
@@ -186,6 +189,19 @@ def test_a_site_that_cannot_honour_the_contract_is_refused(change, value):
     site.capability_response = {**site._capability_message(), change: value}
     with pytest.raises(ErpRequestRefused):
         client(site).probe_purchase_invoice_ensure_capability()
+
+
+def test_postgres_capability_requires_read_committed_and_reports_the_runtime_engine():
+    site = FakeErpNextSite()
+    site.capability_response = {
+        **site._capability_message(),
+        "database": "postgres",
+        "database_version": "15.6",
+        "transaction_isolation": "read committed",
+    }
+    answer = client(site).probe_purchase_invoice_ensure_capability()
+    assert answer["database"] == "postgres"
+    assert answer["transaction_isolation"] == "read committed"
 
 
 def test_capability_rejects_missing_readiness_fields():
