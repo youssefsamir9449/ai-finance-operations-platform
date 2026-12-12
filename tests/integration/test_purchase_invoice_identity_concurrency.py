@@ -637,11 +637,19 @@ def test_the_backfill_reserves_existing_invoices_and_reruns_safely(bench):
         _destroy()
 
         _init()
-        patch.execute()
-        patch.execute()
-        _destroy()
+        try:
+            patch.execute()
+            patch.execute()
+            # Direct patch invocation is not the Frappe patch runner; commit its successful writes explicitly.
+            frappe.db.commit()
+        except Exception:
+            frappe.db.rollback()
+            raise
+        finally:
+            _destroy()
 
-        _invoices, reservations = _committed(bill_no)
+        invoices, reservations = _committed(bill_no)
+        assert len(invoices) == 1
         assert len(reservations) == 1
     finally:
         _cleanup(bill_no)
@@ -680,15 +688,31 @@ def test_the_backfill_refuses_a_site_that_already_holds_duplicates(bench):
         _destroy()
 
         _init()
-        conflicts = patch._conflicts()
-        mine = [item for item in conflicts if item["bill_no"] == bill_no]
-        assert mine and sorted(mine[0]["documents"]) == sorted(names)
-        with pytest.raises(frappe.ValidationError):
-            patch.execute()
-        _destroy()
+        database = _database_evidence(frappe)
+        try:
+            conflicts = patch._conflicts()
+            mine = [item for item in conflicts if item["bill_no"] == bill_no]
+            assert mine and sorted(mine[0]["documents"]) == sorted(names)
+            with pytest.raises(frappe.ValidationError) as refusal:
+                patch.execute()
+        finally:
+            # An operator-run patch is rolled back by the patch runner. This test calls execute()
+            # directly, so it must explicitly discard the failed transaction before closing it.
+            frappe.db.rollback()
+            _destroy()
 
-        _invoices, reservations = _committed(bill_no)
+        invoices, reservations = _committed(bill_no)
+        assert len(invoices) == 2
         assert reservations == [], "the patch must write nothing when the Site holds duplicates"
+        _record_concurrency_evidence(
+            "backfill_existing_duplicates",
+            bill_no,
+            [refusal.value],
+            [database],
+            invoices,
+            reservations,
+            note="Backfill refused before inserting reservations; both legacy invoices remained unchanged.",
+        )
     finally:
         _cleanup(bill_no)
 
