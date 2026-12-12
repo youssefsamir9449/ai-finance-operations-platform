@@ -1077,7 +1077,7 @@ def test_create_response_business_identity_mismatch_is_uncertain_and_never_retri
     document = payload().to_erpnext_document()
     key = f"create-response-{field_name}"
 
-    with pytest.raises(ErpRequestRefused, match=field_name):
+    with pytest.raises(TransientError, match=field_name):
         erp.ensure_draft(
             "Purchase Invoice", document, match_filters=[], idempotency_key=key
         )
@@ -1125,7 +1125,7 @@ def test_create_response_missing_business_identity_field_is_uncertain_and_not_re
     document = payload().to_erpnext_document()
     key = f"create-response-missing-{field_name}"
 
-    with pytest.raises(ErpRequestRefused, match=field_name):
+    with pytest.raises(TransientError, match=field_name):
         erp.ensure_draft(
             "Purchase Invoice", document, match_filters=[], idempotency_key=key
         )
