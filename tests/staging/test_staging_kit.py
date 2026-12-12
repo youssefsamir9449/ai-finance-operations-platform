@@ -1503,6 +1503,24 @@ def test_a_gate_never_closes_on_a_fixture_the_kit_cannot_verify():
     assert "cannot be taken" in result.reason
 
 
+def test_a_mutable_operator_field_cannot_forge_authenticated_probe_provenance():
+    from finance_platform.staging.site import HttpSiteOperator, is_authenticated_live_site
+
+    operator = HttpSiteOperator(
+        "https://staging.erp.example.test",
+        api_key="not-a-real-key",
+        api_secret="not-a-real-secret",
+    )
+    operator._probed_facts = FakeSite().probe()
+    assert not is_authenticated_live_site(
+        operator,
+        site_url="https://staging.erp.example.test",
+        frappe_major="15",
+        extension="finance_platform_staging",
+        extension_version="0.2.0",
+    )
+
+
 def test_evidence_rejects_a_test_double_result_relabelled_as_offline():
     from finance_platform.staging import evidence as evidence_module
 
