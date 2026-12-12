@@ -398,10 +398,6 @@ class _AgencySiteClient(FrappeClient):
         }
         try:
             response = super().request("POST", path, json=payload, **kw)
-        except ForbiddenError as exc:
-            raise AgencyRequestRefused(
-                "complete agency read", f"the Site refused the complete read: {exc}"
-            ) from exc
         except NotFoundError as exc:
             raise AgencyRequestRefused(
                 "complete agency read",
