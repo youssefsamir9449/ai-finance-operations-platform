@@ -15,7 +15,8 @@ A Site API request cannot put Python on a Bench. There is no `install` or `remov
 
 Frappe 15's `frappe.utils.change_log.get_versions()` reads `app_title` and `app_description` from the
 hooks. It obtains the version from `finance_platform_staging.__version__`. All three values are
-non-empty. `hooks.py` imports `app_version` from that single authoritative `__version__`, and
+non-empty. The endpoint also calls `frappe.permissions.validate_desk_user()`; the configured Site
+credential must therefore be an enabled Desk/System User. `hooks.py` imports `app_version` from that single authoritative `__version__`, and
 `pyproject.toml` declares a dynamic version derived from the same attribute.
 
 ## Site-side security configuration
