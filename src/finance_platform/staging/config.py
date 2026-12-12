@@ -49,6 +49,32 @@ class CompanyConfig:
 
 
 @dataclass(frozen=True)
+class DeploymentAuthority:
+    """The credential that may configure the Site: an operator's, never an integration user's.
+
+    The integration users are the accounting accounts the platform acts as. One of them must never be
+    able to reconfigure another, so the deployment authority is a separate principal with its own
+    references, and the configuration has no default for it.
+    """
+
+    secret_ref: str
+    api_secret_ref: str
+
+    def __post_init__(self) -> None:
+        for label, reference in (
+            ("secret_ref", self.secret_ref),
+            ("api_secret_ref", self.api_secret_ref),
+        ):
+            if not isinstance(reference, str) or not reference.strip():
+                raise StagingConfigError(f"the deployment authority needs a {label}")
+            if not reference.startswith(("env:", "openbao:")):
+                raise StagingConfigError(
+                    f"the deployment authority's {label} must be a reference (env:NAME or "
+                    f"openbao:path#field), not a value"
+                )
+
+
+@dataclass(frozen=True)
 class ExtensionSpec:
     """The Site extension the gates need: its name, its version and the methods it must expose."""
 
@@ -67,6 +93,7 @@ class StagingConfig:
     extension: ExtensionSpec
     evidence_dir: str
     gates: tuple[str, ...]
+    deployment_authority: DeploymentAuthority
 
     @property
     def host(self) -> str:
@@ -114,6 +141,16 @@ def from_mapping(raw: Mapping[str, Any]) -> StagingConfig:
         raise StagingConfigError("integration user names must be unique")
 
     extension = _extension(raw.get("extension"))
+    authority = raw.get("deployment_authority")
+    if not isinstance(authority, Mapping):
+        raise StagingConfigError(
+            "the configuration must name a deployment_authority: the credential that configures the "
+            "Site is not an integration user's"
+        )
+    deployment_authority = DeploymentAuthority(
+        secret_ref=str(authority.get("secret_ref") or ""),
+        api_secret_ref=str(authority.get("api_secret_ref") or ""),
+    )
     gates = tuple(str(gate).strip() for gate in _list(raw, "gates"))
     unknown = sorted(set(gates) - set(SITE_GATES))
     if unknown:
@@ -127,6 +164,7 @@ def from_mapping(raw: Mapping[str, Any]) -> StagingConfig:
         companies=companies,
         users=users,
         extension=extension,
+        deployment_authority=deployment_authority,
         evidence_dir=str(raw.get("evidence_dir") or "evidence"),
         gates=gates,
     )

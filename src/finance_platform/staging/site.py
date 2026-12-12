@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from typing import Any, Mapping, Protocol
+from typing import Any, Mapping, Protocol, Sequence
 
 import httpx
 
@@ -40,6 +40,75 @@ class SiteFacts:
     @property
     def major(self) -> str:
         return self.frappe_version.split(".", 1)[0]
+
+    def version_of(self, app: str) -> str | None:
+        return self.app_versions.get(app)
+
+
+#: The keys a Frappe 15 app metadata object may carry the app's name under. Frappe reports versions as
+#: objects, not as `name: version` strings, and a reader that assumes the string shape silently sees
+#: every app as absent.
+APP_NAME_KEYS = ("name", "app", "app_name")
+APP_VERSION_KEYS = ("version", "app_version")
+
+
+def parse_versions(payload: Any, *, site: str) -> SiteFacts:
+    """Read what the Site reports about itself, in the shapes Frappe 15 and older actually send.
+
+    Three shapes are understood: a mapping of app name to a version string, a mapping of app name to a
+    metadata object carrying `version`, and a list of metadata objects carrying the app name and its
+    version. Anything else - a string, a null, an object with no version, an app entry with no name -
+    is refused rather than read as "that app is not installed", because those two answers lead to
+    different operator actions.
+    """
+    apps: dict[str, str] = {}
+    if isinstance(payload, Mapping):
+        for name, value in payload.items():
+            key = str(name)
+            if isinstance(value, str):
+                apps[key] = value
+            elif isinstance(value, Mapping):
+                version = _first_text(value, APP_VERSION_KEYS)
+                if version is None:
+                    raise SiteUnavailable(
+                        f"the Site reported {key!r} without a version, so its installation cannot be "
+                        "established"
+                    )
+                apps[key] = version
+            else:
+                raise SiteUnavailable(
+                    f"the Site reported {key!r} as {type(value).__name__}, which is not an app entry"
+                )
+    elif isinstance(payload, (list, tuple)):
+        for index, entry in enumerate(payload):
+            if not isinstance(entry, Mapping):
+                raise SiteUnavailable(
+                    f"app entry {index} is {type(entry).__name__}, not an object"
+                )
+            name = _first_text(entry, APP_NAME_KEYS)
+            version = _first_text(entry, APP_VERSION_KEYS)
+            if name is None or version is None:
+                raise SiteUnavailable(
+                    f"app entry {index} does not carry both a name and a version"
+                )
+            apps[name] = version
+    else:
+        raise SiteUnavailable(
+            f"the Site answered the version probe with {type(payload).__name__}, which is not a "
+            "version report"
+        )
+    frappe_version = apps.get("frappe", "")
+    if not frappe_version:
+        raise SiteUnavailable("the Site did not report a Frappe version")
+    return SiteFacts(site=site, frappe_version=frappe_version, app_versions=apps)
+
+
+def _first_text(source: Mapping[str, Any], keys: Sequence[str]) -> str | None:
+    for key in keys:
+        value = source.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
 
 
 class SiteOperator(Protocol):
@@ -107,18 +176,9 @@ class HttpSiteOperator:
 
     # -- the operator protocol -------------------------------------------
     def probe(self) -> SiteFacts:
-        versions = self.call("frappe.utils.change_log.get_versions")
-        if not isinstance(versions, Mapping):
-            raise SiteUnavailable("the Site answered the version probe with something that is not a map")
-        frappe = str(versions.get("frappe") or "")
-        if not frappe:
-            raise SiteUnavailable("the Site did not report a Frappe version")
-        apps = {
-            str(name): str(version)
-            for name, version in versions.items()
-            if isinstance(version, str)
-        }
-        return SiteFacts(site=self._base_url, frappe_version=frappe, app_versions=apps)
+        return parse_versions(
+            self.call("frappe.utils.change_log.get_versions"), site=self._base_url
+        )
 
     def call(self, method: str, *, params: Mapping[str, Any] | None = None) -> Any:
         if not method or not all(part.isidentifier() for part in method.split(".")):

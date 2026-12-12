@@ -81,64 +81,39 @@ def a18(config: StagingConfig, operator: SiteOperator) -> list[GateCheck]:
 
 
 def c10(config: StagingConfig, operator: SiteOperator) -> list[GateCheck]:
-    """C10: an approval is single-use and cannot be replayed or raced on a real Site."""
-    result = operator.call(f"{config.extension.name}.approval_single_use")
-    checks = [
-        GateCheck("single_use", bool(result.get("second_use_refused")), str(result.get("detail", ""))),
-        GateCheck("replay", bool(result.get("replay_refused")), str(result.get("detail", ""))),
-        GateCheck(
-            "concurrency", bool(result.get("concurrent_claims") == 1), str(result.get("detail", ""))
-        ),
-    ]
-    return checks
+    """C10 is not verified by this kit yet, and says so instead of answering.
+
+    A single-use claim, a refused replay and one winner out of concurrent claims are properties of the
+    platform's approval store and the Site's posting path together. This kit has neither: there is no
+    durable approval store in this deployment and no posting it may make on a staging Site. Returning
+    a canned "not refused" would be as wrong as returning a canned success, so the check is reported
+    as one that could not be taken.
+    """
+    raise SiteUnavailable(
+        "C10 needs the durable approval store and a posted document on a real Site; this kit does not "
+        "implement that check, so it cannot be taken"
+    )
 
 
 def c11(config: StagingConfig, operator: SiteOperator) -> list[GateCheck]:
-    """C11: a posted voucher produces the expected GL effect on the Site."""
-    result = operator.call(
-        f"{config.extension.name}.posting_effect",
-        params={"companies": [company.name for company in config.companies]},
+    """C11 needs a posting this kit may make, and the approved snapshot it was posted from."""
+    raise SiteUnavailable(
+        "C11 needs a posted voucher and the approved snapshot it came from; this kit can read a Site "
+        "but cannot post to one, so the check cannot be taken"
     )
-    return [
-        GateCheck("posted", bool(result.get("posted")), str(result.get("detail", ""))),
-        GateCheck(
-            "expected_effect", bool(result.get("matches_expected")), str(result.get("detail", ""))
-        ),
-    ]
 
 
 def c12(config: StagingConfig, operator: SiteOperator) -> list[GateCheck]:
-    """C12: the precision extension answers, and completeness of a paged GL read is proven."""
-    checks: list[GateCheck] = []
-    for company in config.companies:
-        answer = operator.call(
-            "finance_platform.api.get_company_gl_precision",
-            params={"company": company.name, "currency": company.currency, "field": "debit"},
-        )
-        checks.append(
-            GateCheck(
-                f"precision:{company.name}",
-                bool(answer and "precision" in answer),
-                "the precision method answered" if answer else "no answer",
-            )
-        )
-    completeness = operator.call(f"{config.extension.name}.gl_completeness")
-    checks.append(
-        GateCheck(
-            "gl_completeness",
-            bool(completeness and completeness.get("count_matches")),
-            str((completeness or {}).get("detail", "")),
-        )
+    """C12 needs the Site's precision answer for both amount fields and a complete GL read."""
+    raise SiteUnavailable(
+        "C12 needs the Site's precision answer for both GL Entry amount fields and a proven-complete "
+        "GL read; this kit does not implement that check yet, so it cannot be taken"
     )
-    return checks
 
 
-PROFILES: Mapping[str, Callable[[StagingConfig, SiteOperator], list[GateCheck]]] = {
-    "A18": a18,
-    "C10": c10,
-    "C11": c11,
-    "C12": c12,
-}
+#: The gate profiles this kit can run. C10, C11 and C12 are here so that asking for them says why
+#: they cannot be taken, rather than falling through to "no profile".
+PROFILES = {"A18": a18, "C10": c10, "C11": c11, "C12": c12}
 
 
 def verify(

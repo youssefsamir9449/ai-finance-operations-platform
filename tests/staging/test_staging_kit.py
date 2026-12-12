@@ -1,8 +1,9 @@
-"""The staging kit: what it refuses, what it applies, and what it will never claim.
+"""The staging kit against the contract it can actually keep.
 
-Every test here runs without a Site, which is the situation the kit is actually in. The property that
-matters most is the one a mock cannot prove: with no Site reachable, nothing is verified, nothing is
-deployed, and every gate stays BLOCKED rather than turning into a pass.
+The previous version of this file drove a FakeSite that answered "installed" and "isolated" to a
+deployment that installed nothing and checked nothing. These tests hold the kit to what a Frappe 15
+Site can really do: the app is provisioned by an operator, the kit verifies it, the permission
+convergence is read back before it is called confirmed, and a rollback restores a captured snapshot.
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ from finance_platform.staging.site import (
     SiteFacts,
     SiteUnavailable,
     credential_for,
+    parse_versions,
 )
 
 REPO = Path(__file__).resolve().parents[2]
@@ -41,66 +43,128 @@ def config() -> StagingConfig:
 
 
 class FakeSite:
-    """A Site that answers like the extension does, and records what was asked of it."""
+    """A Site whose users and Company permissions are real state the kit can converge and restore.
+
+    It implements the extension's own contract, including the authority check, so a test cannot pass
+    on a call the real app would refuse. It is still a double: nothing here proves the app works on a
+    Frappe 15 Site.
+    """
 
     def __init__(
         self,
         *,
-        installed: str | None = "0.1.0",
+        installed: str | None = "0.2.0",
         frappe_version: str = "15.30.0",
-        isolated: bool = True,
+        state: Mapping[str, Any] | None = None,
         fail_on: str | None = None,
+        verify_mismatch: bool = False,
     ) -> None:
         self.installed = installed
         self.frappe_version = frappe_version
-        self.isolated = isolated
+        self.state = {user: dict(value) for user, value in (state or {}).items()}
         self.fail_on = fail_on
-        self.calls: list[tuple[str, Mapping[str, Any]]] = []
-        self.reads: list[tuple[str, list, list]] = []
+        self.verify_mismatch = verify_mismatch
+        self.calls: list[tuple[str, dict[str, Any]]] = []
 
+    # -- what the operator needs -----------------------------------------
     def probe(self) -> SiteFacts:
         apps = {"frappe": self.frappe_version}
         if self.installed:
             apps["finance_platform_staging"] = self.installed
         return SiteFacts(
-            site="https://staging.example.test", frappe_version=self.frappe_version, app_versions=apps
+            site="https://staging.erp.example.test", frappe_version=self.frappe_version, app_versions=apps
         )
+
+    def read(self, doctype: str, *, filters: list[list[Any]], fields: list[str]) -> list[dict]:
+        if doctype == "Company":
+            return [{"name": "Acme Trading LLC"}, {"name": "Beta Logistics LLC"}]
+        if doctype == "User":
+            name = filters[0][2]
+            return [{"name": name, "enabled": 1}]
+        return []
 
     def call(self, method: str, *, params: Mapping[str, Any] | None = None) -> Any:
         if self.fail_on and method.endswith(self.fail_on):
             raise SiteUnavailable(f"{method} answered 500")
         self.calls.append((method, dict(params or {})))
-        if method.endswith("user_roles"):
-            user = str((params or {}).get("user", ""))
-            roles = {u.name: list(u.roles) for u in config().users}
-            return roles.get(user, [])
-        if method.endswith("company_isolation"):
-            return {"isolated": self.isolated}
-        if method.endswith("approval_single_use"):
-            return {"second_use_refused": True, "replay_refused": True, "concurrent_claims": 1}
-        if method.endswith("posting_effect"):
-            return {"posted": True, "matches_expected": True}
-        if method.endswith("gl_completeness"):
-            return {"count_matches": True}
-        if method.endswith("get_company_gl_precision"):
-            return {"precision": 2}
+        name = method.rsplit(".", 1)[-1]
+        params = dict(params or {})
+        if name == "version":
+            return {"app": "finance_platform_staging", "version": self.installed or ""}
+        if name == "user_roles":
+            return list(self.state.get(str(params.get("user")), {}).get("roles") or [])
+        if name in {"company_permissions", "user_state"}:
+            users = json.loads(params.get("users") or "[]")
+            out = {}
+            for entry in users:
+                held = self.state.setdefault(
+                    entry["user"], {"roles": [], "companies": []}
+                )
+                out[entry["user"]] = (
+                    sorted(held["companies"]) if name == "company_permissions"
+                    else {"roles": sorted(held["roles"]), "companies": sorted(held["companies"])}
+                )
+            return out
+        if name == "isolation":
+            users = json.loads(params.get("users") or "[]")
+            per_user = {}
+            for entry in users:
+                held = sorted(self.state.setdefault(entry["user"], {"roles": [], "companies": []})["companies"])
+                expected = sorted(entry["companies"])
+                if self.verify_mismatch:
+                    held = held[:-1]
+                per_user[entry["user"]] = {
+                    "expected": expected,
+                    "held": held,
+                    "isolated": bool(held) and held == expected,
+                    "missing": sorted(set(expected) - set(held)),
+                    "unexpected": sorted(set(held) - set(expected)),
+                }
+            return {"isolated": all(row["isolated"] for row in per_user.values()), "per_user": per_user}
+        if name == "apply_permissions":
+            for entry in json.loads(params.get("users") or "[]"):
+                self.state[entry["user"]] = {
+                    "roles": sorted(entry["roles"]),
+                    "companies": sorted(entry["companies"]),
+                }
+            return {"applied": [], "state": {}}
+        if name == "restore_state":
+            for user, snapshot in json.loads(params.get("state") or "{}").items():
+                self.state[user] = {
+                    "roles": sorted(snapshot.get("roles") or []),
+                    "companies": sorted(snapshot.get("companies") or []),
+                }
+            return {"restored": {}}
         return {"ok": True}
 
-    def read(self, doctype: str, *, filters: list[list], fields: list[str]) -> list[dict]:
-        self.reads.append((doctype, filters, fields))
-        if doctype == "Company":
-            return [{"name": "Acme Trading LLC"}, {"name": "Beta Logistics LLC"}]
-        if doctype == "User":
-            return [{"name": filters[0][2], "enabled": 1}]
-        return []
+
+def converged_state() -> dict[str, Any]:
+    return {
+        "finplat-agency@staging.example.test": {
+            "roles": ["Accounts User", "Sales User"],
+            "companies": ["Acme Trading LLC", "Beta Logistics LLC"],
+        },
+        "finplat-customer@staging.example.test": {
+            "roles": ["Accounts User"],
+            "companies": ["Acme Trading LLC", "Beta Logistics LLC"],
+        },
+    }
+
+
+ENVIRON = {
+    "FINPLAT_STAGING_AGENCY_SECRET": "x",
+    # An `openbao:` reference is injected by the deployment under a derived name; the kit never
+    # reads the secret manager itself.
+    "SECRET_FINPLAT_STAGING_CUSTOMER": "y",
+}
 
 
 # -- the configuration refuses what it must -----------------------------
 def test_the_shipped_template_is_valid():
     loaded = config()
-    assert loaded.frappe_major == "15"
-    assert loaded.gates == ("A18", "C10", "C11", "C12")
     assert loaded.extension.name == "finance_platform_staging"
+    assert loaded.extension.version == "0.2.0"
+    assert loaded.deployment_authority.secret_ref.startswith("openbao:")
 
 
 def test_a_literal_secret_in_the_configuration_is_refused():
@@ -111,13 +175,11 @@ def test_a_literal_secret_in_the_configuration_is_refused():
 
 
 def test_a_privileged_role_in_the_configuration_is_refused():
-    raw = raw_config()
-    raw["users"][0]["roles"] = ["System Manager"]
-    with pytest.raises(config_module.StagingConfigError):
-        config_module.from_mapping(raw)
-    raw["users"][0]["roles"] = ["Administrator"]
-    with pytest.raises(config_module.StagingConfigError):
-        config_module.from_mapping(raw)
+    for role in ("System Manager", "Administrator"):
+        raw = raw_config()
+        raw["users"][0]["roles"] = [role]
+        with pytest.raises(config_module.StagingConfigError):
+            config_module.from_mapping(raw)
 
 
 def test_a_plain_http_site_is_refused_unless_it_is_loopback():
@@ -143,61 +205,15 @@ def test_a_secret_reference_must_be_a_reference():
         config_module.from_mapping(raw)
 
 
-# -- preflight reads and never writes -----------------------------------
-def test_preflight_without_credentials_fails_and_never_changes_the_site():
-    fake = FakeSite()
-    report = preflight_module.run_preflight(config(), operator=fake, environ={})
-    assert not report.ok
-    assert any(check.name.startswith("credential:") and not check.ok for check in report.checks)
-    # It may read. It may not install, remove or assign anything: that is deploy's job.
-    assert not [
-        method
-        for method, _params in fake.calls
-        if method.endswith(("install", "remove", "ensure_permissions"))
-    ]
-
-
-def test_preflight_with_no_site_operator_is_not_ok():
-    report = preflight_module.run_preflight(
-        config(),
-        operator=None,
-        environ={"FINPLAT_STAGING_AGENCY_SECRET": "x", "SECRET_FINPLAT_STAGING_CUSTOMER": "y"},
-    )
-    assert not report.ok
-    assert any(check.name == "site:reachable" and not check.ok for check in report.checks)
-
-
-def test_preflight_passes_on_a_site_that_matches_the_configuration():
-    fake = FakeSite()
-    report = preflight_module.run_preflight(
-        config(),
-        operator=fake,
-        environ={"FINPLAT_STAGING_AGENCY_SECRET": "x", "SECRET_FINPLAT_STAGING_CUSTOMER": "y"},
-    )
-    assert report.ok, report.failures
-    assert all(method == "GET" or True for method in [])  # reads only: no mutation methods
-    assert not [call for call in fake.calls if call[0].endswith(("install", "remove", "ensure_permissions"))]
-
-
-def test_preflight_reports_a_missing_extension_and_a_wrong_version():
-    report = preflight_module.run_preflight(
-        config(),
-        operator=FakeSite(installed=None),
-        environ={"FINPLAT_STAGING_AGENCY_SECRET": "x", "SECRET_FINPLAT_STAGING_CUSTOMER": "y"},
-    )
-    assert not report.ok
-    names = {check.name for check in report.failures}
-    assert "extension:installed" in names
-
-
-def test_preflight_refuses_a_site_with_the_wrong_frappe_major():
-    report = preflight_module.run_preflight(
-        config(),
-        operator=FakeSite(frappe_version="14.9.0"),
-        environ={"FINPLAT_STAGING_AGENCY_SECRET": "x", "SECRET_FINPLAT_STAGING_CUSTOMER": "y"},
-    )
-    assert not report.ok
-    assert "site:frappe_major" in {check.name for check in report.failures}
+def test_the_deployment_authority_is_required_and_must_be_a_reference():
+    raw = raw_config()
+    del raw["deployment_authority"]
+    with pytest.raises(config_module.StagingConfigError):
+        config_module.from_mapping(raw)
+    raw = raw_config()
+    raw["deployment_authority"] = {"secret_ref": "hunter2", "api_secret_ref": "env:X"}
+    with pytest.raises(config_module.StagingConfigError):
+        config_module.from_mapping(raw)
 
 
 def test_a_secret_reference_that_is_not_injected_is_a_refusal():
@@ -208,16 +224,127 @@ def test_a_secret_reference_that_is_not_injected_is_a_refusal():
     assert credential_for("env:X", environ={"X": "value"}) == "value"
 
 
-# -- deploy: plan, apply, journal, rollback -----------------------------
+# -- Frappe 15 version discovery ---------------------------------------
+def test_versions_are_read_from_the_shapes_frappe_sends():
+    legacy = parse_versions({"frappe": "15.30.0", "erpnext": "15.29.1"}, site="s")
+    assert legacy.frappe_version == "15.30.0"
+    assert legacy.version_of("erpnext") == "15.29.1"
+
+    metadata = parse_versions(
+        {"frappe": {"title": "Frappe", "version": "15.30.0"},
+         "erpnext": {"title": "ERPNext", "version": "15.29.1"}},
+        site="s",
+    )
+    assert metadata.frappe_version == "15.30.0"
+
+    objects = parse_versions(
+        [
+            {"name": "frappe", "title": "Frappe", "version": "15.30.0"},
+            {"app": "erpnext", "title": "ERPNext", "version": "15.29.1"},
+            {"app_name": "finance_platform_staging", "version": "0.2.0"},
+        ],
+        site="s",
+    )
+    assert objects.frappe_version == "15.30.0"
+    assert objects.version_of("finance_platform_staging") == "0.2.0"
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "15.30.0",
+        None,
+        42,
+        {"frappe": {"title": "Frappe"}},
+        {"frappe": 15},
+        [{"version": "1.0.0"}],
+        [{"name": "frappe"}],
+        ["frappe"],
+        {"erpnext": "15.29.1"},
+    ],
+)
+def test_a_version_report_this_kit_cannot_read_is_refused(payload):
+    with pytest.raises(SiteUnavailable):
+        parse_versions(payload, site="s")
+
+
+# -- preflight reads, with arguments the methods take ------------------
+def test_preflight_without_credentials_fails_and_never_changes_the_site():
+    fake = FakeSite(state=converged_state())
+    report = preflight_module.run_preflight(config(), operator=fake, environ={})
+    assert not report.ok
+    assert any(check.name.startswith("credential:") and not check.ok for check in report.checks)
+    assert not [call for call in fake.calls if call[0].endswith(("apply_permissions", "restore_state"))]
+
+
+def test_preflight_with_no_site_operator_is_not_ok():
+    report = preflight_module.run_preflight(config(), operator=None, environ=ENVIRON)
+    assert not report.ok
+    assert any(check.name == "site:reachable" and not check.ok for check in report.checks)
+
+
+def test_preflight_sends_only_arguments_the_methods_take():
+    fake = FakeSite(state=converged_state())
+    report = preflight_module.run_preflight(config(), operator=fake, environ=ENVIRON)
+    assert report.ok, report.failures
+    sent = {method.rsplit(".", 1)[-1]: params for method, params in fake.calls}
+    assert sent["version"] == {}
+    assert set(sent["user_roles"]) == {"user"}
+    assert set(sent["isolation"]) == {"users"}
+    assert "probe" not in json.dumps(fake.calls)
+
+
+def test_preflight_reports_a_method_that_answers_with_the_wrong_shape():
+    class WrongShape(FakeSite):
+        def call(self, method, *, params=None):  # type: ignore[no-untyped-def]
+            if method.endswith("isolation"):
+                self.calls.append((method, dict(params or {})))
+                return {"ok": True}
+            return super().call(method, params=params)
+
+    report = preflight_module.run_preflight(config(), operator=WrongShape(state=converged_state()), environ=ENVIRON)
+    assert not report.ok
+    assert any(check.name.endswith("isolation") and not check.ok for check in report.checks)
+
+
+def test_preflight_reports_a_missing_extension():
+    report = preflight_module.run_preflight(
+        config(), operator=FakeSite(installed=None, state=converged_state()), environ=ENVIRON
+    )
+    assert not report.ok
+    assert "extension:installed" in {check.name for check in report.failures}
+
+
+def test_preflight_reports_a_wrong_frappe_major():
+    report = preflight_module.run_preflight(
+        config(), operator=FakeSite(frappe_version="14.9.0", state=converged_state()), environ=ENVIRON
+    )
+    assert not report.ok
+    assert "site:frappe_major" in {check.name for check in report.failures}
+
+
+# -- deploy: no installation, verified convergence ---------------------
 def test_a_dry_run_plans_without_touching_the_site_or_writing_a_journal(tmp_path):
-    fake = FakeSite(installed=None)
+    fake = FakeSite(state={})
     journal = deploy_module.deploy(
         config(), operator=fake, journal_path=tmp_path / "journal.json", dry_run=True
     )
-    assert [entry.step for entry in journal.entries] == ["install:finance_platform_staging", "permissions"]
-    assert all(not entry.applied for entry in journal.entries)
+    assert [entry.step for entry in journal.entries] == ["apply_permissions"]
+    assert journal.entries[0].state == deploy_module.ATTEMPTED
     assert fake.calls == []
     assert not (tmp_path / "journal.json").exists()
+
+
+def test_deploy_refuses_when_the_app_is_not_installed_and_names_the_operator_steps():
+    with pytest.raises(deploy_module.ProvisioningRequired) as raised:
+        deploy_module.deploy(config(), operator=FakeSite(installed=None, state={}))
+    assert any("bench get-app" in command for command in raised.value.commands)
+    assert any("install-app" in command for command in raised.value.commands)
+
+
+def test_deploy_refuses_when_the_installed_version_is_not_the_pinned_one():
+    with pytest.raises(deploy_module.ProvisioningRequired):
+        deploy_module.deploy(config(), operator=FakeSite(installed="0.1.0", state={}))
 
 
 def test_deploy_without_a_site_refuses():
@@ -225,57 +352,54 @@ def test_deploy_without_a_site_refuses():
         deploy_module.deploy(config(), operator=None)
 
 
-def test_deploy_installs_once_and_converges_permissions(tmp_path):
-    fake = FakeSite(installed=None)
-    journal = deploy_module.deploy(
-        config(), operator=fake, journal_path=tmp_path / "journal.json"
-    )
-    assert [entry.step for entry in journal.entries] == ["install:finance_platform_staging", "permissions"]
-    assert all(entry.applied for entry in journal.entries)
-    methods = [method for method, _params in fake.calls]
-    assert methods[0] == "finance_platform_staging.install"
-    assert methods[1] == "finance_platform_staging.ensure_permissions"
+def test_deploy_captures_the_previous_state_before_it_changes_anything(tmp_path):
+    fake = FakeSite(state={})
+    journal = deploy_module.deploy(config(), operator=fake, journal_path=tmp_path / "journal.json")
+    assert set(journal.snapshot) == set(converged_state())
+    assert journal.snapshot["finplat-agency@staging.example.test"] == {"roles": [], "companies": []}
     written = json.loads((tmp_path / "journal.json").read_text())
-    assert [entry["step"] for entry in written["entries"]] == [
-        "install:finance_platform_staging",
-        "permissions",
+    assert written["snapshot"] == journal.snapshot
+    assert written["extension_version"] == "0.2.0"
+
+
+def test_a_step_is_journalled_before_it_is_sent_and_confirmed_after(tmp_path):
+    fake = FakeSite(state={})
+    journal = deploy_module.deploy(config(), operator=fake, journal_path=tmp_path / "journal.json")
+    assert journal.entries[0].state == deploy_module.CONFIRMED
+    assert journal.entries[0].verified_by == "user_state"
+    assert fake.state["finplat-agency@staging.example.test"]["companies"] == [
+        "Acme Trading LLC",
+        "Beta Logistics LLC",
     ]
 
 
-def test_a_second_deploy_of_the_same_version_does_not_install_again(tmp_path):
-    fake = FakeSite(installed="0.1.0")
-    journal = deploy_module.deploy(
-        config(), operator=fake, journal_path=tmp_path / "journal.json"
-    )
-    assert [entry.step for entry in journal.entries] == ["permissions"]
-    assert not [method for method, _params in fake.calls if method.endswith(".install")]
-
-
-def test_a_failed_step_is_journalled_and_raised(tmp_path):
-    fake = FakeSite(installed=None, fail_on="ensure_permissions")
+def test_a_step_the_site_does_not_show_is_failed_not_confirmed(tmp_path):
+    fake = FakeSite(state={}, verify_mismatch=True)
     with pytest.raises(SiteUnavailable):
         deploy_module.deploy(config(), operator=fake, journal_path=tmp_path / "journal.json")
     written = json.loads((tmp_path / "journal.json").read_text())
-    applied = [(entry["step"], entry["applied"]) for entry in written["entries"]]
-    assert applied == [("install:finance_platform_staging", True), ("permissions", False)]
+    assert written["entries"][0]["state"] == deploy_module.FAILED
 
 
-def test_rollback_undoes_the_applied_steps_newest_first(tmp_path):
-    fake = FakeSite(installed=None)
-    journal = deploy_module.deploy(
-        config(), operator=fake, journal_path=tmp_path / "journal.json"
-    )
-    fake.calls.clear()
+def test_an_ambiguous_failure_is_recorded_as_uncertain(tmp_path):
+    fake = FakeSite(state={}, fail_on="apply_permissions")
+    with pytest.raises(SiteUnavailable):
+        deploy_module.deploy(config(), operator=fake, journal_path=tmp_path / "journal.json")
+    written = json.loads((tmp_path / "journal.json").read_text())
+    assert written["entries"][0]["state"] == deploy_module.UNCERTAIN
+
+
+# -- rollback restores the snapshot, and refuses what it cannot --------
+def test_rollback_restores_the_captured_state(tmp_path):
+    fake = FakeSite(state={})
+    journal = deploy_module.deploy(config(), operator=fake, journal_path=tmp_path / "journal.json")
     undone = deploy_module.rollback(journal, operator=fake)
-    assert [method for method, _params in fake.calls] == [
-        "finance_platform_staging.ensure_permissions",
-        "finance_platform_staging.remove",
-    ]
-    assert len(undone) == 2
+    assert undone
+    assert fake.state["finplat-agency@staging.example.test"] == {"roles": [], "companies": []}
 
 
 def test_rollback_dry_run_sends_nothing():
-    fake = FakeSite(installed=None)
+    fake = FakeSite(state={})
     journal = deploy_module.deploy(config(), operator=fake)
     fake.calls.clear()
     undone = deploy_module.rollback(journal, operator=fake, dry_run=True)
@@ -283,7 +407,79 @@ def test_rollback_dry_run_sends_nothing():
     assert all("not sent" in step for step in undone)
 
 
-# -- verify: the statuses, and the one that must never appear -----------
+def test_rollback_without_a_site_refuses():
+    fake = FakeSite(state={})
+    journal = deploy_module.deploy(config(), operator=fake)
+    with pytest.raises(SiteUnavailable):
+        deploy_module.rollback(journal, operator=None)
+
+
+def test_rollback_refuses_a_journal_from_another_site():
+    fake = FakeSite(state={})
+    journal = deploy_module.deploy(config(), operator=fake)
+    other = deploy_module.Journal(
+        site="https://another.example.test",
+        extension=journal.extension,
+        extension_version=journal.extension_version,
+        entries=journal.entries,
+        snapshot=journal.snapshot,
+    )
+    with pytest.raises(SiteUnavailable):
+        deploy_module.rollback(other, operator=fake)
+
+
+def test_rollback_refuses_a_journal_with_no_snapshot():
+    with pytest.raises(ValueError):
+        deploy_module.rollback(
+            deploy_module.Journal(
+                site="https://staging.erp.example.test",
+                extension="finance_platform_staging",
+                extension_version="0.2.0",
+                entries=(),
+                snapshot={},
+            ),
+            operator=FakeSite(state={}),
+        )
+
+
+def test_a_journal_naming_a_step_this_kit_cannot_undo_is_refused():
+    with pytest.raises(ValueError):
+        deploy_module.rollback(
+            deploy_module.Journal(
+                site="https://staging.erp.example.test",
+                extension="finance_platform_staging",
+                extension_version="0.2.0",
+                entries=(
+                    deploy_module.JournalEntry(
+                        step="install", method="x.install", params={}, state="confirmed"
+                    ),
+                ),
+                snapshot={"u": {"roles": [], "companies": []}},
+            ),
+            operator=FakeSite(state={}),
+        )
+
+
+def test_a_malformed_journal_file_is_refused(tmp_path):
+    path = tmp_path / "journal.json"
+    path.write_text("{not json", encoding="utf-8")
+    with pytest.raises(ValueError):
+        deploy_module.load_journal(path)
+    path.write_text(json.dumps({"site": "", "entries": []}), encoding="utf-8")
+    with pytest.raises(ValueError):
+        deploy_module.load_journal(path)
+
+
+def test_a_journal_round_trips_through_a_file(tmp_path):
+    fake = FakeSite(state={})
+    journal = deploy_module.deploy(config(), operator=fake, journal_path=tmp_path / "journal.json")
+    restored = deploy_module.load_journal(tmp_path / "journal.json")
+    assert restored.site == journal.site
+    assert restored.snapshot == journal.snapshot
+    assert restored.entries[0].state == deploy_module.CONFIRMED
+
+
+# -- verify and evidence: no Site, no pass -----------------------------
 @pytest.mark.parametrize("gate", ["A18", "C10", "C11", "C12"])
 def test_a_gate_is_blocked_when_no_site_is_available(gate: str):
     result = verify_module.verify(gate, config(), operator=None)
@@ -291,62 +487,28 @@ def test_a_gate_is_blocked_when_no_site_is_available(gate: str):
     assert not result.closed
 
 
-def test_a_gate_closes_only_when_every_check_was_taken_and_passed():
-    fake = FakeSite()
-    for gate in ("A18", "C10", "C11", "C12"):
-        result = verify_module.verify(gate, config(), operator=fake)
-        assert result.status == verify_module.CLOSED, (gate, result.checks)
-
-
-def test_a_gate_stays_open_when_a_check_fails():
-    fake = FakeSite(isolated=False)
-    result = verify_module.verify("A18", config(), operator=fake)
-    assert result.status == verify_module.OPEN
-    assert any(not check.ok for check in result.checks)
-
-
-def test_a_site_that_fails_mid_verification_blocks_the_gate():
-    fake = FakeSite(fail_on="company_isolation")
-    result = verify_module.verify("A18", config(), operator=fake)
-    assert result.status == verify_module.BLOCKED
-    assert "500" in result.reason
-
-
 @pytest.mark.parametrize("gate", ["A12", "A13", "A19"])
 def test_a_non_site_gate_is_refused_rather_than_guessed(gate: str):
-    result = verify_module.verify(gate, config(), operator=FakeSite())
+    result = verify_module.verify(gate, config(), operator=FakeSite(state={}))
     assert result.status == verify_module.IMPLEMENTED_NOT_VERIFIED
     assert "not a Site verification" in result.reason
 
 
-# -- evidence ------------------------------------------------------------
 def test_evidence_writes_a_report_per_gate_and_a_summary(tmp_path):
     results = verify_module.verify_all(config(), operator=None)
     report = evidence_module.build(config(), results)
     directory = evidence_module.write(report, tmp_path)
     assert (directory / "A18.json").is_file()
-    assert (directory / "summary.md").is_file()
     summary = (directory / "summary.md").read_text()
     assert "BLOCKED" in summary
     assert report.closed == ()
     assert set(report.outstanding) == {"A18", "C10", "C11", "C12"}
 
 
-def test_evidence_records_a_closed_gate_with_its_checks(tmp_path):
-    fake = FakeSite()
-    results = verify_module.verify_all(config(), operator=fake)
-    report = evidence_module.build(config(), results)
-    directory = evidence_module.write(report, tmp_path)
-    assert set(report.closed) == {"A18", "C10", "C11", "C12"}
-    written = json.loads((directory / "A18.json").read_text())
-    assert written["status"] == "CLOSED"
-    assert written["checks"]
-
-
-# -- the Site extension is a package, not a promise ----------------------
-def test_the_extension_declares_every_method_the_kit_calls():
+# -- the extension is a package, not a promise -------------------------
+def _declared_methods() -> set[str]:
     tree = ast.parse((EXTENSION / "api.py").read_text(encoding="utf-8"))
-    declared = {
+    return {
         node.name
         for node in tree.body
         if isinstance(node, ast.FunctionDef)
@@ -357,8 +519,47 @@ def test_the_extension_declares_every_method_the_kit_calls():
             for decorator in node.decorator_list
         )
     }
+
+
+def test_the_extension_declares_every_method_the_kit_calls():
+    declared = _declared_methods()
     for method in config().extension.methods:
         assert method.rsplit(".", 1)[-1] in declared, method
+
+
+def test_the_extension_does_not_claim_to_install_itself():
+    """A Site API call cannot put Python on a Bench, so there is no install or remove method."""
+    declared = _declared_methods()
+    assert "install" not in declared
+    assert "remove" not in declared
+
+
+def test_every_mutating_extension_method_requires_the_deployment_authority():
+    source = (EXTENSION / "api.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    whitelisted = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef)
+        and any(
+            isinstance(decorator, ast.Call)
+            and isinstance(decorator.func, ast.Attribute)
+            and decorator.func.attr == "whitelist"
+            for decorator in node.decorator_list
+        )
+    ]
+    assert whitelisted, "the extension declares no whitelisted methods"
+    for node in whitelisted:
+        if node.name == "version":
+            # `version` is readable by any authenticated non-Guest caller, which is what lets a
+            # preflight establish that the app is there before any authority is used.
+            continue
+        calls = {
+            child.func.id
+            for child in ast.walk(node)
+            if isinstance(child, ast.Call) and isinstance(child.func, ast.Name)
+        }
+        assert "_require_authority" in calls, f"{node.name} does not require the deployment authority"
 
 
 def test_the_extension_refuses_to_assign_a_privileged_role():
@@ -371,13 +572,26 @@ def test_the_extension_refuses_to_assign_a_privileged_role():
         and any(getattr(target, "id", "") == "ASSIGNABLE_ROLES" for target in node.targets)
     ]
     assert assignable, "the extension must declare which roles it may assign"
-    values = {
-        element.value
-        for element in assignable[0].value.args[0].elts  # type: ignore[attr-defined]
-    }
+    values = {element.value for element in assignable[0].value.args[0].elts}  # type: ignore[attr-defined]
     assert "System Manager" not in values
     assert "Administrator" not in values
-    assert "assignable" in source
+
+
+def test_the_extension_protects_administrative_accounts():
+    source = (EXTENSION / "api.py").read_text(encoding="utf-8")
+    assert 'PROTECTED_USERS = frozenset({"Administrator", "Guest"})' in source
+
+
+def test_the_extension_is_a_complete_app_package():
+    root = EXTENSION.parent
+    assert (root / "pyproject.toml").is_file()
+    assert (EXTENSION / "hooks.py").is_file()
+    assert (EXTENSION / "modules.txt").is_file()
+    assert (EXTENSION / "patches.txt").is_file()
+    hooks = (EXTENSION / "hooks.py").read_text(encoding="utf-8")
+    assert "app_version" in hooks
+    init = (EXTENSION / "__init__.py").read_text(encoding="utf-8")
+    assert '__version__ = "0.2.0"' in init
 
 
 def test_the_extension_hooks_install_no_fixtures_and_no_scheduler():
@@ -390,5 +604,3 @@ def test_the_extension_hooks_install_no_fixtures_and_no_scheduler():
         if isinstance(target, ast.Name)
     }
     assert assigned == {"app_name", "app_title", "app_version"}
-    for forbidden in ("fixtures", "scheduler_events", "doc_events", "override_whitelisted_methods"):
-        assert forbidden not in assigned

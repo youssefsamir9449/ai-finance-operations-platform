@@ -1,38 +1,84 @@
-"""Deploy: idempotent, journalled, reversible.
+"""Deploy: converge the Site's configuration, journal every attempt, and be able to undo it.
 
-The kit installs one thing on a Site - the extension the gates call - and asks the Site to make the
-integration users' permissions match the configuration. Every step is written to a journal before it is
-applied, so a failed run leaves a record of what to undo, and `rollback` walks that journal backwards.
+Two things this module deliberately does not do.
 
-`--dry-run` prints the plan and touches nothing, which is the only mode available without a Site: a
-deploy that cannot reach its Site raises rather than reporting success.
+It does not install the extension. A Site API call cannot put Python on a Bench: the app is installed by
+an operator with `bench get-app` and `bench --site ... install-app`, and this module verifies that it
+happened. When it has not, `deploy` raises `ProvisioningRequired` with the exact commands, because a kit
+that "installed" an app by writing a row would report a deployment that never happened.
+
+It does not treat a request that was sent as a step that succeeded. Each step is journalled as
+`attempted` before the call, and confirmed only after the Site's state has been read back and compared
+with what was asked for. A call that fails ambiguously leaves the step `uncertain`, which is a state a
+rollback reconciles rather than a state that is retried.
+
+The journal is written atomically, so an interrupted run leaves either the previous journal or the new
+one, never half of either.
 """
 
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass
+import os
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
 
 from finance_platform.staging.config import StagingConfig
-from finance_platform.staging.site import SiteOperator, SiteUnavailable
+from finance_platform.staging.site import SiteFacts, SiteOperator, SiteUnavailable
 
-#: The Site-side methods the kit calls. They are the extension's own, and the extension declares them.
-VERSION_METHOD = "version"
-INSTALL_METHOD = "install"
-REMOVE_METHOD = "remove"
-PERMISSIONS_METHOD = "ensure_permissions"
+#: The one step a deployment applies. The app is provisioned by an operator, not by this kit; what is
+#: left is the configuration the app converges.
+APPLY_PERMISSIONS = "apply_permissions"
+RESTORE_STATE = "restore_state"
+
+#: What a journal entry may be. `attempted` is written before the call, `confirmed` only after the Site
+#: was read back, and `uncertain` means the call failed in a way that does not say whether it happened.
+ATTEMPTED = "attempted"
+CONFIRMED = "confirmed"
+UNCERTAIN = "uncertain"
+FAILED = "failed"
+
+ENTRY_STATES = (ATTEMPTED, CONFIRMED, UNCERTAIN, FAILED)
+
+#: The steps a rollback may undo, and the method each one undoes with.
+UNDO_METHODS = {APPLY_PERMISSIONS: RESTORE_STATE}
+
+
+class ProvisioningRequired(Exception):
+    """The app is not on the Bench, so there is nothing for this kit to configure.
+
+    A Frappe application is installed by an operator, not by a REST call. The message carries the exact
+    commands so the operator does not have to guess them.
+    """
+
+    def __init__(self, extension: str, version: str, detail: str) -> None:
+        self.extension = extension
+        self.version = version
+        self.detail = detail
+        self.commands = (
+            f"bench get-app {extension} <path-to-deploy/site-extension>",
+            f"bench --site <site> install-app {extension}",
+            f"bench --site <site> migrate",
+        )
+        super().__init__(
+            f"{detail}. A Site cannot install its own application: an operator has to run "
+            + "; ".join(self.commands)
+            + f", then confirm the Site reports {extension} {version}"
+        )
 
 
 @dataclass(frozen=True)
 class Step:
-    """One reversible change: what it is called, what it does, and how to undo it."""
+    """One reversible change: what it is called, what it sends, and how it is verified."""
 
     name: str
     method: str
     params: Mapping[str, Any]
-    undo: Mapping[str, Any] | None = None
+
+    @property
+    def undo(self) -> str:
+        return UNDO_METHODS[self.name]
 
 
 @dataclass(frozen=True)
@@ -40,59 +86,80 @@ class JournalEntry:
     step: str
     method: str
     params: Mapping[str, Any]
-    undo: Mapping[str, Any] | None
-    applied: bool
+    state: str
     detail: str = ""
+    verified_by: str = ""
 
 
 @dataclass(frozen=True)
 class Journal:
     site: str
     extension: str
-    entries: tuple[JournalEntry, ...]
+    extension_version: str
+    entries: tuple[JournalEntry, ...] = ()
+    #: The state the Site was in before the first step, so a rollback restores rather than guesses.
+    snapshot: Mapping[str, Any] = field(default_factory=dict)
 
     def to_json(self) -> dict[str, Any]:
         return {
             "site": self.site,
             "extension": self.extension,
+            "extension_version": self.extension_version,
+            "snapshot": dict(self.snapshot),
             "entries": [asdict(entry) for entry in self.entries],
         }
 
-
-def plan(config: StagingConfig, *, installed_version: str | None) -> tuple[Step, ...]:
-    """The steps this configuration needs, given what the Site already has.
-
-    It is deterministic and it is idempotent: an extension already at the declared version is not
-    installed again, and the permission step is always run because it converges rather than toggles.
-    """
-    extension = config.extension
-    steps: list[Step] = []
-    if installed_version != extension.version:
-        steps.append(
-            Step(
-                name=f"install:{extension.name}",
-                method=f"{extension.name}.{INSTALL_METHOD}",
-                params={"version": extension.version},
-                undo={"method": f"{extension.name}.{REMOVE_METHOD}", "params": {"name": extension.name}},
-            )
+    def with_entry(self, entry: JournalEntry) -> "Journal":
+        """The journal with `entry` appended, or replacing an earlier entry for the same step."""
+        entries = tuple(existing for existing in self.entries if existing.step != entry.step)
+        return Journal(
+            site=self.site,
+            extension=self.extension,
+            extension_version=self.extension_version,
+            entries=(*entries, entry),
+            snapshot=self.snapshot,
         )
-    steps.append(
+
+
+def users_argument(config: StagingConfig) -> list[dict[str, Any]]:
+    """The users the extension converges, in the shape its methods take."""
+    return [
+        {
+            "user": user.name,
+            "roles": list(user.roles),
+            "companies": [company.name for company in config.companies],
+        }
+        for user in config.users
+    ]
+
+
+def plan(config: StagingConfig) -> tuple[Step, ...]:
+    """The steps this configuration needs. There is one, and it is not an installation."""
+    return (
         Step(
-            name="permissions",
-            method=f"{extension.name}.{PERMISSIONS_METHOD}",
-            params={
-                "users": [
-                    {"user": user.name, "roles": list(user.roles)} for user in config.users
-                ],
-                "companies": [company.name for company in config.companies],
-            },
-            # The permission step converges to the configuration, so undoing it is a no-op that the
-            # journal still records: a rollback that silently skipped it would leave roles nobody
-            # could explain.
-            undo={"method": f"{extension.name}.{PERMISSIONS_METHOD}", "params": {"restore": True}},
-        )
+            name=APPLY_PERMISSIONS,
+            method=f"{config.extension.name}.api.apply_permissions",
+            params={"users": json.dumps(users_argument(config))},
+        ),
     )
-    return tuple(steps)
+
+
+def require_provisioned(config: StagingConfig, facts: SiteFacts) -> None:
+    """Refuse unless the Site reports the app at the version the configuration pins."""
+    installed = facts.version_of(config.extension.name)
+    if installed is None:
+        raise ProvisioningRequired(
+            config.extension.name,
+            config.extension.version,
+            f"the Site does not report {config.extension.name}, so the app is not installed there",
+        )
+    if installed != config.extension.version:
+        raise ProvisioningRequired(
+            config.extension.name,
+            config.extension.version,
+            f"the Site reports {config.extension.name} {installed}, and this configuration pins "
+            f"{config.extension.version}",
+        )
 
 
 def deploy(
@@ -102,121 +169,271 @@ def deploy(
     journal_path: str | Path | None = None,
     dry_run: bool = False,
 ) -> Journal:
-    """Apply the plan, or return it unapplied for a dry run."""
-    if operator is None:
-        if not dry_run:
-            raise SiteUnavailable(
-                "no Site operator was configured, so nothing was deployed and nothing is claimed"
-            )
-        return Journal(
+    """Converge the configuration, or print the plan. Never reports a step it did not verify."""
+    if dry_run:
+        journal = Journal(
             site=config.site_url,
             extension=config.extension.name,
+            extension_version=config.extension.version,
             entries=tuple(
                 JournalEntry(
                     step=step.name,
                     method=step.method,
                     params=dict(step.params),
-                    undo=dict(step.undo) if step.undo else None,
-                    applied=False,
-                    detail="dry run",
+                    state=ATTEMPTED,
+                    detail="dry run: not sent",
                 )
-                for step in plan(config, installed_version=None)
+                for step in plan(config)
             ),
+        )
+        return journal
+    if operator is None:
+        raise SiteUnavailable(
+            "no Site operator was configured, so nothing was deployed and nothing is claimed"
         )
 
     facts = operator.probe()
-    steps = plan(config, installed_version=facts.app_versions.get(config.extension.name))
-    if dry_run:
-        # A dry run may read the Site to find out what it needs. It may not change it, and it leaves no
-        # journal behind: a journal records what happened, and nothing happened.
-        return Journal(
-            site=config.site_url,
-            extension=config.extension.name,
-            entries=tuple(
-                JournalEntry(
-                    step=step.name,
-                    method=step.method,
-                    params=dict(step.params),
-                    undo=dict(step.undo) if step.undo else None,
-                    applied=False,
-                    detail="dry run",
-                )
-                for step in steps
-            ),
+    require_provisioned(config, facts)
+
+    snapshot = _capture_state(operator, config)
+    journal = Journal(
+        site=config.site_url,
+        extension=config.extension.name,
+        extension_version=config.extension.version,
+        snapshot=snapshot,
+    )
+    for step in plan(config):
+        journal = _apply_step(operator, config, journal, step, journal_path)
+    _write_journal(journal, journal_path)
+    return journal
+
+
+def _capture_state(operator: SiteOperator, config: StagingConfig) -> dict[str, Any]:
+    """What the users' roles and Company permissions are now, before anything changes."""
+    answer = operator.call(
+        f"{config.extension.name}.api.user_state",
+        params={"users": json.dumps(users_argument(config))},
+    )
+    if not isinstance(answer, Mapping) or not answer:
+        raise SiteUnavailable(
+            "the Site did not return the users' current state, so a rollback could not restore it"
         )
-    entries: list[JournalEntry] = []
-    for step in steps:
-        try:
-            operator.call(step.method, params=step.params)
-        except SiteUnavailable as exc:
-            entries.append(
-                JournalEntry(
-                    step=step.name,
-                    method=step.method,
-                    params=dict(step.params),
-                    undo=dict(step.undo) if step.undo else None,
-                    applied=False,
-                    detail=str(exc),
-                )
-            )
-            _write_journal(config, entries, journal_path)
-            raise
-        entries.append(
+    return {str(user): dict(state) for user, state in answer.items()}
+
+
+def _apply_step(
+    operator: SiteOperator,
+    config: StagingConfig,
+    journal: Journal,
+    step: Step,
+    journal_path: str | Path | None,
+) -> Journal:
+    """Journal the intent, send the call, then confirm it from the Site's own state."""
+    intent = JournalEntry(
+        step=step.name, method=step.method, params=dict(step.params), state=ATTEMPTED
+    )
+    journal = journal.with_entry(intent)
+    _write_journal(journal, journal_path)
+    try:
+        operator.call(step.method, params=dict(step.params))
+    except SiteUnavailable as exc:
+        # The request may have reached the Site and completed there. That is not a failure this kit
+        # may treat as "nothing happened", so the step is recorded as uncertain and reconciliation is
+        # the only way forward.
+        journal = journal.with_entry(
             JournalEntry(
                 step=step.name,
                 method=step.method,
                 params=dict(step.params),
-                undo=dict(step.undo) if step.undo else None,
-                applied=True,
+                state=UNCERTAIN,
+                detail=str(exc),
             )
         )
-    journal = Journal(site=config.site_url, extension=config.extension.name, entries=tuple(entries))
-    _write_journal(config, entries, journal_path)
+        _write_journal(journal, journal_path)
+        raise
+    verified, detail = _verify_step(operator, config, step)
+    journal = journal.with_entry(
+        JournalEntry(
+            step=step.name,
+            method=step.method,
+            params=dict(step.params),
+            state=CONFIRMED if verified else FAILED,
+            detail=detail,
+            verified_by="user_state",
+        )
+    )
+    _write_journal(journal, journal_path)
+    if not verified:
+        raise SiteUnavailable(f"{step.name} was sent but the Site does not show it: {detail}")
     return journal
+
+
+def _verify_step(
+    operator: SiteOperator, config: StagingConfig, step: Step
+) -> tuple[bool, str]:
+    """Read the Site back and compare it with what the step asked for."""
+    if step.name != APPLY_PERMISSIONS:
+        return False, f"{step.name} has no verification this kit knows"
+    try:
+        isolation = operator.call(
+            f"{config.extension.name}.api.isolation",
+            params={"users": json.dumps(users_argument(config))},
+        )
+    except SiteUnavailable as exc:
+        return False, f"the Site could not be read back: {exc}"
+    if not isinstance(isolation, Mapping) or not isinstance(isolation.get("isolated"), bool):
+        return False, "the Site did not answer with an isolation result"
+    if not isolation["isolated"]:
+        per_user = isolation.get("per_user") or {}
+        problems = [
+            f"{user}: missing {row.get('missing')}, unexpected {row.get('unexpected')}"
+            for user, row in per_user.items()
+            if isinstance(row, Mapping) and not row.get("isolated")
+        ]
+        return False, "; ".join(problems) or "the Site does not report the users as isolated"
+    return True, "every configured user holds exactly its configured Companies"
 
 
 def rollback(
     journal: Journal, *, operator: SiteOperator | None, dry_run: bool = False
 ) -> list[str]:
-    """Undo the applied steps, newest first. Returns what was undone, in order."""
-    undone: list[str] = []
-    for entry in reversed(journal.entries):
-        if not entry.applied or not entry.undo:
-            continue
-        method = str(entry.undo.get("method") or "")
-        params = entry.undo.get("params") or {}
-        if dry_run or operator is None:
-            undone.append(f"{entry.step} -> {method} (not sent)")
-            continue
-        operator.call(method, params=params)
-        undone.append(f"{entry.step} -> {method}")
-    return undone
+    """Put the users back to the snapshot the journal captured, and verify it afterwards."""
+    _validate_journal(journal)
+    if dry_run:
+        return [f"{APPLY_PERMISSIONS} -> {RESTORE_STATE} (not sent)"]
+    if operator is None:
+        raise SiteUnavailable(
+            "no Site operator was available, so the rollback was not performed and is not claimed"
+        )
+    facts = operator.probe()
+    if facts.site.rstrip("/") != journal.site.rstrip("/"):
+        raise SiteUnavailable(
+            f"the journal was written for {journal.site}, and this operator talks to {facts.site}"
+        )
+    installed = facts.version_of(journal.extension)
+    if installed != journal.extension_version:
+        raise ProvisioningRequired(
+            journal.extension,
+            journal.extension_version,
+            f"the Site reports {journal.extension} {installed or 'not at all'}, and the journal was "
+            f"written against {journal.extension_version}",
+        )
+    operator.call(
+        f"{journal.extension}.api.restore_state",
+        params={"state": json.dumps(dict(journal.snapshot))},
+    )
+    restored = operator.call(
+        f"{journal.extension}.api.user_state",
+        params={"users": json.dumps(_snapshot_users(journal.snapshot))},
+    )
+    if not isinstance(restored, Mapping):
+        raise SiteUnavailable("the Site did not report the state after restoring it")
+    mismatched = [
+        user
+        for user, state in journal.snapshot.items()
+        if dict(restored.get(user) or {}) != dict(state)
+    ]
+    if mismatched:
+        raise SiteUnavailable(
+            "the rollback was sent but the Site does not show the captured state for "
+            + ", ".join(sorted(mismatched))
+        )
+    return [f"{APPLY_PERMISSIONS} -> {RESTORE_STATE}: restored {len(journal.snapshot)} user(s)"]
+
+
+def _snapshot_users(snapshot: Mapping[str, Any]) -> list[dict[str, Any]]:
+    return [
+        {"user": user, "roles": list(state.get("roles") or []), "companies": list(state.get("companies") or [])}
+        for user, state in snapshot.items()
+    ]
+
+
+def _validate_journal(journal: Journal) -> None:
+    """Refuse a journal this kit did not write, or one it cannot safely act on."""
+    if not journal.site or not journal.extension or not journal.extension_version:
+        raise ValueError("the journal does not identify the Site and the extension it belongs to")
+    if not journal.snapshot:
+        raise ValueError(
+            "the journal carries no captured state, so there is nothing to restore and a rollback "
+            "would be a no-op reported as a success"
+        )
+    for entry in journal.entries:
+        if entry.step not in UNDO_METHODS:
+            raise ValueError(f"the journal names a step this kit cannot undo: {entry.step!r}")
+        if entry.state not in ENTRY_STATES:
+            raise ValueError(f"the journal entry {entry.step!r} is in an unknown state")
 
 
 def load_journal(path: str | Path) -> Journal:
-    raw = json.loads(Path(path).read_text(encoding="utf-8"))
-    entries = tuple(
-        JournalEntry(
-            step=str(entry["step"]),
-            method=str(entry["method"]),
-            params=dict(entry.get("params") or {}),
-            undo=entry.get("undo"),
-            applied=bool(entry.get("applied")),
-            detail=str(entry.get("detail") or ""),
+    """Read a journal strictly: a malformed or foreign file is refused, not interpreted."""
+    file = Path(path)
+    if not file.is_file():
+        raise ValueError(f"no deployment journal at {file}")
+    try:
+        raw = json.loads(file.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        raise ValueError(f"{file} is not valid JSON: {exc}") from exc
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"{file} does not contain a journal object")
+    entries_raw = raw.get("entries") or []
+    if not isinstance(entries_raw, list):
+        raise ValueError("the journal's entries are not a list")
+    entries = []
+    for entry in entries_raw:
+        if not isinstance(entry, Mapping):
+            raise ValueError("a journal entry is not an object")
+        entries.append(
+            JournalEntry(
+                step=str(entry.get("step") or ""),
+                method=str(entry.get("method") or ""),
+                params=dict(entry.get("params") or {}),
+                state=str(entry.get("state") or ""),
+                detail=str(entry.get("detail") or ""),
+                verified_by=str(entry.get("verified_by") or ""),
+            )
         )
-        for entry in raw.get("entries", [])
+    snapshot = raw.get("snapshot") or {}
+    if not isinstance(snapshot, Mapping):
+        raise ValueError("the journal's snapshot is not an object")
+    journal = Journal(
+        site=str(raw.get("site") or ""),
+        extension=str(raw.get("extension") or ""),
+        extension_version=str(raw.get("extension_version") or ""),
+        entries=tuple(entries),
+        snapshot={str(user): dict(state) for user, state in snapshot.items()},
     )
-    return Journal(site=str(raw.get("site") or ""), extension=str(raw.get("extension") or ""), entries=entries)
+    _validate_journal(journal)
+    return journal
 
 
-def _write_journal(
-    config: StagingConfig, entries: list[JournalEntry], journal_path: str | Path | None
-) -> None:
+def _write_journal(journal: Journal, journal_path: str | Path | None) -> None:
+    """Write the journal so that a crash leaves the old file or the new one, never half of either."""
     if journal_path is None:
         return
     path = Path(journal_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    journal = Journal(
-        site=config.site_url, extension=config.extension.name, entries=tuple(entries)
-    )
-    path.write_text(json.dumps(journal.to_json(), indent=2, sort_keys=True), encoding="utf-8")
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    with open(temporary, "w", encoding="utf-8") as handle:
+        json.dump(journal.to_json(), handle, indent=2, sort_keys=True)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(temporary, path)
+
+
+__all__ = [
+    "APPLY_PERMISSIONS",
+    "ATTEMPTED",
+    "CONFIRMED",
+    "FAILED",
+    "UNCERTAIN",
+    "Journal",
+    "JournalEntry",
+    "ProvisioningRequired",
+    "Step",
+    "deploy",
+    "load_journal",
+    "plan",
+    "require_provisioned",
+    "rollback",
+    "users_argument",
+]

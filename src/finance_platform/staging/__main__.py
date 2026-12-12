@@ -20,18 +20,31 @@ from finance_platform.staging import verify as verify_module
 from finance_platform.staging.site import HttpSiteOperator, SecretUnavailable, SiteUnavailable
 
 
+class OperatorUnavailable(Exception):
+    """The deployment credential is not available, so the run cannot talk to the Site."""
+
+
 def _operator(config, args):  # type: ignore[no-untyped-def]
-    """The operator for this run, or None when the run has no Site to talk to."""
+    """The operator for this run, or a refusal.
+
+    The credential is the configuration's deployment authority and nothing else: there is no
+    environment-variable default to fall back to, because a fallback is a credential the configuration
+    did not choose. When it cannot be resolved the run says which reference is missing and stops -
+    it does not become a run with no Site, which would report every gate BLOCKED for the wrong reason.
+    """
     if args.offline:
         return None
-    key_ref = getattr(args, "key_ref", None) or "env:FINPLAT_STAGING_API_KEY"
-    secret_ref = getattr(args, "secret_ref", None) or "env:FINPLAT_STAGING_API_SECRET"
+    authority = config.deployment_authority
     try:
         return HttpSiteOperator.from_references(
-            config.site_url, key_ref=key_ref, secret_ref=secret_ref
+            config.site_url,
+            key_ref=authority.secret_ref,
+            secret_ref=authority.api_secret_ref,
         )
-    except SecretUnavailable:
-        return None
+    except SecretUnavailable as exc:
+        raise OperatorUnavailable(
+            f"the deployment authority's credential is not available: {exc}"
+        ) from exc
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -44,7 +57,9 @@ def _parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("preflight", help="inspect the environment and the Site without changing anything")
-    deploy_cmd = sub.add_parser("deploy", help="install the extension and converge permissions")
+    deploy_cmd = sub.add_parser(
+        "deploy", help="converge the extension's configuration on a Site that already has it"
+    )
     deploy_cmd.add_argument("--dry-run", action="store_true")
     deploy_cmd.add_argument("--journal", default="evidence/deploy-journal.json")
     verify_cmd = sub.add_parser("verify", help="run the Site-dependent gate checks")
@@ -65,7 +80,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     except config_module.StagingConfigError as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 2
-    operator = _operator(config, args)
+    try:
+        operator = _operator(config, args)
+    except OperatorUnavailable as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return 1
 
     if args.command == "preflight":
         report = preflight_module.run_preflight(config, operator=operator)
@@ -79,21 +98,21 @@ def main(argv: Sequence[str] | None = None) -> int:
             journal = deploy_module.deploy(
                 config, operator=operator, journal_path=args.journal, dry_run=args.dry_run
             )
+        except deploy_module.ProvisioningRequired as exc:
+            print(f"refused: {exc}", file=sys.stderr)
+            for command in exc.commands:
+                print(f"  operator step: {command}", file=sys.stderr)
+            return 1
         except SiteUnavailable as exc:
             print(f"refused: {exc}", file=sys.stderr)
             return 1
         for entry in journal.entries:
-            state = "applied" if entry.applied else "not applied"
-            print(f"[{state}] {entry.step} -> {entry.method} {entry.detail}".rstrip())
+            print(f"[{entry.state}] {entry.step} -> {entry.method} {entry.detail}".rstrip())
         if args.dry_run:
-            if operator is None:
-                print(
-                    "dry run without a Site: the plan assumes the extension is absent, "
-                    "so the install step is included"
-                )
             print("dry run: nothing was changed")
             return 0
-        return 0 if all(entry.applied for entry in journal.entries) else 1
+        confirmed = all(entry.state == deploy_module.CONFIRMED for entry in journal.entries)
+        return 0 if confirmed else 1
 
     if args.command == "verify":
         gates = None if args.gate == "all" else (args.gate,)
@@ -119,7 +138,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not path.is_file():
             print(f"refused: no journal at {path}", file=sys.stderr)
             return 1
-        journal = deploy_module.load_journal(path)
+        try:
+            journal = deploy_module.load_journal(path)
+        except ValueError as exc:
+            print(f"refused: {exc}", file=sys.stderr)
+            return 1
         undone = deploy_module.rollback(journal, operator=operator, dry_run=args.dry_run)
         for step in undone:
             print(f"undone: {step}")

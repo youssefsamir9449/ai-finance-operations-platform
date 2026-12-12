@@ -77,7 +77,10 @@ def test_deploy_dry_run_offline_prints_the_plan_and_exits_zero(config_path, tmp_
         ]
     ) == 0
     output = capsys.readouterr().out
-    assert "install:finance_platform_staging" in output
+    # The plan is the permission convergence: the app itself is installed by an operator, so a dry
+    # run has no installation step to print.
+    assert "apply_permissions" in output
+    assert "install" not in output
     assert "dry run: nothing was changed" in output
     assert not journal.exists()
 

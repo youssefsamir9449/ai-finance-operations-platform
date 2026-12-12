@@ -1,0 +1,1 @@
+# The app needs nothing beyond Frappe itself: every method it exposes calls the framework.
