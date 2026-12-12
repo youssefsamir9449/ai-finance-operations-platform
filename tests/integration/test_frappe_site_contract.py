@@ -149,6 +149,9 @@ def _restore_original_from_actual_state(
 
 def _validate_live_baseline(site: HttpSiteOperator, users_json: str) -> dict:
     """Capture a complete restorable state before the first mutating request."""
+    facts = site.probe()
+    assert facts.frappe_version.split(".")[0] == "15", facts.frappe_version
+    assert facts.version_of(EXTENSION) == EXTENSION_VERSION, facts.app_versions
     original = site.call(
         extension_api_method(EXTENSION, "user_state"), params={"users": users_json}
     )
