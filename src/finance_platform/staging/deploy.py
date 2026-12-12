@@ -444,7 +444,7 @@ def rollback(
             f"the Site reports {journal.extension} {installed or 'not at all'}, and the journal was "
             f"written against {journal.extension_version}",
         )
-    operator.call(
+    restore_answer = operator.call(
         extension_api_method(journal.extension, "restore_state"),
         params={"state": json.dumps(dict(journal.snapshot))},
     )
@@ -452,12 +452,22 @@ def rollback(
         extension_api_method(journal.extension, "user_state"),
         params={"users": json.dumps(_snapshot_users(journal.snapshot))},
     )
-    if not isinstance(restored, Mapping):
-        raise SiteUnavailable("the Site did not report the state after restoring it")
+    expected_users = set(journal.snapshot)
+    if (
+        not isinstance(restored, Mapping)
+        or set(restored) != expected_users
+        or not isinstance(restore_answer, Mapping)
+        or set(restore_answer) != {"restored"}
+        or not isinstance(restore_answer.get("restored"), Mapping)
+        or set(restore_answer["restored"]) != expected_users
+    ):
+        raise SiteUnavailable("the Site returned an incomplete or malformed rollback response")
+    if restore_answer["restored"] != restored:
+        raise SiteUnavailable("the restore response contradicts the independent user_state read-back")
     mismatched = [
         user
         for user, state in journal.snapshot.items()
-        if dict(restored.get(user) or {}) != dict(state)
+        if dict(restored[user]) != dict(state)
     ]
     if mismatched:
         raise SiteUnavailable(
