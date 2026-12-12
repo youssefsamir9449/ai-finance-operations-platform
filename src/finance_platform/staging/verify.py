@@ -89,6 +89,7 @@ def _permission_contract(user: str, expected_companies: set[str], answer: object
     if not isinstance(answer, list):
         raise SiteUnavailable(f"company_permissions for {user} did not return a list")
     actual_companies: list[str] = []
+    permission_names: list[str] = []
     invalid: list[str] = []
     for index, row in enumerate(answer):
         if not isinstance(row, Mapping) or set(row) != set(_PERMISSION_FIELDS):
@@ -109,9 +110,13 @@ def _permission_contract(user: str, expected_companies: set[str], answer: object
             invalid.append(f"{value}: descendants are visible")
         if not isinstance(row.get("name"), str) or not row.get("name"):
             invalid.append(f"{value}: missing permission identity")
+        else:
+            permission_names.append(row["name"])
     missing = sorted(expected_companies - set(actual_companies))
     unexpected = sorted(set(actual_companies) - expected_companies)
     duplicates = sorted(value for value in set(actual_companies) if actual_companies.count(value) > 1)
+    if len(permission_names) != len(set(permission_names)):
+        invalid.append("duplicate User Permission row identity")
     ok = not (missing or unexpected or duplicates or invalid) and len(actual_companies) == len(expected_companies)
     detail = (
         "exact global Company permissions verified"
@@ -200,10 +205,10 @@ def a18(config: StagingConfig, operator: SiteOperator) -> list[GateCheck]:
             if (
                 row.get("user") != user.name
                 or row.get("allow") != "Company"
-                or row.get("apply_to_all_doctypes") not in (1, True)
+                or not _flag_is(row.get("apply_to_all_doctypes"), 1)
                 or row.get("applicable_for") not in (None, "")
-                or row.get("is_default") not in (0, False)
-                or row.get("hide_descendants") not in (1, True)
+                or not _flag_is(row.get("is_default"), 0)
+                or not _flag_is(row.get("hide_descendants"), 1)
             ):
                 raise SiteUnavailable(
                     f"isolation for {user.name} reported an expected permission with unsafe semantics"
