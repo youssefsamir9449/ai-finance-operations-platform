@@ -105,7 +105,7 @@ def _rollback_journal_file(tmp_path: Path) -> Path:
     journal = Journal(
         site="https://staging.example.test",
         extension="finance_platform_staging",
-        extension_version="0.2.0",
+        extension_version="0.3.0",
         entries=(
             JournalEntry(
                 step=APPLY_PERMISSIONS,
@@ -180,7 +180,7 @@ def test_rollback_provisioning_requirement_is_a_controlled_refusal(
     from finance_platform.staging.deploy import ProvisioningRequired
 
     error = ProvisioningRequired(
-        "finance_platform_staging", "0.2.0", "the Site reports version 0.1.0"
+        "finance_platform_staging", "0.3.0", "the Site reports version 0.1.0"
     )
 
     def refuse(*args, **kwargs):
