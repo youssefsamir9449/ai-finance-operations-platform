@@ -473,25 +473,47 @@ def _verify_step(
 def _permission_changes(
     before: Mapping[str, Any], after: Mapping[str, Any]
 ) -> dict[str, Any]:
-    """Record permission identities created, removed or changed in the observed read-back."""
+    """Record permission identities only when the entire post-change read-back is usable."""
+    if set(before) != set(after):
+        return {}
+    permission_fields = {
+        "name", "user", "allow", "for_value", "apply_to_all_doctypes",
+        "applicable_for", "is_default", "hide_descendants",
+    }
+    for user, state in after.items():
+        if (
+            not isinstance(state, Mapping)
+            or set(state) != {"roles", "company_permissions"}
+            or not isinstance(state.get("roles"), list)
+            or not all(isinstance(role, str) for role in state["roles"])
+            or not isinstance(state.get("company_permissions"), list)
+            or not all(
+                isinstance(row, Mapping)
+                and set(row) == permission_fields
+                and row.get("user") == user
+                and row.get("allow") == "Company"
+                and row.get("name")
+                for row in state["company_permissions"]
+            )
+        ):
+            return {}
+
     changes: dict[str, Any] = {}
-    for user in sorted(set(before) | set(after)):
-        old_state = before.get(user)
-        new_state = after.get(user)
-        old_state = old_state if isinstance(old_state, Mapping) else {}
-        new_state = new_state if isinstance(new_state, Mapping) else {}
+    for user in sorted(before):
+        old_state = before[user]
+        new_state = after[user]
         old_roles = sorted(str(role) for role in old_state.get("roles") or [])
         new_roles = sorted(str(role) for role in new_state.get("roles") or [])
         old_permissions = old_state.get("company_permissions")
         new_permissions = new_state.get("company_permissions")
         old_rows = {
             str(row["name"]): dict(row)
-            for row in (old_permissions if isinstance(old_permissions, list) else [])
+            for row in old_permissions
             if isinstance(row, Mapping) and row.get("name")
         }
         new_rows = {
             str(row["name"]): dict(row)
-            for row in (new_permissions if isinstance(new_permissions, list) else [])
+            for row in new_permissions
             if isinstance(row, Mapping) and row.get("name")
         }
         created = [new_rows[name] for name in sorted(set(new_rows) - set(old_rows))]
