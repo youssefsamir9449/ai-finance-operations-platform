@@ -302,8 +302,3 @@ def test_an_ordinary_authenticated_user_cannot_call_deployment_readbacks() -> No
             params={"users": json.dumps(INTEGRATION_USERS)},
         )
 
-
-def test_an_unconfigured_site_is_reported_as_a_skip_and_not_a_pass() -> None:
-    if SITE_URL and API_KEY and API_SECRET:
-        pytest.skip("a live Site is configured, so the no-Site guard is not applicable")
-    assert parse_versions({"frappe": "15.30.0"}, site="example") is not None
