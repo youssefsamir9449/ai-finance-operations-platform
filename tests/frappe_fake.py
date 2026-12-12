@@ -20,6 +20,8 @@ import httpx
 #: allowlisted change and answer with the Company that was validated. It is a double for the client's
 #: handling of that contract, not evidence that the extension works: Gate A18 needs a real Site.
 CONDITIONAL_UPDATE_PATH = "/api/method/finance_platform_staging.company_update.conditional_update"
+COMPLETE_READ_PATH = "/api/method/finance_platform_staging.agency_reads.complete_read"
+COMPANY_SCOPED_DOCTYPES = {"Quotation", "Project", "Timesheet", "Sales Invoice", "Payment Entry"}
 
 
 @dataclass
@@ -41,6 +43,8 @@ class FakeFrappeSite:
     timeout: bool = False
     #: When set, the Site-side conditional update answers with this status instead of applying.
     conditional_update_status: int | None = None
+    #: Status returned by the Site-side complete-read endpoint, for refusal-path contract tests.
+    complete_read_status: int | None = None
     #: Recorded (method, path, params, json) tuples, in order.
     requests: list[tuple[str, str, dict[str, Any], Any]] = field(default_factory=list)
     _counter: int = 0
@@ -72,6 +76,8 @@ class FakeFrappeSite:
         path = request.url.path
         if path == CONDITIONAL_UPDATE_PATH:
             return self._conditional_update(payload or {})
+        if path == COMPLETE_READ_PATH:
+            return self._complete_read(payload or {})
 
         if path.startswith("/api/v2/doctype/") and path.endswith("/count"):
             doctype = unquote(path.split("/")[4])
@@ -219,6 +225,65 @@ class FakeFrappeSite:
             )
         return httpx.Response(
             404, json={"exc_type": "DoesNotExistError", "exception": f"{doctype} {name} not found"}
+        )
+
+    def _complete_read(self, payload: dict[str, Any]) -> httpx.Response:
+        """Contract double for the one Site-side complete read, not a snapshot-isolation simulation."""
+        if self.complete_read_status is not None:
+            return httpx.Response(
+                self.complete_read_status,
+                json={"exc_type": "ValidationError", "exception": "complete read refused"},
+            )
+        doctype = str(payload.get("doctype") or "")
+        fields = payload.get("fields")
+        filters = payload.get("filters")
+        company = payload.get("company")
+        max_rows = payload.get("max_rows")
+        page_size = payload.get("page_size")
+        if (
+            not doctype
+            or not isinstance(fields, list)
+            or not isinstance(filters, list)
+            or max_rows != 500
+            or isinstance(page_size, bool)
+            or not isinstance(page_size, int)
+            or not 1 <= page_size <= 100
+        ):
+            return httpx.Response(
+                400, json={"exc_type": "ValidationError", "exception": "malformed complete read"}
+            )
+        if doctype in COMPANY_SCOPED_DOCTYPES:
+            if not company or ["company", "=", company] not in filters:
+                return httpx.Response(
+                    403, json={"exc_type": "PermissionError", "exception": "Company boundary missing"}
+                )
+        elif company not in (None, ""):
+            return httpx.Response(
+                400, json={"exc_type": "ValidationError", "exception": "unexpected Company authority"}
+            )
+
+        guard = self._guard(doctype)
+        if guard is not None:
+            return guard
+        matched = sorted(
+            self._matching(doctype, filters),
+            key=lambda row: str(row.get("name") or ""),
+        )
+        if len(matched) > max_rows:
+            return httpx.Response(
+                417, json={"exc_type": "ValidationError", "exception": "complete read exceeds maximum"}
+            )
+        result = [{field: row[field] for field in fields if field in row} for row in matched]
+        return httpx.Response(
+            200,
+            json={
+                "message": {
+                    "doctype": doctype,
+                    "company": company if doctype in COMPANY_SCOPED_DOCTYPES else None,
+                    "rows": result,
+                    "snapshot": "mariadb-innodb-repeatable-read",
+                }
+            },
         )
 
     # -- assertions ------------------------------------------------------
