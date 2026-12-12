@@ -734,13 +734,14 @@ def test_live_apply_and_restore_preserves_non_company_user_permissions(
     users_json = json.dumps(INTEGRATION_USERS)
     expected_names = {entry["user"] for entry in INTEGRATION_USERS}
     original = _validate_live_baseline(site, users_json)
-    unrelated_before = _non_company_rows(site, users_json, expected_names)
-    total_rows = sum(len(rows) for rows in unrelated_before.values())
+    non_company_original = _non_company_rows(site, users_json, expected_names)
+    total_rows = sum(len(rows) for rows in non_company_original.values())
     if total_rows == 0:
         pytest.skip(
             "non-Company preservation test skipped: the disposable Site has no non-Company "
             "User Permission records for the configured integration accounts"
         )
+    known_test_states = [copy.deepcopy(original)]
 
     mutation_started = False
     try:
@@ -749,30 +750,28 @@ def test_live_apply_and_restore_preserves_non_company_user_permissions(
             extension_api_method(EXTENSION, "apply_permissions"),
             params={"users": users_json},
         )
-        assert isinstance(applied, dict) and set(applied) == {"applied", "state"}
-        current = site.call(
-            extension_api_method(EXTENSION, "user_state"), params={"users": users_json}
+        current = _record_confirmed_apply_state(
+            site, users_json, applied, expected_names,
+            non_company_original, known_test_states,
         )
-        assert applied["state"] == current
-        assert _non_company_rows(site, users_json, expected_names) == unrelated_before
 
-        site.call(
+        restore_answer = site.call(
             extension_api_method(EXTENSION, "restore_state"),
             params={
                 "state": json.dumps(original, sort_keys=True),
                 "expected_current": json.dumps(current, sort_keys=True),
             },
         )
-        final = site.call(
-            extension_api_method(EXTENSION, "user_state"), params={"users": users_json}
+        final = _record_confirmed_restore_state(
+            site, users_json, restore_answer, original, expected_names,
+            non_company_original, known_test_states,
         )
         assert final == original
-        unrelated_after_restore = _non_company_rows(site, users_json, expected_names)
-        assert unrelated_after_restore == unrelated_before
     finally:
         if mutation_started:
-            _restore_original_from_actual_state(site, users_json, original)
-
+            _restore_original_from_known_test_states(
+                site, users_json, original, known_test_states, non_company_original
+            )
 
 @needs_site
 @needs_integration_users
@@ -783,8 +782,8 @@ def test_live_mariadb_concurrent_restore_requests_are_compare_and_swap_serialize
     users_json = json.dumps(INTEGRATION_USERS)
     expected_names = {entry["user"] for entry in INTEGRATION_USERS}
     original = _validate_live_baseline(site, users_json)
-    non_company_before = _non_company_rows(site, users_json, expected_names)
-    if sum(len(rows) for rows in non_company_before.values()) == 0:
+    non_company_original = _non_company_rows(site, users_json, expected_names)
+    if sum(len(rows) for rows in non_company_original.values()) == 0:
         pytest.skip(
             "concurrent CAS test skipped: at least one real non-Company User Permission row "
             "is required to verify that concurrent restores leave unrelated records untouched"
@@ -794,6 +793,7 @@ def test_live_mariadb_concurrent_restore_requests_are_compare_and_swap_serialize
             "concurrent CAS test skipped: at least two dedicated integration users are required "
             "to construct two distinct full target states without inventing role assignments"
         )
+    known_test_states = [copy.deepcopy(original)]
 
     mutation_started = False
     try:
@@ -802,11 +802,10 @@ def test_live_mariadb_concurrent_restore_requests_are_compare_and_swap_serialize
             extension_api_method(EXTENSION, "apply_permissions"),
             params={"users": users_json},
         )
-        assert isinstance(applied, dict) and set(applied) == {"applied", "state"}
-        expected_current = site.call(
-            extension_api_method(EXTENSION, "user_state"), params={"users": users_json}
+        expected_current = _record_confirmed_apply_state(
+            site, users_json, applied, expected_names,
+            non_company_original, known_test_states,
         )
-        assert applied["state"] == expected_current
         if expected_current == original:
             pytest.skip(
                 "concurrent CAS test skipped: apply_permissions produced no state transition, "
@@ -888,15 +887,16 @@ def test_live_mariadb_concurrent_restore_requests_are_compare_and_swap_serialize
         ]
         assert len(winning_targets) == 1
 
-        final = site.call(
-            extension_api_method(EXTENSION, "user_state"), params={"users": users_json}
+        final = _record_confirmed_restore_state(
+            site, users_json, successes[0], winning_targets[0], expected_names,
+            non_company_original, known_test_states,
         )
         assert final == winning_targets[0]
-        assert _non_company_rows(site, users_json, expected_names) == non_company_before
     finally:
         if mutation_started:
-            _restore_original_from_actual_state(site, users_json, original)
-
+            _restore_original_from_known_test_states(
+                site, users_json, original, known_test_states, non_company_original
+            )
 
 @needs_site
 @needs_integration_users
