@@ -363,7 +363,6 @@ class ErpNextClient(FrappeClient):
     def ensure_authorizer(self, authorizer, *, allow_same_authority: bool = True) -> None:  # type: ignore[no-untyped-def]
         """Require the authorizer to match the immutable registry-resolved legal entity."""
         from finance_platform.security.authorization import AuthorizationBoundary, DenyAllAuthorizer
-        from finance_platform.security.context import AuthorizationError
 
         if isinstance(authorizer, DenyAllAuthorizer):
             super().ensure_authorizer(authorizer, allow_same_authority=allow_same_authority)
