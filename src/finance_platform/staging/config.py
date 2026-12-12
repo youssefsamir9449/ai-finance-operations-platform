@@ -187,7 +187,7 @@ class StagingConfig:
     evidence_dir: str
     gates: tuple[str, ...]
     deployment_authority: DeploymentAuthority
-    #: The voucher C11 and C12 are verified against. Absent means those checks cannot be taken.
+    #: The voucher C12 inspects; C11 remains blocked pending authoritative approval provenance.
     posting: "PostingUnderTest | None" = None
 
     @property
@@ -247,6 +247,17 @@ def from_mapping(raw: Mapping[str, Any]) -> StagingConfig:
         api_secret_ref=str(authority.get("api_secret_ref") or ""),
     )
     posting = _posting(raw.get("posting"))
+    if posting is not None:
+        company = next((item for item in companies if item.name == posting.company), None)
+        if company is None:
+            raise StagingConfigError(
+                f"posting Company {posting.company!r} is not in the configured Company set"
+            )
+        if posting.currency.upper() != company.currency.upper():
+            raise StagingConfigError(
+                f"posting currency {posting.currency!r} does not match {company.name!r} currency "
+                f"{company.currency!r}"
+            )
     gates = tuple(str(gate).strip() for gate in _list(raw, "gates"))
     unknown = sorted(set(gates) - set(SITE_GATES))
     if unknown:
@@ -359,6 +370,10 @@ def _extension(raw: Any) -> ExtensionSpec:
     if not isinstance(raw, Mapping):
         raise StagingConfigError("the Site extension must be described as an object")
     name = _text(raw, "name")
+    if name != "finance_platform_staging":
+        raise StagingConfigError(
+            "the staging extension must be finance_platform_staging; arbitrary app endpoints are not supported"
+        )
     version = _text(raw, "version")
     methods = tuple(str(method).strip() for method in _list(raw, "methods"))
     required = {
