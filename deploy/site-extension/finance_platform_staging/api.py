@@ -444,7 +444,8 @@ def _read_locked_restore_state(users):
             "SELECT `name`, `user`, `allow`, `for_value`, "
             "`apply_to_all_doctypes`, `applicable_for`, `is_default`, `hide_descendants` "
             "FROM `tabUser Permission` FORCE INDEX (`user`) "
-            f"WHERE `user` IN ({placeholders}) ORDER BY `user`, `name` FOR UPDATE",
+            f"WHERE `user` IN ({placeholders}) AND `allow` = 'Company' "
+            "ORDER BY `user`, `name` FOR UPDATE",
             tuple(users),
             as_dict=True,
         )
@@ -461,7 +462,8 @@ def _read_locked_restore_state(users):
             'SELECT "name", "user", "allow", "for_value", "apply_to_all_doctypes", '
             '"applicable_for", "is_default", "hide_descendants" '
             'FROM "tabUser Permission" '
-            f'WHERE "user" IN ({placeholders}) ORDER BY "user", "name" FOR UPDATE',
+            f'WHERE "user" IN ({placeholders}) AND "allow" = \'Company\' '
+            'ORDER BY "user", "name" FOR UPDATE',
             tuple(users),
             as_dict=True,
         )
