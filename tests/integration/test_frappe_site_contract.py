@@ -613,31 +613,29 @@ def test_live_mariadb_concurrent_restore_requests_are_compare_and_swap_serialize
             )
 
         first_user = INTEGRATION_USERS[0]["user"]
-        allowed_roles = sorted({
-            "Accounts User", "Accounts Manager", "Sales User",
-            "Purchase User", "Stock User", "Report Manager",
-        })
-        available_roles = site.read(
-            "Role",
-            filters=[["name", "in", allowed_roles]],
-            fields=["name"],
-            limit=len(allowed_roles),
-            order_by="name asc",
-        )
+        second_user = INTEGRATION_USERS[1]["user"]
         existing_roles = sorted({
-            row.get("name") for row in available_roles
-            if isinstance(row.get("name"), str) and row.get("name")
+            role
+            for state in expected_current.values()
+            for role in state["roles"]
         })
-        alternatives = [role for role in existing_roles if [role] != expected_current[first_user]["roles"]]
-        if len(alternatives) < 2:
+        first_alternative = next(
+            (role for role in existing_roles if [role] != expected_current[first_user]["roles"]),
+            None,
+        )
+        second_alternative = next(
+            (role for role in existing_roles if [role] != expected_current[second_user]["roles"]),
+            None,
+        )
+        if first_alternative is None or second_alternative is None:
             pytest.skip(
-                "concurrent CAS test skipped: the Site does not expose two distinct existing "
-                "allowlisted single-role targets that differ from the confirmed post-apply state"
+                "concurrent CAS test skipped: two distinct valid single-role targets cannot be "
+                "constructed from roles already assigned to the dedicated integration users"
             )
         target_a = copy.deepcopy(expected_current)
         target_b = copy.deepcopy(expected_current)
-        target_a[first_user]["roles"] = [alternatives[0]]
-        target_b[first_user]["roles"] = [alternatives[1]]
+        target_a[first_user]["roles"] = [first_alternative]
+        target_b[second_user]["roles"] = [second_alternative]
         assert target_a != target_b
         assert target_a != expected_current and target_b != expected_current
         for candidate in (target_a, target_b):
@@ -775,25 +773,30 @@ def test_live_client_rollback_uses_confirmed_journal_state_and_reads_back_site(
         assert after_stale == post_apply
         assert journal_path.read_bytes() == journal_bytes
 
-        attempted_journal = deploy_module.Journal(
-            site=journal.site,
-            extension=journal.extension,
-            extension_version=journal.extension_version,
-            entries=(deploy_module.JournalEntry(
-                step=deploy_module.APPLY_PERMISSIONS,
-                method=confirmed_entry.method,
-                params=confirmed_entry.params,
-                state=deploy_module.ATTEMPTED,
-            ),),
-            snapshot=journal.snapshot,
-            snapshot_version=journal.snapshot_version,
-        )
-        with pytest.raises(SiteUnavailable, match="no confirmed post-deployment read-back"):
-            deploy_module.rollback(attempted_journal, operator=site)
-        after_attempted = site.call(
-            extension_api_method(EXTENSION, "user_state"), params={"users": users_json}
-        )
-        assert after_attempted == post_apply
+        for unconfirmed_state in (
+            deploy_module.ATTEMPTED,
+            deploy_module.FAILED,
+            deploy_module.UNCERTAIN,
+        ):
+            unconfirmed_journal = deploy_module.Journal(
+                site=journal.site,
+                extension=journal.extension,
+                extension_version=journal.extension_version,
+                entries=(deploy_module.JournalEntry(
+                    step=deploy_module.APPLY_PERMISSIONS,
+                    method=confirmed_entry.method,
+                    params=confirmed_entry.params,
+                    state=unconfirmed_state,
+                ),),
+                snapshot=journal.snapshot,
+                snapshot_version=journal.snapshot_version,
+            )
+            with pytest.raises(SiteUnavailable, match="no confirmed post-deployment read-back"):
+                deploy_module.rollback(unconfirmed_journal, operator=site)
+            after_unconfirmed = site.call(
+                extension_api_method(EXTENSION, "user_state"), params={"users": users_json}
+            )
+            assert after_unconfirmed == post_apply
 
         result = deploy_module.rollback(persisted_journal, operator=site)
         assert result == [
@@ -806,6 +809,26 @@ def test_live_client_rollback_uses_confirmed_journal_state_and_reads_back_site(
         assert after_client_rollback == original
         assert journal_path.is_file()
         assert deploy_module.load_journal(journal_path).to_json() == journal.to_json()
+
+        # With no confirmed post-apply read-back, the actual Site is already at the original
+        # snapshot. The client must accept only this read-only reconciliation no-op.
+        no_op = deploy_module.rollback(
+            deploy_module.Journal(
+                site=journal.site,
+                extension=journal.extension,
+                extension_version=journal.extension_version,
+                entries=(deploy_module.JournalEntry(
+                    step=deploy_module.APPLY_PERMISSIONS,
+                    method=confirmed_entry.method,
+                    params=confirmed_entry.params,
+                    state=deploy_module.ATTEMPTED,
+                ),),
+                snapshot=journal.snapshot,
+                snapshot_version=journal.snapshot_version,
+            ),
+            operator=site,
+        )
+        assert len(no_op) == 1 and "original state is already present" in no_op[0]
     finally:
         if mutation_started:
             _restore_original_from_actual_state(site, users_json, original)
