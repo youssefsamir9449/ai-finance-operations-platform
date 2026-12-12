@@ -203,6 +203,7 @@ done
 bench build
 
 # The credentials are supplied through the caller's environment and are never written to this repo.
+bench set-config -g db_host "$DB_HOST"
 bench new-site "$AGENCY_SITE" \
   --db-root-username "$DB_USER" \
   --db-root-password "$FRAPPE_DB_ROOT_PASSWORD" \
