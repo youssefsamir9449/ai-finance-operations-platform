@@ -118,7 +118,7 @@ the verification step depends on.
 | Create a draft | `POST /api/resource/{doctype}` | Create the Purchase Invoice draft from the approved payload |
 | Update a draft | `PUT /api/resource/{doctype}/{name}` | Correct a draft before approval |
 | Submit (default) | `POST /api/v2/document/<DocType>/<name>/method/submit` | Submit after approval, on a Site that exposes v2 |
-| Submit (v1 compatibility) | `POST /api/method/frappe.client.submit` with `{"doc": {...}}` | Submit on a Site without v2; deprecated upstream, removed in v18 |
+| Submit (v1 compatibility) | `POST /api/method/frappe.client.submit` with `{"doc": {...}}` | Supported by the pinned Frappe 16.65.0 Site when v2 is unavailable; later Frappe development lines deprecate it for removal in v18 |
 | List with filters | `GET /api/resource/{doctype}?filters=[...]&fields=[...]&limit_start=N&order_by=...` | Ordinary permission-filtered reads and paged reads of GL entries; **not** proof of complete Purchase Invoice matching |
 | Complete Purchase Invoice matching | `GET /api/method/finance_platform.api.find_purchase_invoice_matches?company=...&bill_no=...&supplier=...` | Establish the complete matching set before adoption, through the required Site-side extension |
 | Atomic Purchase Invoice ensure | `POST /api/method/finance_platform.api.ensure_purchase_invoice_draft` (body: `company`, `bill_no`, `supplier`, `document`) | Create the Draft or return the invoice that already owns the identity, in one Site transaction |
@@ -440,9 +440,10 @@ GET /api/v2/doctype/GL Entry/count?filters=[["voucher_no","=","PI-0001"],...]
 -> {"data": 3}
 ```
 
-The v1 `frappe.client.get_count` RPC is deprecated upstream and is **not** used, not even as a
-fallback: the adapter reads only the `data` envelope, and a `message` envelope, a null, a boolean, a
-string, a negative number or a missing key all fail closed.
+The v1 `frappe.client.get_count` RPC remains present in the pinned Frappe 16.65.0 source, but
+this adapter does **not** use it or fall back to it. It uses the v2 count route above. Later Frappe
+development lines deprecate the v1 RPC for removal in v18. The adapter reads only the `data` envelope,
+and a `message` envelope, a null, a boolean, a string, a negative number or a missing key all fail closed.
 
 A count alone cannot prove a set is complete in either direction, so the adapter:
 
