@@ -154,7 +154,10 @@ verify_app erpnext "$ERPNEXT_SHA"
 verify_app crm "$CRM_SHA"
 
 configure_crm_settings() {
-  : "${AGENCY_ERPNext_COMPANY:?Set AGENCY_ERPNext_COMPANY to an existing Company on the Agency Site}"
+  if [[ -z "${AGENCY_ERPNext_COMPANY:-}" ]]; then
+    printf 'The Bench and Site are provisioned, but CRM integration is pending. Complete ERPNext setup, then set AGENCY_APPLY_CRM_SETTINGS=1 and AGENCY_ERPNext_COMPANY.\\n' >&2
+    return 3
+  fi
   export AGENCY_ERPNext_COMPANY
   bench --site "$AGENCY_SITE" console <<'PY'
 import os
