@@ -1,192 +1,257 @@
-# Complete Purchase Invoice matching: required Site-side capability
+# Purchase Invoice identity: the required Site-side capability
 
 ## Status
 
-This is a required, versioned Site-side capability contract. **The Frappe app and method described
-here are not implemented or installed by this repository, and no customer Site has been verified.**
-A standard Frappe v15 or v16 Site does not provide this method automatically.
+The app that implements this contract is in this repository at
+`site_extension/finance_platform_erpnext`. **It is not installed on any customer Site, and nothing in
+this repository has run it against a Frappe bench.** No customer Site has been verified.
 
-Until the exact contract is deployed and verified for a customer's immutable Site/Company binding,
-`ErpNextClient.ensure_draft()` refuses to create a Purchase Invoice. There is no fallback to a
-normal List result, a count, a configuration flag, or an unrestricted administrative credential.
+Until the app is installed, its backfill has run, and the concurrency tests in
+`tests/integration/test_purchase_invoice_identity_concurrency.py` pass on the target Frappe version
+and database engine, release gate C14 stays open and the platform treats the capability as absent.
 
-## Why a normal List response is not a completeness proof
+## Why the previous design was not enough
 
-A Company filter constrains the rows selected by a query; it does not establish that the authenticated
-user can see every matching row in that Company. Frappe's `frappe.get_list` checks the current
-user's permissions. Its database query also applies `permission_query_conditions` hooks (including
-wildcard hooks) and permission-query Server Scripts. A matching invoice hidden by User Permissions or
-one of those conditions can therefore be absent from a valid, empty REST List response.
+`ErpNextClient.ensure_draft()` used to prove the absence of a matching Purchase Invoice with a
+complete read, and then create one with a POST. Two HTTP requests are two decisions. Between them:
 
-The v15 and v16 REST v1 `document_list` handlers pass the requested query to
-`frappe.client.get_list`. Explicitly requesting `name`, `docstatus` and `company`, applying an
-immutable Company filter, paging, or adding a count request does not repair a row that was filtered
-out before pagination/counting.
+- another platform worker could create the same invoice under a different idempotency key;
+- a Desk user could create it;
+- a REST client could create it;
+- a retry after a lost response could create it.
 
-Frappe documents `frappe.get_all` as not checking permissions. That is not a safe drop-in replacement:
-using it casually would bypass the Site's permission boundary without introducing a narrower
-authorization boundary. The only acceptable bypass is inside this one-purpose Site method, after its
-own explicit authorization and mandatory Company check.
+The platform's durable idempotency store cannot see any of those. It protects one logical operation
+by its key, and the race is between different keys - or between the platform and a human. The only
+component that can arbitrate is the customer Site's database, so the guarantee has to live there.
 
-Upstream references:
-- [Frappe v15 `frappe.get_list` and `frappe.get_all`](https://github.com/frappe/frappe/blob/version-15/frappe/__init__.py)
-- [Frappe v16 `frappe.get_list` and `frappe.get_all`](https://github.com/frappe/frappe/blob/version-16/frappe/__init__.py)
-- [Frappe v15 permission query conditions](https://github.com/frappe/frappe/blob/version-15/frappe/model/db_query.py)
-- [Frappe v16 permission query conditions](https://github.com/frappe/frappe/blob/version-16/frappe/model/db_query.py)
-- [Frappe v15 REST v1 list handler](https://github.com/frappe/frappe/blob/version-15/frappe/api/v1.py)
-- [Frappe v16 REST v1 list handler](https://github.com/frappe/frappe/blob/version-16/frappe/api/v1.py)
+A complete List is also not a completeness proof: `frappe.get_list` applies the integration
+principal's permissions and the Site's permission-query conditions, so a matching invoice hidden by a
+User Permission is absent from a valid, empty response. That is why the read-only method still uses
+one narrowly scoped `frappe.get_all` after its own authorization, and why the write path no longer
+depends on a read at all.
 
-## Endpoint
+## The reservation
+
+`Finance Platform Purchase Invoice Identity` holds one permanent row per identity:
+
+| Field | Meaning |
+| --- | --- |
+| `reservation_key` (primary key) | `sha256(canonical(company, bill_no, supplier))` |
+| `identity_tuple` | the exact canonical serialisation the key was derived from |
+| `company`, `bill_no`, `supplier` | the identity, used exactly as given |
+| `purchase_invoice` | the Purchase Invoice that owns it |
+
+The canonical serialisation is length-prefixed (`3:Acme|5:INV-1|5:SUP-1`), so no two different
+tuples can produce one string. Nothing is trimmed, case-folded or normalised: two values that differ
+by a space are two identities, because they are two different supplier invoice numbers to an
+accountant.
+
+**The uniqueness primitive is the primary key.** Not a `SELECT` followed by an `INSERT`, not a Python
+lock, not an advisory lock. Two transactions that try to reserve one identity both attempt an insert;
+the database commits one and rejects the other. A DocType name is the primary key in Frappe on both
+MariaDB and PostgreSQL, which is why the key is the name.
+
+The stored tuple is always checked against the requested tuple after loading. The hash is a key, not
+a proof: a row whose `identity_tuple` does not reproduce its key is refused, not trusted.
+
+## How the reservation is enforced
+
+`hooks.py` registers one document event:
+
+```python
+doc_events = {
+    "Purchase Invoice": {
+        "validate": "finance_platform_erpnext.identity.reserve_on_validate",
+    }
+}
+```
+
+Verified against the framework source for both supported releases
+(`frappe/model/document.py`, version-15 and version-16), `Document.insert()` runs
+`before_insert` → `set_new_name` → `run_before_save_methods` (which runs `validate`) → `_validate`
+→ `db_insert` → `after_insert`. So at `validate` the document already has its name and has not been
+written: the reservation is inserted in the same transaction, before the invoice row, and a failure
+after it takes the reservation with it.
+
+Because every supported creation path runs the document lifecycle - Desk, REST v1, REST v2, imports
+that build documents, and this app's endpoint - one hook covers all of them.
+
+What it does:
+
+1. Skips a document with an incomplete identity. ERPNext allows a Purchase Invoice with no supplier
+   invoice number, and such a document is outside this contract. Skipping is what keeps the hook from
+   refusing ordinary Site work.
+2. Reserves the identity of a document that has one, inside the request's transaction.
+3. Refuses a different Purchase Invoice that tries to claim a reserved identity, with a validation
+   error naming the owning invoice.
+4. Lets the owning invoice save again without a second row.
+5. Keeps the previous reservation when an invoice's identity changes: the old identity stays reserved
+   by that invoice and is never silently freed.
+6. Never releases a reservation on submit, cancel or delete. Cancelling a document is not the same as
+   the supplier invoice never having existed.
+
+## The atomic endpoint
 
 ```
-GET /api/method/finance_platform.api.find_purchase_invoice_matches
-    ?company=<Company>
-    &bill_no=<supplier invoice number>
-    &supplier=<ERPNext Supplier name>
+POST /api/method/finance_platform.api.ensure_purchase_invoice_draft
+     { "company": ..., "bill_no": ..., "supplier": ..., "document": { ... } }
 ```
 
-The platform sends exactly these three parameters. The Company value comes from the immutable
-registry-derived `ErpNextCompanyBinding`; neither the caller nor invoice payload may select it.
+Authorization, in this order, before anything is written:
 
-The method is deliberately not a general query facility. It accepts no DocType, arbitrary filter,
-field projection, order, limit, offset, SQL, or operation parameter. It operates only on
-`Purchase Invoice` and the exact business identity tuple:
+1. The session user is the configured `integration_user`. `Guest`, `Administrator` and any other user
+   are refused. Knowing a method name is not authorization.
+2. The principal holds both the configured `match_role` and `ensure_role`.
+3. The requested Company is an exact member of the Site-side `companies` allowlist. The request cannot
+   widen it.
+4. The identity is complete, and the payload's `company`, `bill_no` and `supplier` equal it exactly.
+5. The payload carries no lifecycle or identity field: `doctype`, `name`, `docstatus`, `status`,
+   `owner`, `creation`, `modified`, `modified_by`, `amended_from`, `parent*` are refused. The endpoint
+   creates a Draft; it does not accept one.
 
-- `company`: the configured Company authorised for the integration principal;
-- `bill_no`: the supplier's invoice number;
-- `supplier`: the ERPNext Supplier document name.
+Then, in one transaction:
 
-It returns only the document identity, Company and lifecycle state needed for safe adoption. It must
-not return invoice amounts, child rows, attachments, supplier details or other accounting data.
+| State | Behaviour |
+| --- | --- |
+| No reservation | create the Purchase Invoice through the normal lifecycle; the hook reserves |
+| Reservation, owner is a Draft | return it with `outcome: existing` |
+| Reservation, owner is Submitted or Cancelled | refuse; never create a replacement |
+| Reservation names a missing invoice | fail closed |
+| Reservation whose owner no longer carries the tuple | fail closed |
+| Concurrent insert won | roll back to the savepoint, read the winner, prove it, return `existing` |
 
-## Mandatory Site-side authorization
+The concurrency case is the delicate one. A duplicate primary key raises
+`frappe.DuplicateEntryError`, and on PostgreSQL the transaction is unusable until it is rolled back
+to a savepoint. So the reservation insert runs inside its own savepoint, the failure rolls back to
+that savepoint, and only then is the winner read. The endpoint's own creation attempt runs inside a
+second savepoint, for the same reason.
 
-Each customer Site must install a small Frappe app exposing only this whitelisted method. The method
-must enforce its own authorization before using a permission-bypassing query:
+`frappe.db.commit()` is never called in the endpoint or the hook: the reservation and the invoice
+share the request's transaction, and the framework commits it once.
 
-1. Reject Guest and every unauthenticated request.
-2. Require the exact dedicated customer integration user configured for this capability on that Site.
-   Do not accept Administrator, System Manager, a shared agency principal, or an arbitrary user
-   merely because the user can call whitelisted methods.
-3. Require a dedicated role such as `Finance Purchase Invoice Matcher` on that exact principal.
-   The role is an explicit grant to this narrow method, not general-purpose invoice administration.
-4. Read the Company allowlist from trusted Site-side configuration, not from request data. Require
-   the requested Company to be an exact member of that allowlist, and reject missing, unknown or
-   mismatched Company configuration.
-5. Bind the lookup to the current Site and the exact Company. Never derive the Company from the
-   request alone or use a cross-Company query.
-6. Query only `Purchase Invoice` using equality conditions for `company`, `bill_no` and
-   `supplier`. Select only `name`, `company` and `docstatus`. Do not accept a generic DocType,
-   filters object, projection, sort, page size or arbitrary query argument.
-7. If the implementation uses `frappe.get_all`, `ignore_permissions=True`, Query Builder or a
-   lower-level database read to see records hidden by normal List permissions, that bypass must stay
-   inside this method and after the authorization/Company checks above. It must never be exposed as a
-   reusable generic permission-bypass method.
-8. The complete result must be read within a defined bound. Return `complete: false` and do not
-   truncate-and-attest when the result exceeds the maximum contract size (1,000 rows), when the
-   Site cannot establish that all matches were included, or when any query/read fails.
-9. Do not use or depend on general `get_list` visibility to determine the match set. The dedicated
-   method must explicitly include matching documents hidden by user permission filters and custom
-   `permission_query_conditions` / permission-query Server Scripts, while remaining confined to the
-   authorised Company.
-10. Keep the API user without Submit permission unless a separately approved deployment design
-    specifically requires it; complete matching is not submission authority.
-
-The Site app must have automated tests for both normal User Permission filtering and custom
-`permission_query_conditions` / Server Script filtering. Those tests must prove the dedicated method
-still finds the hidden matching invoice within the authorised Company, refuses another Company, and
-does not expose any other DocType or arbitrary query operation.
-
-## Versioned response contract
-
-Frappe wraps a whitelisted method response in the `message` envelope. The supported response is
-exactly:
+### The response
 
 ```json
 {
-  "message": {
-    "contract": "finance-platform.purchase-invoice-match.v1",
-    "authorized": true,
-    "company": "Acme Trading LLC",
-    "identity": {
-      "bill_no": "INV-2026-001",
-      "supplier": "SUP-0001"
-    },
-    "complete": true,
-    "match_count": 1,
-    "matches": [
-      {
-        "doctype": "Purchase Invoice",
-        "name": "PINV-00042",
-        "company": "Acme Trading LLC",
-        "docstatus": 0
-      }
-    ]
+  "contract": "finance-platform.purchase-invoice-ensure.v1",
+  "outcome": "created",
+  "authorized": true,
+  "authorized_as": "finplat-integration@example.test",
+  "authorized_role": "Finance Purchase Invoice Creator",
+  "company": "Example Company",
+  "identity": {"bill_no": "INV-1", "supplier": "SUP-1"},
+  "doctype": "Purchase Invoice",
+  "name": "PI-0001",
+  "docstatus": 0
+}
+```
+
+`outcome` is the Site's statement about the transaction it committed, and the platform reports
+`DraftResult.created` from it alone. Nothing about amounts, child rows, attachments or supplier data
+is returned.
+
+The platform validates every field before it believes any of it. A response that cannot be validated
+after a successful POST is an ambiguous write: the idempotency key becomes `uncertain`, no second
+create is sent, and reconciliation may later adopt the invoice after a fresh authorized read.
+
+## The read-only methods
+
+`GET /api/method/finance_platform.api.find_purchase_invoice_matches?company=&bill_no=&supplier=`
+returns the complete match set for one identity, with the versioned
+`finance-platform.purchase-invoice-match.v1` envelope. It exists for adoption and reconciliation, not
+as a duplicate-prevention mechanism.
+
+`GET /api/method/finance_platform.api.purchase_invoice_identity_capability` answers with the contracts
+the Site implements, the DocType that holds the reservations and how uniqueness is enforced. Readiness
+probes it per customer and fails closed on a missing endpoint, a wrong contract version, a different
+uniqueness primitive or a database engine this guarantee is not written for.
+
+## Installation
+
+```bash
+bench get-app /path/to/site_extension
+bench --site staging.example.test install-app finance_platform_erpnext
+bench --site staging.example.test migrate
+```
+
+`site_config.json`:
+
+```json
+{
+  "finance_platform_purchase_invoice": {
+    "integration_user": "finplat-integration@example.test",
+    "match_role": "Finance Purchase Invoice Matcher",
+    "ensure_role": "Finance Purchase Invoice Creator",
+    "companies": ["Example Company"]
   }
 }
 ```
 
-The platform validates all of the following before it interprets the answer:
+The integration principal is a normal user holding those two roles and create permission on Purchase
+Invoice. It is never `Administrator` and never holds `System Manager`, and the roles are grants to
+this narrow capability, not general invoice administration. The app grants no write permission on the
+reservation DocType to anyone: the rows are written by the app, with its own bounded bypass.
 
-- exact contract identifier `finance-platform.purchase-invoice-match.v1`;
-- `authorized` and `complete` are actual booleans equal to `true`;
-- exact bound Company and exact requested identity tuple are echoed;
-- `match_count` is an exact Python integer, not a boolean, is non-negative, and equals the number
-  of returned rows;
-- the number of rows does not exceed 1,000;
-- every row has exactly `doctype`, `name`, `company` and `docstatus`;
-- each row is a `Purchase Invoice`, has a non-empty unique name, is attributed to the bound Company,
-  and has an exact integer lifecycle status in `0`, `1` or `2`.
+## The migration
 
-A malformed, incomplete, unauthorized, mismatched, ambiguous, unavailable or unversioned response
-is a refusal, not an empty result.
+`bench migrate` runs `backfill_purchase_invoice_identities`. It:
 
-## Platform behaviour
+1. reads every Purchase Invoice with a complete identity;
+2. stops before writing anything if two invoices share an identity, and names every conflicting
+   document and its tuple in the error and the Error Log;
+3. otherwise reserves one identity per invoice, verifying each reservation against the invoice it was
+   derived from;
+4. reports how many invoices carry an incomplete identity and are not reserved.
 
-`ensure_draft()` calls this endpoint before the create path. It does not call the ordinary filtered
-List API to decide whether a new invoice can be created.
+It is idempotent. If a reservation names an invoice that no longer matches its tuple, the patch fails
+closed instead of rewriting it.
 
-- Zero matches plus a validated `complete: true` response is the only result that may proceed to the
-  existing durable idempotent create path.
-- Exactly one match is eligible for adoption only if its row is Draft; the platform then re-reads the
-  exact document through the same authorized customer client and validates exact DocType, name,
-  immutable Company, `bill_no`, `supplier` and integer Draft status again. The endpoint's echoed
-  identity is not used as a substitute for checking those two fields on the actual fresh document.
-- A previously completed idempotency key also triggers a fresh read and the same exact
-  DocType/name/Company/`bill_no`/`supplier`/Draft checks against the current logical operation.
-- The create response is checked for DocType, valid document name, immutable Company, the exact
-  `bill_no` and `supplier`, and integer Draft status before a successful result is returned. The
-  request boundary also validates the response envelope, Company and Draft status after a successful
-  HTTP POST. If that validation fails (including malformed/non-JSON data, missing or foreign Company,
-  missing/malformed `docstatus`, or non-Draft status), it raises a retryable ambiguous-write error and
-  the idempotency outcome becomes `uncertain`, not `failed`. Pre-send policy, authorization and Company
-  binding refusals keep their permanent classification. The same key cannot issue another POST; it
-  may leave `uncertain` only after the complete-match contract and fresh document read reconcile the
-  persisted invoice.
-- Multiple matches, Submitted or Cancelled matches, malformed lifecycle states, or a candidate that
-  changes before read-back are refused. No second invoice is created.
-- Missing method (404), denied method (403), server failure, malformed response, missing capability,
-  or incomplete result all refuse before POST.
-- A newly claimed idempotency key is marked failed when the pre-read is refused. Previously uncertain
-  keys are never reset to create permission; reconciliation can only adopt a validated complete match,
-  and a no-match result does not prove an earlier interrupted create never happened.
-- Previously completed keys still require a fresh document read and the usual identity, Company and
-  Draft checks.
+### Resolving pre-existing duplicates
 
-The custom lookup addresses the duplicate-visibility problem. It does **not** make the pre-read and
-subsequent create atomic. Another writer can create the same business identity after a complete
-no-match response and before this platform sends its POST. That remaining TOCTOU race requires Site-side
-uniqueness/locking or another atomic reservation mechanism and real-Site verification; the platform
-does not claim it is solved by this lookup contract.
+The operator resolves them; the app does not choose. Read the named documents, decide which one is
+the real supplier invoice from the supplier's own document and the amounts, cancel and delete the
+duplicate through the normal workflow or amend it to its correct identity, then run `bench migrate`
+again.
 
-## Verification status
+## Rollback
 
-- The adapter and fake-Site contract are platform-side tests only.
-- The fake models normal List permission filtering and custom permission-query filtering, separately
-  from the dedicated complete-match response. It is not a Frappe runtime and does not prove that a
-  deployed Site implements this contract.
-- No Frappe Site has been contacted or verified for this capability.
-- The Site app, dedicated integration principal/role, explicit Company allowlist, v15/v16 behavior,
-  complete result semantics, and Site-side permission-filter tests remain deployment work.
-- Readiness reports the capability unavailable when it is absent, unknown, unprobed or malformed.
-  Configuration flags alone are not evidence of verification.
+`bench --site <site> uninstall-app finance_platform_erpnext` removes the hook and the reservation
+DocType, which re-opens the race. The platform fails closed when the capability is absent:
+`ensure_draft` refuses rather than falling back to match-then-create. Removing the app is therefore a
+deliberate act, taken when the platform no longer creates Purchase Invoices on that Site.
+
+## What is enforced, and what is not
+
+Enforced: every Purchase Invoice created through Frappe's document lifecycle.
+
+Not enforced, and stated so nobody assumes otherwise:
+
+- **Direct SQL or bulk inserts** that write `tabPurchase Invoice` without building a document bypass
+  `validate` and therefore the reservation.
+- **Database restores** that copy invoice rows without the reservation table, or copy the reservation
+  table without its invoices.
+- **A Site without the app**, or where the patch has not run: the platform refuses to write, but a
+  Desk user can still create invoices, and they will not be reserved.
+
+## What has been proven
+
+- The app's logic - key derivation, tuple verification, the reservation protocol including the
+  lost-race recovery, authorization, payload validation, the backfill's refusal - is covered by
+  `tests/unit/test_site_extension_identity.py`, which runs against a stand-in framework.
+- The platform's side - the request it sends, the response it accepts, `created` coming from the
+  Site's outcome, the capability probe and the readiness check - is covered by
+  `tests/contracts/test_purchase_invoice_identity.py` and the existing adapter suite.
+- The hook's execution point and the duplicate-key behaviour were checked against the Frappe v15 and
+  v16 sources, not assumed.
+
+## What has not been proven
+
+That two independent database transactions cannot commit two Purchase Invoices with one identity.
+That needs a real bench, a real database, and concurrent connections:
+`tests/integration/test_purchase_invoice_identity_concurrency.py`, marked `live`, skipped unless a
+bench is configured. `.github/workflows/site-extension.yml` runs them on a self-hosted bench runner
+and **fails the job if they skip**, so a green run of that job is evidence and a green run of the
+hosted job is not.
+
+Until that has run on the target Frappe version and database engine, the race is closed in code and
+unproven in practice, and gate C14 stays open.

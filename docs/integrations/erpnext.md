@@ -123,18 +123,21 @@ the verification step depends on.
 | Submit (default) | `POST /api/v2/document/<DocType>/<name>/method/submit` | Submit after approval, on a Site that exposes v2 |
 | Submit (v1 compatibility) | `POST /api/method/frappe.client.submit` with `{"doc": {...}}` | Submit on a Site without v2; deprecated upstream, removed in v18 |
 | List with filters | `GET /api/resource/{doctype}?filters=[...]&fields=[...]&limit_start=N&order_by=...` | Ordinary permission-filtered reads and paged reads of GL entries; **not** proof of complete Purchase Invoice matching |
-| Complete Purchase Invoice matching | `GET /api/method/finance_platform.api.find_purchase_invoice_matches?company=...&bill_no=...&supplier=...` | Establish the complete matching set before adoption or draft creation, through the required Site-side extension |
+| Complete Purchase Invoice matching | `GET /api/method/finance_platform.api.find_purchase_invoice_matches?company=...&bill_no=...&supplier=...` | Establish the complete matching set before adoption, through the required Site-side extension |
+| Atomic Purchase Invoice ensure | `POST /api/method/finance_platform.api.ensure_purchase_invoice_draft` (body: `company`, `bill_no`, `supplier`, `document`) | Create the Draft or return the invoice that already owns the identity, in one Site transaction |
+| Identity capability | `GET /api/method/finance_platform.api.purchase_invoice_identity_capability` | Prove at readiness that the Site reserves identities under a database key and implements the ensure contract |
 | Count with filters | `GET /api/v2/doctype/{doctype}/count?filters=[...]` | Prove a paged GL read returned every row |
 | GL entries for a document | `GET /api/resource/GL Entry?filters=[voucher_no, voucher_type, company]` | Verify the accounting effect, not just the document |
 | Precision configuration | `GET /api/method/finance_platform.api.get_company_gl_precision?company=...&currency=...` | Resolve the Company's monetary precision, from a required Site-side extension |
 
-The precision row and complete Purchase Invoice matching row are not standard Frappe REST. They are
-separate, narrowly scoped Site-side methods that must be installed on each customer Site. The
-complete-match contract, explicit Site authorization and exact response validation are described in
-[the Purchase Invoice match extension contract](erpnext-purchase-invoice-match-extension.md). The
-method is not implemented or installed by this repository; until a real customer Site proves it,
-`ensure_draft()` refuses to create. The precision method remains a separate requirement described in
-[the precision extension contract](erpnext-precision-extension.md).
+The last three rows are not standard Frappe REST. They are separate, narrowly scoped Site-side
+methods that must be installed on each customer Site. Their contract, the authorization they enforce
+and the exact response validation are described in
+[the Purchase Invoice identity extension contract](erpnext-purchase-invoice-match-extension.md). The
+app that implements them now lives in this repository at `site_extension/finance_platform_erpnext`,
+but **it is not installed on any Site and has not been run against a Frappe bench**; until a real
+customer Site proves it, `ensure_draft()` refuses to create. The precision method remains a separate
+requirement described in [the precision extension contract](erpnext-precision-extension.md).
 
 ### The customer Site's request boundary
 
@@ -212,8 +215,12 @@ versioned contract documented in
 not present in this repository and no customer Site has been verified. Until it is installed and its
 response is proven, missing, denied, incomplete or malformed lookup results refuse before create.
 
-A complete no-match response is the only pre-read result that allows the existing idempotent create
-path. Every path that returns an existing or newly created Purchase Invoice to the caller proves all
+A complete no-match response is the only pre-read result that allows the write, and the write is no
+longer a generic create POST. It is one call to `finance_platform.api.ensure_purchase_invoice_draft`,
+which decides inside a single Site transaction whether the identity is created or already exists.
+The Site's identity reservation - a DocType whose primary key is the SHA-256 of the exact
+`(company, bill_no, supplier)` tuple - is what prevents a second invoice; the complete-match read is
+now only an adoption step that avoids a pointless write. Every path that returns an existing or newly created Purchase Invoice to the caller proves all
 of the following against the actual document returned by the Site:
 
 - exact `doctype == "Purchase Invoice"`;
@@ -247,9 +254,19 @@ its identity; it cannot trigger a blind second create POST.
 
 Multiple matches or any non-Draft/invalid row refuse. Previously uncertain idempotency records are
 not converted into new create attempts. This closes the permission-filtered-visibility gap and the
-fresh-read identity mismatch in the platform decision path, but not the remaining race between the
-complete lookup and the subsequent create POST; that TOCTOU limitation needs separate Site-side
-uniqueness/locking and real-Site verification.
+fresh-read identity mismatch in the platform decision path.
+
+It also closes the race between the lookup and the write, because the write no longer depends on the
+lookup: two independent platform requests, or a Desk user and a platform request, cannot commit two
+Purchase Invoices with one identity once the Site app is installed, since the second reservation
+insert fails on the primary key and the losing transaction reads the winner. `DraftResult.created` is
+read from the Site's own `outcome`, so a request that lost the race reports `created=False` even
+though its idempotency callback ran.
+
+What that sentence cannot claim yet: the app is not installed on any Site, and no database-backed
+concurrency test has run against a Frappe bench. Until `tests/integration/test_purchase_invoice_identity_concurrency.py`
+passes on the target Frappe version and engine, the race is closed in code and unproven in practice,
+and release gate C14 stays open.
 
 Two one-column probes are deliberately different from a normal list. The metadata probe is exactly
 `fields=["name"]` and `limit_page_length=1`, with no caller query parameters beyond those two; the
