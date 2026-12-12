@@ -157,7 +157,7 @@ def test_the_capability_probe_reads_the_sites_contract():
 @pytest.mark.parametrize(
     ("change", "value"),
     [
-        ("contract", "finance-platform.purchase-invoice-identity-capability.v3"),
+        ("contract", "finance-platform.purchase-invoice-identity-capability.v4"),
         ("ensure_contract", "finance-platform.purchase-invoice-ensure.v0"),
         ("match_contract", "finance-platform.purchase-invoice-match.v0"),
         ("identity_doctype", "Something Else"),
@@ -284,3 +284,42 @@ def test_the_ensure_response_is_not_trusted_without_a_draft_docstatus():
     site.handle = handle
     with pytest.raises(TransientError):
         ensure(site)
+
+
+@pytest.mark.parametrize(
+    ("change", "value"),
+    [
+        ("innodb_snapshot_isolation", "ON"),
+        ("innodb_snapshot_isolation", "unknown"),
+        ("runtime_hook_registered", False),
+        ("runtime_hook_expected", "another.handler"),
+        ("runtime_hook_handlers", ["another.handler"]),
+        ("readiness_errors", ["hook missing"]),
+    ],
+)
+def test_capability_parser_refuses_unsafe_snapshot_or_runtime_hook_evidence(change, value):
+    site = FakeErpNextSite()
+    site.capability_response = {**site._capability_message(), change: value}
+    with pytest.raises(ErpRequestRefused):
+        client(site).probe_purchase_invoice_ensure_capability()
+
+
+def test_capability_parser_accepts_explicit_not_available_snapshot_on_old_mariadb():
+    site = FakeErpNextSite()
+    site.capability_response = {
+        **site._capability_message(),
+        "database_version": "10.6.6-MariaDB",
+        "innodb_snapshot_isolation": "not_available",
+    }
+    answer = client(site).probe_purchase_invoice_ensure_capability()
+    assert answer["innodb_snapshot_isolation"] == "not_available"
+
+
+def test_capability_parser_rejects_not_available_when_mariadb_has_snapshot_setting():
+    site = FakeErpNextSite()
+    site.capability_response = {
+        **site._capability_message(),
+        "innodb_snapshot_isolation": "not_available",
+    }
+    with pytest.raises(ErpRequestRefused, match="did not prove innodb_snapshot_isolation=OFF"):
+        client(site).probe_purchase_invoice_ensure_capability()

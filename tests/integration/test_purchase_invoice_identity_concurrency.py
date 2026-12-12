@@ -71,28 +71,30 @@ def _destroy() -> None:
 
 
 def _database_evidence(frappe) -> dict[str, Any]:
-    engine = str(frappe.db.db_type or "").lower()
-    if engine == "mariadb":
-        row = frappe.db.sql(
-            "SELECT CONNECTION_ID() AS connection_id, VERSION() AS database_version, "
-            "@@transaction_isolation AS isolation",
-            as_dict=True,
-        )[0]
-    elif engine == "postgres":
-        row = frappe.db.sql(
-            "SELECT pg_backend_pid() AS connection_id, "
-            "current_setting('server_version') AS database_version, "
-            "current_setting('transaction_isolation') AS isolation",
-            as_dict=True,
-        )[0]
-    else:
-        raise AssertionError(f"unsupported live-test database engine: {engine!r}")
+    """Use the same version-aware MariaDB inspection as the Site Capability contract."""
+    from finance_platform_erpnext import api
+
+    frappe_version = str(getattr(frappe, "__version__", "") or "")
+    major = api._version_components(frappe_version, label="Frappe")[0]
+    engine, database_version, isolation, snapshot_isolation = api._database_facts(major)
+    connection_rows = frappe.db.sql("SELECT CONNECTION_ID() AS connection_id", as_dict=True)
+    if len(connection_rows) != 1:
+        raise AssertionError("MariaDB did not report exactly one worker connection ID")
+    connection_id = connection_rows[0].get("connection_id")
+    if connection_id is None or str(connection_id).strip() == "":
+        raise AssertionError("MariaDB returned an empty worker connection ID")
+    hook_registered, hook_handlers = api._runtime_validate_hook()
+    if not hook_registered:
+        raise AssertionError("the worker's runtime Purchase Invoice validate hook is not registered")
     return {
-        "frappe_version": str(getattr(frappe, "__version__", "") or ""),
+        "frappe_version": frappe_version,
         "database_engine": engine,
-        "database_version": str(row.get("database_version") or ""),
-        "transaction_isolation": str(row.get("isolation") or ""),
-        "connection_id": str(row.get("connection_id") or ""),
+        "database_version": database_version,
+        "transaction_isolation": isolation,
+        "innodb_snapshot_isolation": snapshot_isolation,
+        "runtime_hook_registered": hook_registered,
+        "runtime_hook_handlers": hook_handlers,
+        "connection_id": str(connection_id),
         "workflow_run_id": os.environ.get("GITHUB_RUN_ID", "local"),
         "commit_sha": os.environ.get("GITHUB_SHA", "local"),
     }
@@ -352,6 +354,8 @@ def _run_together(bill_no: str, *, native: bool = False) -> tuple[list, list[dic
     assert all(item.get("frappe_version") for item in evidence), evidence
     for item in evidence:
         isolation = item["transaction_isolation"].replace("-", " ").strip().upper()
+        assert item["innodb_snapshot_isolation"] in {"OFF", "not_available"}, item
+        assert item["runtime_hook_registered"] is True, item
         assert item["database_engine"] == "mariadb", (
             "ERPNext v15/v16 PostgreSQL Sites are unsupported and must fail capability readiness",
             item,
@@ -401,6 +405,10 @@ def _record_concurrency_evidence(
         "transaction_isolation": sorted(
             {str(worker.get("transaction_isolation") or "") for worker in workers}
         ),
+        "innodb_snapshot_isolation": sorted(
+            {str(worker.get("innodb_snapshot_isolation") or "") for worker in workers}
+        ),
+        "runtime_hook_registered": all(worker.get("runtime_hook_registered") is True for worker in workers),
         "workers": workers,
         "operations": [describe(result) for result in results],
         "persisted": {
@@ -412,15 +420,31 @@ def _record_concurrency_evidence(
         "note": note,
     }
     report_path = os.environ.get("FINPLAT_CONCURRENCY_EVIDENCE", "concurrency-evidence.json")
+    temporary_path = f"{report_path}.tmp"
     try:
-        previous = json.loads(open(report_path, encoding="utf-8").read()) if os.path.exists(report_path) else {
-            "scenarios": []
-        }
-        previous.setdefault("scenarios", []).append(record)
-        with open(report_path, "w", encoding="utf-8") as stream:
+        if os.path.exists(report_path):
+            with open(report_path, encoding="utf-8") as stream:
+                previous = json.load(stream)
+            if not isinstance(previous, dict) or not isinstance(previous.get("scenarios"), list):
+                raise ValueError("existing evidence must be an object containing a scenarios list")
+        else:
+            previous = {"scenarios": []}
+        if any(
+            isinstance(item, dict) and item.get("scenario") == scenario
+            for item in previous["scenarios"]
+        ):
+            raise ValueError(f"scenario {scenario!r} is already recorded")
+        previous["scenarios"].append(record)
+        with open(temporary_path, "w", encoding="utf-8") as stream:
             json.dump(previous, stream, indent=2, sort_keys=True)
-            stream.write("\\n")
+            stream.write("\n")
+        os.replace(temporary_path, report_path)
     except (OSError, ValueError) as exc:
+        try:
+            if os.path.exists(temporary_path):
+                os.remove(temporary_path)
+        except OSError:
+            pass
         raise AssertionError(f"could not persist concurrency evidence to {report_path}: {exc}") from exc
     print(f"Purchase Invoice concurrency evidence: {json.dumps(record, sort_keys=True)}")
 

@@ -436,7 +436,7 @@ class FakeErpNextSite:
 
     def _capability_message(self) -> dict[str, Any]:
         return {
-            "contract": "finance-platform.purchase-invoice-identity-capability.v2",
+            "contract": "finance-platform.purchase-invoice-identity-capability.v3",
             "match_contract": "finance-platform.purchase-invoice-match.v2",
             "ensure_contract": "finance-platform.purchase-invoice-ensure.v1",
             "identity_doctype": "Finance Platform Purchase Invoice Identity",
@@ -444,6 +444,7 @@ class FakeErpNextSite:
             "database": "mariadb",
             "database_version": "10.11.8-MariaDB",
             "transaction_isolation": "REPEATABLE-READ",
+            "innodb_snapshot_isolation": "OFF",
             "frappe_version": "15.130.1",
             "doctype_installed": True,
             "schema_columns": [
@@ -459,6 +460,10 @@ class FakeErpNextSite:
             "backfill_coverage_verified": True,
             "backfill_invoice_count": 0,
             "backfill_reservation_count": 0,
+            "runtime_hook_expected": "finance_platform_erpnext.identity.reserve_on_validate",
+            "runtime_hook_handlers": ["finance_platform_erpnext.identity.reserve_on_validate"],
+            "runtime_hook_registered": True,
+            "readiness_errors": [],
             "ready": True,
             "authorized_as": "finplat-integration@example.test",
         }

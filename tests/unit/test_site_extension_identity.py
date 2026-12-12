@@ -44,6 +44,12 @@ class FakeDB:
         self.fail_insert: str | None = None
         self.events: list[tuple[str, Any]] = []
         self.get_value_calls: list[dict[str, Any]] = []
+        self.exists_calls: list[tuple[str, Any]] = []
+        self.sql_queries: list[str] = []
+        self.database_version = "10.11.8-MariaDB"
+        self.transaction_isolation = "REPEATABLE-READ"
+        self.snapshot_isolation = "OFF"
+        self.snapshot_inspection_error = False
 
     def table(self, doctype: str) -> dict[str, dict]:
         return self.tables.setdefault(doctype, {})
@@ -85,6 +91,7 @@ class FakeDB:
         return [row.get(field) for field in (fields or row)]
 
     def exists(self, doctype, name=None, *args, **kwargs) -> bool:
+        self.exists_calls.append((doctype, name))
         if isinstance(name, dict):
             return any(
                 all(row.get(key) == value for key, value in name.items())
@@ -104,10 +111,19 @@ class FakeDB:
 
     def sql(self, query, values=None, as_dict=False, **kwargs):
         normalized = " ".join(str(query).upper().split())
+        self.sql_queries.append(normalized)
         if "KEY_COLUMN_USAGE" in normalized:
             return [{"column_name": "name"}]
         if "SELECT VERSION()" in normalized:
-            return [{"database_version": "10.11.8-MariaDB", "transaction_isolation": "REPEATABLE-READ"}]
+            return [{"database_version": self.database_version}]
+        if "@@TX_ISOLATION" in normalized or "@@TRANSACTION_ISOLATION" in normalized:
+            return [{"transaction_isolation": self.transaction_isolation}]
+        if "@@SESSION.INNODB_SNAPSHOT_ISOLATION" in normalized:
+            if self.snapshot_inspection_error:
+                raise RuntimeError("snapshot isolation inspection denied")
+            if self.snapshot_isolation is None:
+                return []
+            return [{"innodb_snapshot_isolation": self.snapshot_isolation}]
         if "CURRENT_SETTING('SERVER_VERSION')" in normalized:
             return [{"database_version": "15.6", "transaction_isolation": "read committed"}]
         raise AssertionError(f"unexpected capability SQL: {query}")
@@ -176,6 +192,15 @@ def build_frappe() -> types.ModuleType:
     frappe.DuplicateEntryError = type("DuplicateEntryError", (NameError,), {})
     frappe.whitelist = lambda *args, **kwargs: (lambda fn: fn)
     frappe.modules = {}
+    frappe.get_hooks = lambda hook, default=None: (
+        {"Purchase Invoice": {"validate": ["finance_platform_erpnext.identity.reserve_on_validate"]}}
+        if hook == "doc_events" else default
+    )
+    frappe.get_attr = lambda path: (
+        frappe.modules["identity"].reserve_on_validate
+        if path == "finance_platform_erpnext.identity.reserve_on_validate" and "identity" in frappe.modules
+        else None
+    )
     frappe.log_error = lambda **kwargs: None
 
     def throw(message, **kwargs):
@@ -676,13 +701,16 @@ def test_the_endpoint_fails_closed_when_the_owner_no_longer_matches(app):
 
 def test_the_capability_answer_proves_the_installed_schema_and_backfill(app):
     answer = app.api.purchase_invoice_identity_capability()
-    assert answer["contract"] == "finance-platform.purchase-invoice-identity-capability.v2"
+    assert answer["contract"] == "finance-platform.purchase-invoice-identity-capability.v3"
     assert answer["ensure_contract"] == "finance-platform.purchase-invoice-ensure.v1"
     assert answer["match_contract"] == "finance-platform.purchase-invoice-match.v2"
     assert answer["identity_doctype"] == "Finance Platform Purchase Invoice Identity"
     assert answer["uniqueness"] == "database primary key of the identity DocType"
     assert answer["frappe_version"] == "15.130.1"
     assert answer["database_version"] == "10.11.8-MariaDB"
+    assert answer["innodb_snapshot_isolation"] == "OFF"
+    assert answer["runtime_hook_registered"] is True
+    assert answer["runtime_hook_handlers"] == ["finance_platform_erpnext.identity.reserve_on_validate"]
     assert answer["identity_primary_key"] == ["name"]
     assert answer["schema_verified"] is True
     assert answer["backfill_completed"] is True
@@ -700,13 +728,18 @@ def test_capability_accepts_the_documented_frappe_16_mariadb_minimum(app):
         if "KEY_COLUMN_USAGE" in normalized:
             return [{"column_name": "name"}]
         if "SELECT VERSION()" in normalized:
-            return [{"database_version": "11.8.2-MariaDB", "transaction_isolation": "REPEATABLE-READ"}]
+            return [{"database_version": "11.8.2-MariaDB"}]
+        if "@@TRANSACTION_ISOLATION" in normalized:
+            return [{"transaction_isolation": "REPEATABLE-READ"}]
+        if "@@SESSION.INNODB_SNAPSHOT_ISOLATION" in normalized:
+            return [{"innodb_snapshot_isolation": "OFF"}]
         raise AssertionError(f"unexpected capability SQL: {query}")
 
     app.frappe.db.sql = version_16_sql
     answer = app.api.purchase_invoice_identity_capability()
     assert answer["frappe_version"] == "16.63.0"
     assert answer["database_version"] == "11.8.2-MariaDB"
+    assert answer["innodb_snapshot_isolation"] == "OFF"
     assert answer["ready"] is True
 
 
@@ -815,3 +848,114 @@ def _patch(app):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+@pytest.mark.parametrize(
+    ("database_version", "expected_variable", "snapshot_state"),
+    [
+        ("10.6.6-MariaDB", "TX_ISOLATION", "not_available"),
+        ("10.11.8-MariaDB", "TX_ISOLATION", "OFF"),
+        ("11.0.6-MariaDB", "TX_ISOLATION", "OFF"),
+        ("11.1.5-MariaDB", "TRANSACTION_ISOLATION", "OFF"),
+        ("11.8.1-MariaDB", "TRANSACTION_ISOLATION", "OFF"),
+    ],
+)
+def test_mariadb_version_selects_the_supported_isolation_variable_and_returns_its_value(
+    app, database_version, expected_variable, snapshot_state
+):
+    app.frappe.db.database_version = database_version
+    app.frappe.db.sql_queries.clear()
+    answer = app.api.purchase_invoice_identity_capability()
+    isolation_queries = [
+        query for query in app.frappe.db.sql_queries
+        if "@@TX_ISOLATION" in query or "@@TRANSACTION_ISOLATION" in query
+    ]
+    assert len(isolation_queries) == 1
+    assert f"@@{expected_variable}" in isolation_queries[0]
+    assert answer["transaction_isolation"] == "REPEATABLE-READ"
+    assert answer["innodb_snapshot_isolation"] == snapshot_state
+
+
+def test_snapshot_isolation_on_is_reported_but_capability_is_not_ready(app):
+    app.frappe.db.snapshot_isolation = "ON"
+    answer = app.api.purchase_invoice_identity_capability()
+    assert answer["innodb_snapshot_isolation"] == "ON"
+    assert answer["ready"] is False
+    assert any("innodb_snapshot_isolation=ON" in item for item in answer["readiness_errors"])
+
+
+def test_capability_refuses_when_snapshot_isolation_cannot_be_inspected(app):
+    app.frappe.db.snapshot_inspection_error = True
+    with pytest.raises(RuntimeError, match="snapshot isolation inspection denied"):
+        app.api.purchase_invoice_identity_capability()
+
+
+@pytest.mark.parametrize(
+    "runtime_hooks",
+    [
+        {},
+        {"Sales Invoice": {"validate": ["finance_platform_erpnext.identity.reserve_on_validate"]}},
+        {"Purchase Invoice": {"before_save": ["finance_platform_erpnext.identity.reserve_on_validate"]}},
+        {"Purchase Invoice": {"validate": ["unexpected.handler"]}},
+    ],
+)
+def test_capability_fails_closed_when_runtime_validate_hook_is_missing_or_wrong(app, runtime_hooks):
+    app.frappe.get_hooks = lambda hook, default=None: runtime_hooks if hook == "doc_events" else default
+    answer = app.api.purchase_invoice_identity_capability()
+    assert answer["runtime_hook_registered"] is False
+    assert answer["ready"] is False
+    assert answer["readiness_errors"]
+
+
+def test_capability_fails_closed_when_runtime_hook_does_not_resolve_to_the_installed_function(app):
+    app.frappe.get_attr = lambda _path: lambda *_args, **_kwargs: None
+    answer = app.api.purchase_invoice_identity_capability()
+    assert answer["runtime_hook_registered"] is False
+    assert answer["ready"] is False
+
+
+def test_winner_recovery_reads_reservation_and_owner_as_current_locking_reads(app):
+    key = app.identity.identity_key("Acme Trading LLC", "INV-1", "SUP-1")
+    owner = "PI-WINNER"
+    app.frappe.db.table("Purchase Invoice")[owner] = {
+        "name": owner, "company": "Acme Trading LLC", "bill_no": "INV-1",
+        "supplier": "SUP-1", "docstatus": 0,
+    }
+    app.frappe.db.table(app.identity.DOCTYPE)[key] = {
+        "name": key, "reservation_key": key,
+        "identity_tuple": app.identity.canonical_identity("Acme Trading LLC", "INV-1", "SUP-1"),
+        "company": "Acme Trading LLC", "bill_no": "INV-1", "supplier": "SUP-1",
+        "purchase_invoice": owner,
+    }
+    conflict = app.identity.IdentityConflict(
+        key, owner, company="Acme Trading LLC", bill_no="INV-1", supplier="SUP-1"
+    )
+    recovered_name, recovered = app.api._recover("Acme Trading LLC", "INV-1", "SUP-1", conflict)
+    assert recovered_name == owner
+    assert recovered["name"] == owner
+    reservation_reads = [call for call in app.frappe.db.get_value_calls if call["doctype"] == app.identity.DOCTYPE]
+    owner_reads = [call for call in app.frappe.db.get_value_calls if call["doctype"] == "Purchase Invoice"]
+    assert reservation_reads and reservation_reads[-1]["for_update"] is True
+    assert owner_reads and owner_reads[-1]["for_update"] is True
+    assert ("Purchase Invoice", owner) not in app.frappe.db.exists_calls
+
+
+def test_winner_recovery_refuses_a_missing_or_non_draft_owner(app):
+    key = app.identity.identity_key("Acme Trading LLC", "INV-1", "SUP-1")
+    app.frappe.db.table(app.identity.DOCTYPE)[key] = {
+        "name": key, "reservation_key": key,
+        "identity_tuple": app.identity.canonical_identity("Acme Trading LLC", "INV-1", "SUP-1"),
+        "company": "Acme Trading LLC", "bill_no": "INV-1", "supplier": "SUP-1",
+        "purchase_invoice": "PI-WINNER",
+    }
+    conflict = app.identity.IdentityConflict(
+        key, "PI-WINNER", company="Acme Trading LLC", bill_no="INV-1", supplier="SUP-1"
+    )
+    with pytest.raises(ValidationError, match="no longer exists"):
+        app.api._recover("Acme Trading LLC", "INV-1", "SUP-1", conflict)
+    app.frappe.db.table("Purchase Invoice")["PI-WINNER"] = {
+        "name": "PI-WINNER", "company": "Acme Trading LLC", "bill_no": "INV-1",
+        "supplier": "SUP-1", "docstatus": 1,
+    }
+    with pytest.raises(ValidationError, match="not a Draft"):
+        app.api._recover("Acme Trading LLC", "INV-1", "SUP-1", conflict)
