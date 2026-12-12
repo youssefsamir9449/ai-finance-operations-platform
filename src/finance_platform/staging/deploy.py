@@ -224,7 +224,7 @@ def _capture_state(operator: SiteOperator, config: StagingConfig) -> dict[str, A
         )
     snapshot = {}
     for user, state in answer.items():
-        if not isinstance(state, Mapping):
+        if not isinstance(state, Mapping) or set(state) != {"roles", "company_permissions"}:
             raise SiteUnavailable(f"the Site returned malformed state for {user}")
         roles = state.get("roles")
         permissions = state.get("company_permissions")
@@ -233,12 +233,10 @@ def _capture_state(operator: SiteOperator, config: StagingConfig) -> dict[str, A
         if not isinstance(permissions, list):
             raise SiteUnavailable(f"the Site returned no complete Company permission rows for {user}")
         for row in permissions:
-            if not isinstance(row, Mapping) or any(
-                field not in row for field in (
-                    "name", "user", "allow", "for_value", "apply_to_all_doctypes",
-                    "applicable_for", "is_default", "hide_descendants",
-                )
-            ):
+            if not isinstance(row, Mapping) or set(row) != {
+                "name", "user", "allow", "for_value", "apply_to_all_doctypes",
+                "applicable_for", "is_default", "hide_descendants",
+            }:
                 raise SiteUnavailable(f"the Site returned an incomplete Company permission snapshot for {user}")
             if row.get("user") != user or row.get("allow") != "Company" or not row.get("name"):
                 raise SiteUnavailable(f"the Site returned a foreign or unidentified permission row for {user}")
@@ -394,16 +392,53 @@ def _verify_step(
         else:
             if not isinstance(report.get("ok"), bool):
                 problems.append(f"{configured.name}: the Site isolation result has no boolean status")
-            for field in ("expected", "actual", "missing", "unexpected", "duplicates", "invalid"):
-                if not isinstance(report.get(field), list):
-                    problems.append(f"{configured.name}: the Site isolation field {field} is malformed")
-            if all(isinstance(report.get(field), list) for field in ("missing", "unexpected", "duplicates", "invalid")):
-                if any(not isinstance(value, str) for field in ("missing", "unexpected", "duplicates", "invalid") for value in report[field]):
+            list_fields = ("expected", "actual", "missing", "unexpected", "duplicates", "invalid")
+            if not isinstance(report.get("ok"), bool) or any(
+                not isinstance(report.get(field), list) for field in list_fields
+            ):
+                problems.append(f"{configured.name}: the Site isolation result has invalid field types")
+            else:
+                if any(
+                    not isinstance(value, str)
+                    for field in ("missing", "unexpected", "duplicates", "invalid")
+                    for value in report[field]
+                ):
                     problems.append(f"{configured.name}: the Site isolation details are malformed")
-            if isinstance(report.get("actual"), list) and report["actual"] != permissions:
-                problems.append(f"{configured.name}: isolation and user_state permission rows disagree")
-            if report.get("ok") is not True:
-                problems.append(f"{configured.name}: the Site isolation result is not successful")
+                expected_rows = report["expected"]
+                expected_fields = {
+                    "user", "allow", "for_value", "apply_to_all_doctypes",
+                    "applicable_for", "is_default", "hide_descendants",
+                }
+                if not all(
+                    isinstance(row, Mapping) and set(row) == expected_fields
+                    for row in expected_rows
+                ):
+                    problems.append(f"{configured.name}: expected permission rows are malformed")
+                else:
+                    expected_values = {str(row.get("for_value") or "") for row in expected_rows}
+                    if expected_values != expected_companies or len(expected_rows) != len(expected_companies):
+                        problems.append(f"{configured.name}: expected Company permission set is wrong")
+                    if any(
+                        row.get("user") != configured.name
+                        or row.get("allow") != "Company"
+                        or row.get("apply_to_all_doctypes") not in (1, True)
+                        or row.get("applicable_for") not in (None, "")
+                        or row.get("is_default") not in (0, False)
+                        or row.get("hide_descendants") not in (1, True)
+                        for row in expected_rows
+                    ):
+                        problems.append(f"{configured.name}: expected permission behavior is not canonical")
+                if report["actual"] != permissions:
+                    problems.append(f"{configured.name}: isolation and user_state permission rows disagree")
+                calculated_ok = (
+                    set(companies) == expected_companies
+                    and len(companies) == len(expected_companies)
+                    and not any(report[field] for field in ("missing", "unexpected", "duplicates", "invalid"))
+                )
+                if report["ok"] is not calculated_ok:
+                    problems.append(f"{configured.name}: isolation status contradicts its details")
+                if report.get("ok") is not True:
+                    problems.append(f"{configured.name}: the Site isolation result is not successful")
 
         if isinstance(mutation_answer, Mapping) and isinstance(mutation_answer.get("state"), Mapping):
             if mutation_answer["state"].get(configured.name) != actual:
