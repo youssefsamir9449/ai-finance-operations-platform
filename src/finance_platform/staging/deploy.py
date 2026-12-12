@@ -558,8 +558,13 @@ def _verify_step(
         problems.append("the Site isolation summary contradicts per-user results")
         unverifiable = True
     if problems:
-        return False, "; ".join(problems), unverifiable, state
-    return True, "roles and exact global Company permissions match for every configured user", False, state
+        return False, "; ".join(problems), unverifiable, _payload(state)
+    return (
+        True,
+        "roles and exact global Company permissions match for every configured user",
+        False,
+        _payload(state),
+    )
 
 
 def _permission_changes(
@@ -852,35 +857,36 @@ def _validate_journal(journal: Journal) -> None:
         "name", "user", "allow", "for_value", "apply_to_all_doctypes",
         "applicable_for", "is_default", "hide_descendants",
     }
-    all_permission_names = set()
+    all_permission_names: set[str] = set()
     for user, state in journal.snapshot.items():
         if not isinstance(state, Mapping) or not isinstance(_payload(state).get("roles"), list):
             raise ValueError(f"the snapshot for {user} lacks a roles list")
         permissions = _payload(state).get("company_permissions")
         if not isinstance(permissions, list):
             raise ValueError(f"the snapshot for {user} lacks complete Company permission rows")
-        roles = state["roles"]
+        roles = _rows(state["roles"])
         if (
             not all(isinstance(role, str) and role for role in roles)
             or len(roles) != len(set(roles))
             or set(roles) - ASSIGNABLE_ROLES
         ):
             raise ValueError(f"the snapshot for {user} contains invalid, duplicate or unrestorable roles")
-        for row in permissions:
+        for raw_row in _rows(permissions):
             if (
-                not isinstance(row, Mapping)
-                or set(_payload(row)) != permission_fields
-                or _payload(row).get("user") != user
-                or _payload(row).get("allow") != "Company"
-                or not isinstance(_payload(row).get("name"), str)
-                or not _payload(row).get("name")
-                or not isinstance(_payload(row).get("for_value"), str)
-                or not _payload(row).get("for_value")
+                not isinstance(raw_row, Mapping)
+                or set(_payload(raw_row)) != permission_fields
+                or _payload(raw_row).get("user") != user
+                or _payload(raw_row).get("allow") != "Company"
+                or not isinstance(_payload(raw_row).get("name"), str)
+                or not _payload(raw_row).get("name")
+                or not isinstance(_payload(raw_row).get("for_value"), str)
+                or not _payload(raw_row).get("for_value")
             ):
                 raise ValueError(f"the snapshot for {user} contains an incomplete permission record")
+            row = cast("Mapping[str, Any]", raw_row)
             if row["name"] in all_permission_names:
                 raise ValueError(f"the snapshot for {user} contains duplicate permission identities")
-            all_permission_names.add(_payload(row)["name"])
+            all_permission_names.add(str(row["name"]))
             if any(
                 not (_flag_is(_payload(row).get(field), 0) or _flag_is(_payload(row).get(field), 1))
                 for field in ("apply_to_all_doctypes", "is_default", "hide_descendants")
@@ -912,41 +918,45 @@ def load_journal(path: str | Path) -> Journal:
         raise ValueError(f"{file} is not valid JSON: {exc}") from exc
     if not isinstance(raw, Mapping):
         raise ValueError(f"{file} does not contain a journal object")
-    entries_raw = raw.get("entries") or []
+    entries_raw: Any = _payload(raw).get("entries") or []
     if not isinstance(entries_raw, list):
         raise ValueError("the journal's entries are not a list")
-    entries = []
-    for entry in entries_raw:
-        if not isinstance(entry, Mapping):
+    entries: list[JournalEntry] = []
+    for raw_entry in _rows(entries_raw):
+        if not isinstance(raw_entry, Mapping):
             raise ValueError("a journal entry is not an object")
-        readback = entry.get("readback") or {}
-        changes = entry.get("changes") or {}
+        entry: Mapping[str, Any] = _payload(raw_entry)
+        readback: Any = entry.get("readback") or {}
+        changes: Any = entry.get("changes") or {}
         if not isinstance(readback, Mapping) or not isinstance(changes, Mapping):
             raise ValueError("a journal entry's read-back or permission changes are malformed")
         entries.append(
             JournalEntry(
                 step=str(entry.get("step") or ""),
                 method=str(entry.get("method") or ""),
-                params=dict(entry.get("params") or {}),
+                params=dict(cast("Mapping[str, Any]", entry.get("params") or {})),
                 state=str(entry.get("state") or ""),
                 detail=str(entry.get("detail") or ""),
                 verified_by=str(entry.get("verified_by") or ""),
-                readback=dict(readback),
-                changes=dict(changes),
+                readback=dict(cast("Mapping[str, Any]", readback)),
+                changes=dict(cast("Mapping[str, Any]", changes)),
             )
         )
-    snapshot_version = raw.get("snapshot_version", 1)
+    snapshot_version = _payload(raw).get("snapshot_version", 1)
     if not isinstance(snapshot_version, int) or isinstance(snapshot_version, bool):
         raise ValueError("the journal snapshot_version is invalid")
-    snapshot = raw.get("snapshot") or {}
+    snapshot: Any = _payload(raw).get("snapshot") or {}
     if not isinstance(snapshot, Mapping):
         raise ValueError("the journal's snapshot is not an object")
     journal = Journal(
-        site=str(raw.get("site") or ""),
-        extension=str(raw.get("extension") or ""),
-        extension_version=str(raw.get("extension_version") or ""),
+        site=str(_payload(raw).get("site") or ""),
+        extension=str(_payload(raw).get("extension") or ""),
+        extension_version=str(_payload(raw).get("extension_version") or ""),
         entries=tuple(entries),
-        snapshot={str(user): dict(state) for user, state in snapshot.items()},
+        snapshot={
+            str(user): dict(cast("Mapping[str, Any]", state))
+            for user, state in _payload(snapshot).items()
+        },
         snapshot_version=snapshot_version,
     )
     _validate_journal(journal)
