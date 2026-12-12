@@ -92,6 +92,7 @@ jobs:
               "native_document_insert_vs_atomic_ensure",
               "explicit_transaction_rollback",
               "post_rollback_retry",
+              "backfill_existing_duplicates",
           }
           observed = {item.get("scenario") for item in scenarios or []}
           if not required.issubset(observed):
@@ -101,6 +102,7 @@ jobs:
               "native_document_insert_vs_atomic_ensure": (1, 1),
               "explicit_transaction_rollback": (0, 0),
               "post_rollback_retry": (1, 1),
+              "backfill_existing_duplicates": (2, 0),
           }
           for name, counts in expected_counts.items():
               matches = [item for item in scenarios if item.get("scenario") == name]
