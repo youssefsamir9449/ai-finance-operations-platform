@@ -722,19 +722,9 @@ def test_capability_counts_backfilled_identities_and_allows_historical_reservati
     assert answer["backfill_reservation_count"] == 2
 
 
-def test_postgres_capability_requires_read_committed_for_winner_recovery(app):
+def test_capability_refuses_postgres_for_supported_erpnext_versions(app):
     app.frappe.db.db_type = "postgres"
-    answer = app.api.purchase_invoice_identity_capability()
-    assert answer["database"] == "postgres"
-    assert answer["database_version"] == "15.6"
-    assert answer["transaction_isolation"] == "read committed"
-
-    app.frappe.db.sql = lambda *args, **kwargs: [
-        {"database_version": "15.6", "transaction_isolation": "repeatable read"}
-    ] if "CURRENT_SETTING('SERVER_VERSION')" in " ".join(str(args[0]).upper().split()) else [
-        {"column_name": "name"}
-    ]
-    with pytest.raises(ValidationError, match="PostgreSQL identity recovery requires READ COMMITTED"):
+    with pytest.raises(ValidationError, match="ERPNext on Frappe v15/v16 requires the supported MariaDB"):
         app.api.purchase_invoice_identity_capability()
 
 
