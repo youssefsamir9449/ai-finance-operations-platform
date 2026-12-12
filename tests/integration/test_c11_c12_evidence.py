@@ -229,37 +229,37 @@ def test_c12_rejects_cancelled_gl_entries():
 def test_a_complete_live_bundle_closes_c12():
     zero_company = "Zero Decimal Company"
     three_company = "Three Decimal Company"
+    zero_currency = "JPY"
+    three_currency = "KWD"
+
+    def precision_for(company: str, currency: str, field: str, number_format: str, decimals: int):
+        return precision_message(
+            company,
+            currency,
+            field,
+            currency_number_format=number_format,
+            effective_precision=decimals,
+            effective_number_format=number_format,
+            smallest_currency_fraction_value="1" if decimals == 0 else "0.001",
+        )
+
     zero_precision = {
-        "debit": precision_message(
-            zero_company, CURRENCY, "debit",
-            global_currency_precision={"configured": True, "value": 0},
-            effective_precision=0,
-        ),
-        "credit": precision_message(
-            zero_company, CURRENCY, "credit",
-            global_currency_precision={"configured": True, "value": 0},
-            effective_precision=0,
-        ),
+        "debit": precision_for(zero_company, zero_currency, "debit", "#.###", 0),
+        "credit": precision_for(zero_company, zero_currency, "credit", "#.###", 0),
     }
     three_precision = {
-        "debit": precision_message(
-            three_company, CURRENCY, "debit",
-            global_currency_precision={"configured": True, "value": 3},
-            effective_precision=3,
-        ),
-        "credit": precision_message(
-            three_company, CURRENCY, "credit",
-            global_currency_precision={"configured": True, "value": 3},
-            effective_precision=3,
-        ),
+        "debit": precision_for(three_company, three_currency, "debit", "#,###.###", 3),
+        "credit": precision_for(three_company, three_currency, "credit", "#,###.###", 3),
     }
     zero = live(
         company=zero_company,
+        currency=zero_currency,
         precision=zero_precision,
         gl_entries=[{**row, "company": zero_company} for row in correct_entries()],
     )
     three = live(
         company=three_company,
+        currency=three_currency,
         precision=three_precision,
         gl_entries=[{**row, "company": three_company} for row in correct_entries()],
     )
