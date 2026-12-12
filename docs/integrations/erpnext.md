@@ -327,21 +327,33 @@ to be the thing that widens the Site's own permissions, not a replacement for th
 
 ## A page is not a set
 
-A validated list is not a complete one. A Site that returns four rows for a filter matching six has
-answered the question it was asked, and a pre-read that adopts "the first match" is a duplicate waiting
-to happen. So the adapter has two list reads, and they are not interchangeable:
+A validated page is not a complete set. The adapter still has two distinct operations, and
+they are not interchangeable:
 
 | Read | Claims | Use it for |
 | --- | --- | --- |
 | `list_page(doctype, filters, fields=..., limit=..., limit_start=...)` | one page, nothing about the rest | a screen, a preview, a bounded page a caller genuinely wants |
 | `list_complete(doctype, filters, fields=...)` | every matching row, or a refusal | any decision that depends on the set: adopting an existing record, deciding a record is absent, counting |
 
-`list_complete` is the count-and-probe walk in
-`finance_platform/integrations/erpnext/completeness.py`: the count with the same filters every page
-uses, pages walked in `name asc`, an identity check and duplicate detection on every row, a refusal on
-a short or empty page, one row probed past the reported count, the count re-read afterwards, and a
-refusal when any of it disagrees. A result larger than `AGENCY_LIST_MAX_ROWS` is refused rather than
-truncated, and a malformed answer is a refusal - never an empty list.
+`list_complete` no longer performs a count-and-page walk over separate HTTP requests.
+It calls exactly one named POST endpoint,
+`finance_platform_staging.agency_reads.complete_read`, and the platform has no fallback to the old
+multi-request algorithm. The Site validates the fixed agency DocType allowlist, filter operators and
+fields against Frappe metadata, then uses permission-aware `frappe.get_list()` in deterministic
+`name asc` order. It verifies MariaDB, an active non-autocommit Frappe request transaction, session
+`REPEATABLE READ`, and InnoDB for the document and permission tables before reading. Every bounded
+page is therefore evaluated inside the same transaction-level snapshot. Short non-empty pages advance
+by the count actually returned; the endpoint completes only on an empty page in that snapshot. It
+refuses malformed rows, missing or duplicate identities, missing requested fields, foreign Company
+rows, unverifiable transaction/engine settings and any result beyond the 500-row maximum.
+
+For Company-scoped agency DocTypes, the transport supplies its bound Company filter and the Site
+independently checks it against `frappe.conf["finance_platform_staging_agency_company"]`. Frappe's
+permission-aware list API continues to enforce the integration user's document permissions, User
+Permissions, shares and permission-query conditions. This describes the endpoint's fail-closed code
+contract; no live Frappe Site or MariaDB execution has verified it yet, so Gate A18 remains
+`BLOCKED`.
+
 
 The pre-reads that decide whether a record is adopted (`ensure_customer`, `ensure_project`,
 `ensure_task`, and the operation-key reconciliation) are completeness-required, and more than one match
