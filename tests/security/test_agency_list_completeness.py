@@ -7,6 +7,9 @@ permissions; those require the live Site integration gate and are not proven by 
 
 from __future__ import annotations
 
+import importlib.util
+import sys
+from pathlib import Path
 from typing import Any, Sequence
 
 import httpx
@@ -45,8 +48,6 @@ class StaticReader:
         filters: Sequence[Sequence[Any]],
         *,
         fields: Sequence[str],
-        max_rows: int,
-        page_size: int,
         operation: str,
     ) -> Any:
         self.calls.append(
@@ -54,8 +55,6 @@ class StaticReader:
                 "doctype": doctype,
                 "filters": [list(row) for row in filters],
                 "fields": list(fields),
-                "max_rows": max_rows,
-                "page_size": page_size,
                 "operation": operation,
             }
         )
@@ -75,7 +74,6 @@ def read(reader: StaticReader, *, fields: Sequence[str] = ("name", "company")):
         filters=[["company", "=", AGENCY]],
         fields=list(fields),
         operation="list Project",
-        max_rows=AGENCY_LIST_MAX_ROWS,
     )
 
 
@@ -103,6 +101,241 @@ def _client(fake: FakeFrappeSite) -> AgencyErpNext:
     )
 
 
+
+
+
+class _PermissionEvaluationProbe:
+    """Instrumented stand-in for one Frappe permission-condition evaluation."""
+
+    def __init__(self) -> None:
+        self.current = "permissions-v1"
+        self.evaluations: list[str] = []
+
+    def evaluate(self) -> None:
+        self.evaluations.append(self.current)
+        # Simulate cache invalidation or a concurrent permission update after this get_list call
+        # has established its effective conditions. There must be no second page to reevaluate.
+        self.current = "permissions-v2"
+
+
+class _SiteDatabase:
+    def __init__(self) -> None:
+        self.db_type = "mariadb"
+        self.queries: list[str] = []
+
+    def sql(self, query, values=None, as_dict=False):  # type: ignore[no-untyped-def]
+        self.queries.append(query)
+        if "SHOW SESSION VARIABLES LIKE 'transaction_isolation'" in query:
+            return [{"Variable_name": "transaction_isolation", "Value": "REPEATABLE-READ"}]
+        if "SELECT @@session.autocommit AS autocommit" in query:
+            return [{"autocommit": 0}]
+        if "SHOW SESSION STATUS LIKE 'In_transaction'" in query:
+            return [{"Variable_name": "In_transaction", "Value": "1"}]
+        if "FROM information_schema.TABLES" in query:
+            return [{"table_name": table, "engine": "InnoDB"} for table in values]
+        raise AssertionError(f"unexpected SQL in Site endpoint test: {query}")
+
+
+class _SiteMeta:
+    fields = {"name", "company", "project_name", "customer_name", "status"}
+
+    def has_field(self, fieldname: str) -> bool:
+        return fieldname in self.fields
+
+
+class _SiteFrappeFake:
+    class ValidationError(Exception):
+        pass
+
+    class PermissionError(Exception):
+        pass
+
+    def __init__(self, result: Any) -> None:
+        self.db = _SiteDatabase()
+        self.conf = {"finance_platform_staging_agency_company": AGENCY}
+        self.result = result
+        self.list_calls: list[tuple[str, dict[str, Any]]] = []
+        self.permission_probe = _PermissionEvaluationProbe()
+
+    @staticmethod
+    def whitelist(*, methods):  # type: ignore[no-untyped-def]
+        return lambda function: function
+
+    @staticmethod
+    def throw(message: str, exception=None) -> None:  # type: ignore[no-untyped-def]
+        raise (exception or _SiteFrappeFake.ValidationError)(message)
+
+    @staticmethod
+    def get_meta(_doctype: str) -> _SiteMeta:
+        return _SiteMeta()
+
+    def get_list(self, doctype: str, **kwargs):  # type: ignore[no-untyped-def]
+        self.list_calls.append((doctype, dict(kwargs)))
+        self.permission_probe.evaluate()
+        return self.result
+
+
+def _load_site_endpoint(monkeypatch, result: Any):  # type: ignore[no-untyped-def]
+    frappe = _SiteFrappeFake(result)
+    monkeypatch.setitem(sys.modules, "frappe", frappe)
+    module_path = (
+        Path(__file__).resolve().parents[2]
+        / "deploy"
+        / "site-extension"
+        / "finance_platform_staging"
+        / "agency_reads.py"
+    )
+    spec = importlib.util.spec_from_file_location("_agency_reads_contract_test", module_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, "_agency_reads_contract_test", module)
+    spec.loader.exec_module(module)
+    return frappe, module
+
+
+def _site_read(module, rows_to_return):  # type: ignore[no-untyped-def]
+    return module.complete_read(
+        doctype=PROJECT,
+        filters=[["company", "=", AGENCY]],
+        fields=["name", "company"],
+        company=AGENCY,
+    )
+
+
+@pytest.mark.parametrize("size", [0, 1, 499, 500])
+def test_site_endpoint_accepts_the_complete_visible_set_through_500_rows(monkeypatch, size):
+    result = [
+        {"name": f"PROJ-{index:04d}", "company": AGENCY}
+        for index in range(size)
+    ]
+    frappe, module = _load_site_endpoint(monkeypatch, result)
+
+    response = _site_read(module, result)
+
+    assert len(response["rows"]) == size
+    assert response["read_consistency"] == "single-permission-aware-query"
+    assert len(frappe.list_calls) == 1
+    doctype, query = frappe.list_calls[0]
+    assert doctype == PROJECT
+    assert query == {
+        "filters": [["company", "=", AGENCY]],
+        "fields": ["name", "company"],
+        "order_by": "name asc",
+        "start": 0,
+        "page_length": 501,
+    }
+    assert query.get("ignore_permissions", False) is False
+
+
+@pytest.mark.parametrize("size", [501, 502])
+def test_site_endpoint_refuses_501_or_more_rows_without_a_second_query(monkeypatch, size):
+    result = [
+        {"name": f"PROJ-{index:04d}", "company": AGENCY}
+        for index in range(size)
+    ]
+    frappe, module = _load_site_endpoint(monkeypatch, result)
+
+    with pytest.raises(frappe.ValidationError, match="exceeds the 500-row completeness maximum"):
+        _site_read(module, result)
+
+    assert len(frappe.list_calls) == 1
+    assert frappe.list_calls[0][1]["start"] == 0
+    assert frappe.list_calls[0][1]["page_length"] == 501
+
+
+def test_site_endpoint_evaluates_permission_conditions_once_even_if_the_permission_source_changes(
+    monkeypatch,
+):
+    result = [{"name": "PROJ-0001", "company": AGENCY}]
+    frappe, module = _load_site_endpoint(monkeypatch, result)
+
+    response = _site_read(module, result)
+
+    assert response["rows"] == result
+    assert frappe.permission_probe.evaluations == ["permissions-v1"]
+    assert frappe.permission_probe.current == "permissions-v2"
+    assert len(frappe.list_calls) == 1
+
+
+def test_site_endpoint_refuses_a_row_without_company_attribution(monkeypatch):
+    result = [{"name": "PROJ-0001"}]
+    frappe, module = _load_site_endpoint(monkeypatch, result)
+
+    with pytest.raises(frappe.PermissionError, match="outside the agency Company"):
+        _site_read(module, result)
+
+    assert len(frappe.list_calls) == 1
+
+
+def test_site_endpoint_refuses_a_foreign_company_row(monkeypatch):
+    result = [{"name": "PROJ-OTHER-1", "company": OTHER_COMPANY}]
+    frappe, module = _load_site_endpoint(monkeypatch, result)
+
+    with pytest.raises(frappe.PermissionError, match="outside the agency Company"):
+        _site_read(module, result)
+
+    assert len(frappe.list_calls) == 1
+
+
+def test_site_endpoint_refuses_when_frappe_field_level_permissions_hide_a_requested_field(monkeypatch):
+    result = [{"name": "PROJ-0001", "company": AGENCY}]
+    frappe, module = _load_site_endpoint(monkeypatch, result)
+
+    with pytest.raises(frappe.ValidationError, match="missing requested fields: project_name"):
+        module.complete_read(
+            doctype=PROJECT,
+            filters=[["company", "=", AGENCY]],
+            fields=["name", "company", "project_name"],
+            company=AGENCY,
+        )
+
+    assert len(frappe.list_calls) == 1
+
+
+def test_site_endpoint_keeps_the_site_company_filter_and_rejects_a_mismatched_binding(monkeypatch):
+    frappe, module = _load_site_endpoint(monkeypatch, [])
+
+    with pytest.raises(frappe.PermissionError, match="does not match"):
+        module.complete_read(
+            doctype=PROJECT,
+            filters=[["company", "=", OTHER_COMPANY]],
+            fields=["name", "company"],
+            company=OTHER_COMPANY,
+        )
+
+    assert frappe.list_calls == []
+
+
+def test_site_endpoint_rejects_unsupported_fields_and_filter_operators_before_list_query(monkeypatch):
+    frappe, module = _load_site_endpoint(monkeypatch, [])
+
+    with pytest.raises(frappe.ValidationError, match="does not exist"):
+        module.complete_read(
+            doctype=PROJECT,
+            filters=[["company", "=", AGENCY]],
+            fields=["name", "company", "not_a_field"],
+            company=AGENCY,
+        )
+    with pytest.raises(frappe.ValidationError, match="unsupported operator"):
+        module.complete_read(
+            doctype=PROJECT,
+            filters=[["company", "!=", AGENCY]],
+            fields=["name", "company"],
+            company=AGENCY,
+        )
+
+    assert frappe.list_calls == []
+
+
+def test_site_endpoint_refuses_malformed_list_results(monkeypatch):
+    for result in (None, {}, "not rows", [None], [{"company": AGENCY}]):
+        frappe, module = _load_site_endpoint(monkeypatch, result)
+        with pytest.raises(frappe.ValidationError):
+            _site_read(module, result)
+        assert len(frappe.list_calls) == 1
+        monkeypatch.undo()
+
+
 # -- one Site-side operation, never a multi-request count/page walk --------
 def test_a_complete_result_uses_exactly_one_named_site_operation():
     fake = FakeFrappeSite()
@@ -118,7 +351,7 @@ def test_a_complete_result_uses_exactly_one_named_site_operation():
     assert params == {}
     assert payload["filters"] == [["company", "=", AGENCY]]
     assert payload["fields"] == ["name", "company"]
-    assert payload["max_rows"] == AGENCY_LIST_MAX_ROWS
+    assert set(payload) == {"doctype", "filters", "fields", "company"}
     assert not any(path.endswith("/count") or path.startswith("/api/resource/") for path in fake.paths())
 
 
@@ -141,12 +374,12 @@ def test_a_missing_snapshot_attestation_is_refused():
                 "doctype": PROJECT,
                 "company": AGENCY,
                 "rows": rows("PROJ-0001"),
-                "snapshot": "unverified",
+                "read_consistency": "unverified",
             }
         },
     )
 
-    with pytest.raises(Exception, match="snapshot"):
+    with pytest.raises(Exception, match="one permission-aware list evaluation"):
         _client(fake).list_complete(PROJECT, [])
 
 
@@ -198,7 +431,7 @@ def test_the_site_answering_for_another_company_is_refused():
                 "doctype": PROJECT,
                 "company": AGENCY,
                 "rows": [{"name": "PROJ-0001", "company": OTHER_COMPANY}],
-                "snapshot": "mariadb-innodb-repeatable-read",
+                "read_consistency": "single-permission-aware-query",
             }
         },
     )
@@ -271,7 +504,7 @@ def test_a_site_response_without_a_row_list_is_refused():
             "message": {
                 "doctype": PROJECT,
                 "company": AGENCY,
-                "snapshot": "mariadb-innodb-repeatable-read",
+                "read_consistency": "single-permission-aware-query",
                 "rows": None,
             }
         },
@@ -298,24 +531,7 @@ def test_the_complete_reader_is_called_once_with_the_same_filters_and_fixed_limi
     assert [row["name"] for row in read(reader)] == ["PROJ-0001"]
     assert len(reader.calls) == 1
     assert reader.calls[0]["filters"] == [["company", "=", AGENCY]]
-    assert reader.calls[0]["max_rows"] == 500
-    assert reader.calls[0]["page_size"] == 100
-
-
-@pytest.mark.parametrize("page_size", [0, -1, 101, True, "100"])
-def test_invalid_page_sizes_are_refused_before_calling_the_site(page_size):
-    reader = StaticReader(rows("PROJ-0001"))
-    with pytest.raises(ResultIncomplete):
-        read_complete(
-            reader,
-            doctype=PROJECT,
-            filters=[["company", "=", AGENCY]],
-            fields=["name", "company"],
-            operation="list Project",
-            page_size=page_size,
-            max_rows=500,
-        )
-    assert reader.calls == []
+    assert set(reader.calls[0]) == {"doctype", "filters", "fields", "operation"}
 
 
 def test_an_ordinary_page_remains_a_separate_non_complete_read():
