@@ -506,7 +506,11 @@ def verify(
         live = _live_site(operator, config)
         checks = profile(config, operator)
     except SiteUnavailable as exc:
-        origin = "site" if live else ("test-double" if type(operator) is not HttpSiteOperator else "no-site")
+        origin = "site" if live else (
+            "no-site"
+            if type(operator) is HttpSiteOperator and operator._client is None
+            else "test-double"
+        )
         reason = str(exc)
         if origin == "test-double":
             reason = f"untrusted test-double response; no Site evidence is established: {reason}"
