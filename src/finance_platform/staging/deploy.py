@@ -24,7 +24,11 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
 
-from finance_platform.staging.config import StagingConfig, extension_api_method
+from finance_platform.staging.config import (
+    ASSIGNABLE_ROLES,
+    StagingConfig,
+    extension_api_method,
+)
 from finance_platform.staging.site import SiteFacts, SiteOperator, SiteUnavailable
 
 #: The one step a deployment applies. The app is provisioned by an operator, not by this kit; what is
@@ -229,6 +233,7 @@ def _capture_state(operator: SiteOperator, config: StagingConfig) -> dict[str, A
             "the Site did not return the exact integration-user state set, so a rollback could not restore it"
         )
     snapshot = {}
+    permission_names = set()
     for user, state in answer.items():
         if not isinstance(state, Mapping) or set(state) != {"roles", "company_permissions"}:
             raise SiteUnavailable(f"the Site returned malformed state for {user}")
@@ -240,6 +245,12 @@ def _capture_state(operator: SiteOperator, config: StagingConfig) -> dict[str, A
             or len(roles) != len(set(roles))
         ):
             raise SiteUnavailable(f"the Site returned malformed or duplicate roles for {user}")
+        unsupported = sorted(set(roles) - ASSIGNABLE_ROLES)
+        if unsupported:
+            raise SiteUnavailable(
+                f"{user} has baseline roles outside the restorable extension allowlist {unsupported}; "
+                "no deployment changes were applied"
+            )
         if not isinstance(permissions, list):
             raise SiteUnavailable(f"the Site returned no complete Company permission rows for {user}")
         for row in permissions:
@@ -248,10 +259,20 @@ def _capture_state(operator: SiteOperator, config: StagingConfig) -> dict[str, A
                 "applicable_for", "is_default", "hide_descendants",
             }:
                 raise SiteUnavailable(f"the Site returned an incomplete Company permission snapshot for {user}")
-            if row.get("user") != user or row.get("allow") != "Company" or not row.get("name"):
+            if (
+                row.get("user") != user
+                or row.get("allow") != "Company"
+                or not isinstance(row.get("name"), str)
+                or not row.get("name")
+                or not isinstance(row.get("for_value"), str)
+                or not row.get("for_value")
+            ):
                 raise SiteUnavailable(f"the Site returned a foreign or unidentified permission row for {user}")
+            if row["name"] in permission_names:
+                raise SiteUnavailable("the Site returned duplicate permission identities across integration users")
+            permission_names.add(row["name"])
             if any(
-                isinstance(row.get(field), bool) is False and row.get(field) not in (0, 1)
+                not (_flag_is(row.get(field), 0) or _flag_is(row.get(field), 1))
                 for field in ("apply_to_all_doctypes", "is_default", "hide_descendants")
             ):
                 raise SiteUnavailable(f"the Site returned invalid permission flags for {user}")
@@ -633,6 +654,7 @@ def _validate_journal(journal: Journal) -> None:
         "name", "user", "allow", "for_value", "apply_to_all_doctypes",
         "applicable_for", "is_default", "hide_descendants",
     }
+    all_permission_names = set()
     for user, state in journal.snapshot.items():
         if not isinstance(state, Mapping) or not isinstance(state.get("roles"), list):
             raise ValueError(f"the snapshot for {user} lacks a roles list")
@@ -640,9 +662,12 @@ def _validate_journal(journal: Journal) -> None:
         if not isinstance(permissions, list):
             raise ValueError(f"the snapshot for {user} lacks complete Company permission rows")
         roles = state["roles"]
-        if not all(isinstance(role, str) and role for role in roles) or len(roles) != len(set(roles)):
-            raise ValueError(f"the snapshot for {user} contains invalid or duplicate roles")
-        permission_names = set()
+        if (
+            not all(isinstance(role, str) and role for role in roles)
+            or len(roles) != len(set(roles))
+            or set(roles) - ASSIGNABLE_ROLES
+        ):
+            raise ValueError(f"the snapshot for {user} contains invalid, duplicate or unrestorable roles")
         for row in permissions:
             if (
                 not isinstance(row, Mapping)
@@ -651,14 +676,15 @@ def _validate_journal(journal: Journal) -> None:
                 or row.get("allow") != "Company"
                 or not isinstance(row.get("name"), str)
                 or not row.get("name")
+                or not isinstance(row.get("for_value"), str)
                 or not row.get("for_value")
             ):
                 raise ValueError(f"the snapshot for {user} contains an incomplete permission record")
-            if row["name"] in permission_names:
+            if row["name"] in all_permission_names:
                 raise ValueError(f"the snapshot for {user} contains duplicate permission identities")
-            permission_names.add(row["name"])
+            all_permission_names.add(row["name"])
             if any(
-                isinstance(row.get(field), bool) is False and row.get(field) not in (0, 1)
+                not (_flag_is(row.get(field), 0) or _flag_is(row.get(field), 1))
                 for field in ("apply_to_all_doctypes", "is_default", "hide_descendants")
             ):
                 raise ValueError(f"the snapshot for {user} contains invalid permission flags")
