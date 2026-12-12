@@ -171,6 +171,10 @@ def _expected_permissions(entry):
     ]
 
 
+def _flag_is(value, expected):
+    return isinstance(value, (int, bool)) and value in (0, 1) and value == expected
+
+
 def _permission_issues(expected, actual):
     expected_values = [row["for_value"] for row in expected]
     actual_values = [str(row.get("for_value") or "") for row in actual]
@@ -182,13 +186,13 @@ def _permission_issues(expected, actual):
         value = str(row.get("for_value") or "")
         if value not in set(expected_values):
             continue
-        if int(row.get("apply_to_all_doctypes") or 0) != 1:
+        if not _flag_is(row.get("apply_to_all_doctypes"), 1):
             invalid.append(f"{value}: not global")
         if row.get("applicable_for") not in (None, ""):
             invalid.append(f"{value}: scoped to {row.get('applicable_for')}")
-        if int(row.get("is_default") or 0) != 0:
+        if not _flag_is(row.get("is_default"), 0):
             invalid.append(f"{value}: marked default")
-        if int(row.get("hide_descendants") or 0) != 1:
+        if not _flag_is(row.get("hide_descendants"), 1):
             invalid.append(f"{value}: descendants are not hidden")
     ok = not (missing or unexpected or duplicates or invalid) and len(actual) == len(expected)
     return {
