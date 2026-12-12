@@ -575,7 +575,7 @@ def test_a_step_is_journalled_before_it_is_sent_and_confirmed_after(tmp_path):
     fake = FakeSite(state={})
     journal = deploy_module.deploy(config(), operator=fake, journal_path=tmp_path / "journal.json")
     assert journal.entries[0].state == deploy_module.CONFIRMED
-    assert journal.entries[0].verified_by == "user_state"
+    assert journal.entries[0].verified_by == "user_state + isolation read-back"
     assert fake.state["finplat-agency@staging.example.test"]["companies"] == [
         "Acme Trading LLC",
         "Beta Logistics LLC",
@@ -628,6 +628,37 @@ def test_rollback_restores_the_captured_state(tmp_path):
     assert fake.state["finplat-agency@staging.example.test"] == {
         "roles": [], "company_permissions": [], "companies": []
     }
+
+
+
+def test_rollback_round_trips_every_company_permission_attribute(tmp_path):
+    user = "finplat-agency@staging.example.test"
+    permission = {
+        "name": "UP-legacy-identity",
+        "user": user,
+        "allow": "Company",
+        "for_value": "Acme Trading LLC",
+        "apply_to_all_doctypes": 0,
+        "applicable_for": "Sales Invoice",
+        "is_default": 1,
+        "hide_descendants": 0,
+    }
+    fake = FakeSite(
+        state={
+            user: {"roles": ["Accounts User"], "company_permissions": [permission]},
+            "finplat-customer@staging.example.test": {"roles": [], "companies": []},
+        }
+    )
+    journal = deploy_module.deploy(config(), operator=fake)
+    captured = journal.snapshot[user]["company_permissions"]
+    assert captured == [permission]
+    deploy_module.rollback(journal, operator=fake)
+    assert fake._user_state(user) == {
+        "roles": ["Accounts User"],
+        "company_permissions": [permission],
+    }
+
+
 
 
 def test_rollback_dry_run_sends_nothing():
@@ -811,7 +842,7 @@ def test_the_extension_refuses_to_assign_a_privileged_role():
 
 def test_the_extension_protects_administrative_accounts():
     source = (EXTENSION / "api.py").read_text(encoding="utf-8")
-    assert 'PROTECTED_USERS = frozenset({"Administrator", "Guest"})' in source
+    assert 'PROTECTED_USERS = frozenset({"Administrator", "Guest", "frappe"})' in source
 
 
 def test_the_extension_is_a_complete_app_package():
@@ -1023,6 +1054,75 @@ def test_c12_blocks_when_pagination_omits_reported_rows(tmp_path):
         "C12", posting_config(tmp_path), operator=gl_site(count_offset=1)
     )
     assert result.status == verify_module.BLOCKED
+
+ 
+
+def test_c12_rejects_company_permissions_scoped_to_one_doctype():
+    from finance_platform.staging.verify import _permission_contract
+
+    user = "finplat-agency@staging.example.test"
+    rows = [{
+        "name": "UP-1",
+        "user": user,
+        "allow": "Company",
+        "for_value": "Acme Trading LLC",
+        "apply_to_all_doctypes": 0,
+        "applicable_for": "Sales Invoice",
+        "is_default": 0,
+        "hide_descendants": 1,
+    }]
+    ok, detail = _permission_contract(user, {"Acme Trading LLC"}, rows)
+    assert not ok
+    assert "not global" in detail
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"is_default": 1},
+        {"hide_descendants": 0},
+        {"apply_to_all_doctypes": 0, "applicable_for": "Journal Entry"},
+    ],
+)
+def test_c12_rejects_behaviorally_incorrect_company_permissions(changes):
+    from finance_platform.staging.verify import _permission_contract
+
+    user = "finplat-agency@staging.example.test"
+    row = {
+        "name": "UP-1",
+        "user": user,
+        "allow": "Company",
+        "for_value": "Acme Trading LLC",
+        "apply_to_all_doctypes": 1,
+        "applicable_for": None,
+        "is_default": 0,
+        "hide_descendants": 1,
+    }
+    row.update(changes)
+    ok, detail = _permission_contract(user, {"Acme Trading LLC"}, [row])
+    assert not ok
+    assert detail
+
+
+def test_c12_rejects_duplicate_company_permission_rows():
+    from finance_platform.staging.verify import _permission_contract
+
+    user = "finplat-agency@staging.example.test"
+    row = {
+        "name": "UP-1",
+        "user": user,
+        "allow": "Company",
+        "for_value": "Acme Trading LLC",
+        "apply_to_all_doctypes": 1,
+        "applicable_for": None,
+        "is_default": 0,
+        "hide_descendants": 1,
+    }
+    duplicate = dict(row, name="UP-2")
+    ok, detail = _permission_contract(user, {"Acme Trading LLC"}, [row, duplicate])
+    assert not ok
+    assert "duplicates" in detail
+
 
 
 def test_c12_detects_a_count_change_during_pagination(tmp_path):
