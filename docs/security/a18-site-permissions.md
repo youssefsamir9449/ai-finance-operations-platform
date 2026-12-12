@@ -78,9 +78,13 @@ lock is still held. There is no name-only permission check before lock, no ordin
 manual commit in the endpoint. An exception leaves Frappe's POST request lifecycle to roll the
 transaction back.
 
-The endpoint refuses non-MariaDB storage and any table engine other than InnoDB. Frappe 15's REST v2
-update implementation also uses `frappe.get_doc(..., for_update=True)`; this is the supported locking
-load mechanism, not an assumption that a separate raw lock protects a later ordinary document read.
+The endpoint refuses non-MariaDB storage and any table engine other than InnoDB. It also
+checks that the active session has autocommit disabled and that MariaDB reports an active transaction
+before acquiring the document. This matters because an InnoDB `FOR UPDATE` lock is transaction-scoped;
+under autocommit it could be released at statement end, before the POST request finishes. Frappe 15's
+REST v2 update implementation also uses `frappe.get_doc(..., for_update=True)`; this is the supported
+locking load mechanism, not an assumption that a separate raw lock protects a later ordinary document
+read.
 
 ## Snapshot-consistent complete agency reads
 
@@ -160,6 +164,7 @@ a screenshot of a settings page is not evidence.
 | A write-permission refusal exercised against the locked document by the actual Site user | document-level permissions are applied to the same locked document instance |
 | A failed post-save Company verification with the request transaction rolled back | no partial or invalid update is committed |
 | A non-InnoDB DocType table refused by the conditional update | its row lock is not assumed to exist |
+| A conditional update refused when autocommit is enabled or no request transaction is active | the row lock remains held until the POST request commits/rolls back |
 | A submit attempt refused by the Site | the credential has no submit path anywhere |
 | The network policy, shown from outside the allowlist | the API is not public |
 | A rotation performed end to end | the credential can be replaced without an outage or a code change |
