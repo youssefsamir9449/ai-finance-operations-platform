@@ -50,8 +50,11 @@ Configuration loading rejects stale or incomplete method lists. Preflight uses o
 read-only; the deployment path alone invokes `apply_permissions` and `restore_state`. Contract tests
 compare every extension function signature against that shared declaration.
 
-The extension's assignable role ceiling is `ASSIGNABLE_ROLES`. Roles outside it, including
-`System Manager` and `Administrator`, are refused.
+The extension's assignable role ceiling is `ASSIGNABLE_ROLES`, shared with the staging
+configuration and contract-tested for exact equality. Roles outside it, including `System Manager` and
+`Administrator`, are refused. Before any mutation, the extension also checks every target's current role
+set and refuses the whole operation when a baseline contains an unassignable role, so deployment never
+captures a role snapshot that this same restricted endpoint cannot later restore.
 
 ## Exact method contract
 
