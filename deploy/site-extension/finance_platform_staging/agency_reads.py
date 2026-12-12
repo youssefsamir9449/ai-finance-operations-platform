@@ -243,7 +243,7 @@ def complete_read(doctype=None, filters=None, fields=None, company=None):
 
     # Keep the existing Site-side database and Company prerequisites. They do not snapshot Redis or
     # arbitrary permission-hook state; the single get_list() call below ensures those conditions are
-    # evaluated once for this result rather than once per OFFSET page.
+    # evaluated once for this result rather than once across multiple pages.
     _require_database_prerequisites(doctype)
     meta = frappe.get_meta(doctype)
     validated_fields = _validated_fields(doctype, fields, meta)
