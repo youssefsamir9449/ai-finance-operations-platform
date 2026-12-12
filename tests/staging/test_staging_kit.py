@@ -1478,3 +1478,28 @@ def test_a_gate_never_closes_on_a_fixture_the_kit_cannot_verify():
     result = verify_module.verify("C10", config(), operator=gl_site())
     assert result.status == verify_module.BLOCKED
     assert "cannot be taken" in result.reason
+
+
+def test_evidence_rejects_a_test_double_result_relabelled_as_offline():
+    from finance_platform.staging import evidence as evidence_module
+
+    result = verify_module.verify(
+        "A18", config(), operator=FakeSite(state=converged_state())
+    )
+    assert result.status == verify_module.BLOCKED
+    assert result.origin == "test-double"
+    with pytest.raises(ValueError, match="contradicts evidence source"):
+        evidence_module.build(config(), (result,), operator=None)
+
+
+def test_evidence_rejects_an_offline_result_paired_with_a_test_double():
+    from finance_platform.staging import evidence as evidence_module
+
+    result = verify_module.verify("A18", config(), operator=None)
+    assert result.status == verify_module.BLOCKED
+    assert result.origin == "no-site"
+    with pytest.raises(ValueError, match="contradicts evidence source"):
+        evidence_module.build(
+            config(), (result,), operator=FakeSite(state=converged_state())
+        )
+
