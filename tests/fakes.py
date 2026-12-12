@@ -140,6 +140,7 @@ class FakeErpNextSite:
     precision_requests: list[dict[str, str]] = field(default_factory=list)
     #: The complete-match Site extension is optional and disabled/failing modes are explicit.
     match_lookup_enabled: bool = True
+    match_lookup_disabled: bool = False
     match_lookup_status: int = 200
     match_lookup_response: dict[str, Any] | None = None
     match_lookup_page_cap: int | None = None
@@ -176,6 +177,8 @@ class FakeErpNextSite:
             self.match_requests.append(params)
             if not self.match_lookup_enabled:
                 return httpx.Response(404, json={"exc_type": "NotFound"})
+            if self.match_lookup_disabled:
+                return httpx.Response(403, json={"exc_type": "PermissionError", "exception": "capability disabled"})
             if self.match_lookup_status != 200:
                 return httpx.Response(
                     self.match_lookup_status,
