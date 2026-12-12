@@ -44,7 +44,12 @@ jobs:
             tests/security/test_crm_write_policy.py \
             tests/contracts/test_agency_company_boundary.py \
             tests/contracts/test_agency_erpnext.py \
-            tests/contracts/test_frappe_crm_adapter.py
+            tests/contracts/test_frappe_crm_adapter.py \
+            tests/unit/test_idempotency.py \
+            tests/unit/test_idempotency_cas.py \
+            tests/unit/test_idempotency_recovery.py \
+            tests/unit/test_readiness.py \
+            tests/integration/test_readiness_fail_closed.py
       - name: Complete test suite
         run: python -m pytest -o addopts='' -q
 
