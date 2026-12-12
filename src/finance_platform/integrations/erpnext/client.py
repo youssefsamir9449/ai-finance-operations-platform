@@ -704,7 +704,7 @@ class ErpNextClient(FrappeClient):
         message = body.get("message")
         required = {
             "contract", "authorized", "company", "identity", "complete",
-            "overflow", "match_count", "matches",
+            "overflow", "match_count", "match_count_lower_bound", "matches",
         }
         if not isinstance(message, Mapping) or set(message) != required:
             raise ErpRequestRefused(operation, "the complete-match response has an unsupported or malformed envelope")
@@ -721,26 +721,29 @@ class ErpNextClient(FrappeClient):
             raise ErpRequestRefused(operation, "the complete-match response is bound to a different invoice identity")
 
         count = message.get("match_count")
+        lower_bound = message.get("match_count_lower_bound")
         matches = message.get("matches")
         overflow = message.get("overflow")
         complete = message.get("complete")
         if (
-            type(count) is not int
-            or count < 0
-            or not isinstance(matches, list)
+            not isinstance(matches, list)
             or len(matches) > PURCHASE_INVOICE_MATCH_MAX_ROWS
             or type(overflow) is not bool
             or type(complete) is not bool
-            or overflow is not (count > PURCHASE_INVOICE_MATCH_MAX_ROWS)
         ):
-            raise ErpRequestRefused(operation, "the complete-match result has inconsistent count or overflow evidence")
+            raise ErpRequestRefused(operation, "the complete-match result has malformed count or overflow evidence")
         if overflow:
-            if complete:
-                raise ErpRequestRefused(operation, "the Site marked an overflowed result complete")
+            if complete or count is not None or lower_bound != PURCHASE_INVOICE_MATCH_MAX_ROWS + 1:
+                raise ErpRequestRefused(operation, "the Site's overflow result has inconsistent lower-bound evidence")
             raise ErpRequestRefused(
                 operation, f"the complete-match result overflowed the {PURCHASE_INVOICE_MATCH_MAX_ROWS}-row bound"
             )
-        if not complete or count != len(matches):
+        if (
+            not complete
+            or type(count) is not int
+            or count != len(matches)
+            or lower_bound is not None
+        ):
             raise ErpRequestRefused(operation, "the Site did not prove that the matching result is complete")
 
         validated: list[Mapping[str, Any]] = []
@@ -898,6 +901,10 @@ class ErpNextClient(FrappeClient):
             "read uncommitted", "read committed", "repeatable read", "serializable"
         }:
             raise ErpRequestRefused(operation, "the Site did not report a recognized transaction isolation level")
+        if database == "postgres" and isolation.strip().replace("-", " ").lower() != "read committed":
+            raise ErpRequestRefused(
+                operation, "PostgreSQL identity recovery requires READ COMMITTED transaction isolation"
+            )
 
         if message.get("doctype_installed") is not True:
             raise ErpRequestRefused(operation, "the reservation DocType is not installed")
