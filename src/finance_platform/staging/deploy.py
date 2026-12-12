@@ -544,13 +544,15 @@ def _verify_step(
                 if _payload(report).get("ok") is not True:
                     problems.append(f"{configured.name}: the Site isolation result is not successful")
 
-        if isinstance(mutation_answer, Mapping) and isinstance(_payload(mutation_answer).get("state"), Mapping):
-            if mutation_answer["state"].get(configured.name) != actual:
+        if isinstance(mutation_answer, Mapping) and isinstance(
+            _payload(mutation_answer).get("state"), Mapping
+        ):
+            if _payload(_payload(mutation_answer)["state"]).get(configured.name) != actual:
                 problems.append(f"{configured.name}: apply response and read-back state disagree")
 
-    if isolation["isolated"] is not all(
-        isinstance(_payload(isolation)["per_user"].get(name), Mapping)
-        and isolation["per_user"][name].get("ok") is True
+    if _payload(isolation)["isolated"] is not all(
+        isinstance(_payload(_payload(isolation)["per_user"]).get(name), Mapping)
+        and _payload(_payload(_payload(isolation)["per_user"])[name]).get("ok") is True
         for name in expected_names
     ):
         problems.append("the Site isolation summary contradicts per-user results")
@@ -571,17 +573,18 @@ def _permission_changes(
         "applicable_for", "is_default", "hide_descendants",
     }
     seen_permission_names: set[str] = set()
-    for user, state in after.items():
+    for user, raw_state in _payload(after).items():
         if (
-            not isinstance(state, Mapping)
-            or set(_payload(state)) != {"roles", "company_permissions"}
-            or not isinstance(_payload(state).get("roles"), list)
-            or not all(isinstance(role, str) and role for role in state["roles"])
-            or len(_payload(state)["roles"]) != len(set(_payload(state)["roles"]))
-            or not isinstance(_payload(state).get("company_permissions"), list)
+            not isinstance(raw_state, Mapping)
+            or set(_payload(raw_state)) != {"roles", "company_permissions"}
+            or not isinstance(_payload(raw_state).get("roles"), list)
+            or not all(isinstance(role, str) and role for role in _rows(_payload(raw_state)["roles"]))
+            or len(_payload(raw_state)["roles"]) != len(set(_rows(_payload(raw_state)["roles"])))
+            or not isinstance(_payload(raw_state).get("company_permissions"), list)
         ):
             return {}
-        for row in state["company_permissions"]:
+        state = cast("Mapping[str, Any]", raw_state)
+        for row in _rows(state["company_permissions"]):
             if (
                 not isinstance(row, Mapping)
                 or set(_payload(row)) != permission_fields
@@ -604,18 +607,18 @@ def _permission_changes(
     for user in sorted(before):
         old_state = before[user]
         new_state = after[user]
-        old_roles = sorted(str(role) for role in old_state.get("roles") or [])
-        new_roles = sorted(str(role) for role in new_state.get("roles") or [])
+        old_roles = sorted(str(role) for role in _rows(old_state.get("roles") or []))
+        new_roles = sorted(str(role) for role in _rows(new_state.get("roles") or []))
         old_permissions = old_state.get("company_permissions")
         new_permissions = new_state.get("company_permissions")
         old_rows = {
-            str(_payload(row)["name"]): dict(row)
-            for row in old_permissions
+            str(_payload(row)["name"]): dict(cast("Mapping[str, Any]", row))
+            for row in _rows(old_permissions)
             if isinstance(row, Mapping) and _payload(row).get("name")
         }
         new_rows = {
-            str(_payload(row)["name"]): dict(row)
-            for row in new_permissions
+            str(_payload(row)["name"]): dict(cast("Mapping[str, Any]", row))
+            for row in _rows(new_permissions)
             if isinstance(row, Mapping) and _payload(row).get("name")
         }
         created = [new_rows[name] for name in sorted(set(new_rows) - set(old_rows))]
