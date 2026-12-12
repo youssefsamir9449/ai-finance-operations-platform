@@ -157,8 +157,9 @@ class FakeDocument:
             name = self._data.get("reservation_key")
             if name in db.table(self.doctype):
                 raise self._frappe.DuplicateEntryError(self.doctype, name, "duplicate primary key")
-            db.table(self.doctype)[name] = dict(self._data)
             self.name = name
+            self._data["name"] = name
+            db.table(self.doctype)[name] = dict(self._data)
             return self
         db.table(self.doctype)[self.name or "row"] = dict(self._data)
         return self
