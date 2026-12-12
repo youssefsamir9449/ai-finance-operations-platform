@@ -41,7 +41,10 @@ is not automatically allowed to administer arbitrary ordinary users. Requests ca
 allowlist; unknown targets and protected identities (`Administrator`, `Guest`, and `frappe`) are
 refused.
 
-All administrative read and mutation methods require the Site-side deployment authority. The
+Every administrative read and mutation method calls Frappe 15's `validate_desk_user()` and then
+requires the Site-side deployment authority. The configured principal must be an enabled Desk/System
+User. It does not need the generic `System Manager` role because the extension's narrowly scoped write
+path is guarded by the independent deployment-principal and integration-target lists. The
 `version` method is the sole exception and is readable only by an authenticated non-Guest caller, so
 preflight can discover the installed package before administrative authority is exercised.
 
