@@ -72,11 +72,10 @@ class DeploymentAuthority:
 
 @dataclass(frozen=True)
 class PostingUnderTest:
-    """The one posted voucher C11 and C12 are verified against, and the snapshot it was approved from.
+    """The exact Site voucher whose Company, status and GL set C12 inspects.
 
-    C11 asks whether the ledger matches the effect the approval implies, so both halves are needed: the
-    voucher on the Site, and the approved snapshot the platform posted it from. Without both, the check
-    cannot be taken, and the kit says so instead of inventing one.
+    C11 remains blocked until an authoritative durable approval record can be read and bound to the
+    voucher and posting operation. A local filesystem JSON path is not part of this contract.
     """
 
     company: str
