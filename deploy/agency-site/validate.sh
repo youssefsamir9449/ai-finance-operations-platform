@@ -132,7 +132,7 @@ if actual != expected:
 print("PASS CRM DocTypes, Python imports, registered hooks, /crm route and ERPNext CRM Settings")
 PY
 
-HTTP_STATUS="$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' --max-time 15 "${AGENCY_BASE_URL%/}/crm")"
+HTTP_STATUS="$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' --max-time 15 --header "Host: $AGENCY_SITE" "${AGENCY_BASE_URL%/}/crm")"
 case "$HTTP_STATUS" in
   200|301|302|303|307|308)
     printf 'PASS HTTP CRM route: %s (%s)\n' "$AGENCY_BASE_URL/crm" "$HTTP_STATUS"
