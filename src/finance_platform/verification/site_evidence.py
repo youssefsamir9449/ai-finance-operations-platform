@@ -146,9 +146,10 @@ def bundle_from_mapping(raw: Any) -> EvidenceBundle:
     origin = _text(raw, "origin")
     if origin not in ORIGINS:
         raise EvidenceError(f"origin must be one of {ORIGINS}, not {origin!r}")
-    entries = raw.get("gl_entries")
-    if not isinstance(entries, list) or not entries:
+    entries_raw: Any = raw.get("gl_entries")
+    if not isinstance(entries_raw, list) or not entries_raw:
         raise EvidenceError("the bundle carries no GL entries, so nothing can be verified")
+    entries: list[Any] = cast(list[Any], entries_raw)
     typed_entries: list[Mapping[str, Any]] = []
     for index, row in enumerate(entries):
         if not isinstance(row, Mapping):
