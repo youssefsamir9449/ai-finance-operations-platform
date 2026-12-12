@@ -613,6 +613,8 @@ def test_real_apply_and_restore_round_trip_complete_frappe_permission_state(
     users_json = json.dumps(INTEGRATION_USERS)
     original = _validate_live_baseline(site, users_json)
     expected_names = {entry["user"] for entry in INTEGRATION_USERS}
+    non_company_original = _non_company_rows(site, users_json, expected_names)
+    known_test_states = [copy.deepcopy(original)]
 
     mutation_started = False
     try:
@@ -621,16 +623,10 @@ def test_real_apply_and_restore_round_trip_complete_frappe_permission_state(
             extension_api_method(EXTENSION, "apply_permissions"),
             params={"users": users_json},
         )
-        assert isinstance(applied, dict) and set(applied) == {"applied", "state"}
-        assert applied["applied"] == [entry["user"] for entry in INTEGRATION_USERS]
-
-        # Use a separate authenticated request as the exact compare-and-swap precondition.
-        expected_current = site.call(
-            extension_api_method(EXTENSION, "user_state"),
-            params={"users": users_json},
+        expected_current = _record_confirmed_apply_state(
+            site, users_json, applied, expected_names,
+            non_company_original, known_test_states,
         )
-        assert isinstance(expected_current, dict) and set(expected_current) == expected_names
-        assert applied["state"] == expected_current
         if expected_current == original:
             no_op = site.call(
                 extension_api_method(EXTENSION, "restore_state"),
@@ -639,11 +635,10 @@ def test_real_apply_and_restore_round_trip_complete_frappe_permission_state(
                     "expected_current": json.dumps(expected_current, sort_keys=True),
                 },
             )
-            assert no_op == {"restored": original}
-            assert site.call(
-                extension_api_method(EXTENSION, "user_state"),
-                params={"users": users_json},
-            ) == original
+            _record_confirmed_restore_state(
+                site, users_json, no_op, original, expected_names,
+                non_company_original, known_test_states,
+            )
             return
 
         isolation = site.call(
@@ -666,15 +661,21 @@ def test_real_apply_and_restore_round_trip_complete_frappe_permission_state(
                     "expected_current": json.dumps(stale_expected, sort_keys=True),
                 },
             )
-        after_conflict = site.call(
-            extension_api_method(EXTENSION, "user_state"),
-            params={"users": users_json},
+        after_conflict = deploy_module._validate_user_state_map(
+            site.call(
+                extension_api_method(EXTENSION, "user_state"),
+                params={"users": users_json},
+            ),
+            expected_names,
+            label="independent post-conflict read-back",
         )
         assert after_conflict == expected_current
+        assert _non_company_rows(site, users_json, expected_names) == non_company_original
     finally:
         if mutation_started:
-            _restore_original_from_actual_state(site, users_json, original)
-
+            _restore_original_from_known_test_states(
+                site, users_json, original, known_test_states, non_company_original
+            )
 
 @needs_site
 def test_live_mariadb_runtime_reports_the_facts_used_by_restore_state(
