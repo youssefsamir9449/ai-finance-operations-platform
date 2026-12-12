@@ -216,7 +216,7 @@ def test_collect_evidence_records_the_origin_and_writes_on_failure(
     summaries = list(out_dir.rglob("summary.md"))
     assert summaries, "no summary was written"
     summary = summaries[0].read_text()
-    assert "Origin: site" in summary
+    assert "Origin: test-double" in summary
     assert "## Prerequisites" in summary
 
 
