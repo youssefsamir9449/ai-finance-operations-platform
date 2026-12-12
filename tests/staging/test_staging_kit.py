@@ -1574,6 +1574,163 @@ def _cas_fixture_states():
     return original, expected_current
 
 
+def test_site_restore_compare_and_swap_restores_exact_snapshot_when_current_matches(monkeypatch):
+    original, expected_current = _cas_fixture_states()
+    api, state, events = _load_site_extension_api(monkeypatch, expected_current)
+
+    result = api.restore_state(
+        state=json.dumps(original),
+        expected_current=json.dumps(expected_current),
+    )
+
+    assert result == {"restored": original}
+    assert state == original
+    first_mutation = min(
+        index for index, event in enumerate(events)
+        if event[0] in {"user.save", "permission.delete", "permission.insert"}
+    )
+    assert all(event[0] == "sql" for event in events[:first_mutation])
+    assert events[first_mutation][0] in {"user.save", "permission.delete", "permission.insert"}
+
+
+@pytest.mark.parametrize(
+    "drift",
+    ["role", "permission_attribute", "permission_added", "permission_removed", "permission_identity"],
+)
+def test_site_restore_compare_and_swap_refuses_drift_before_any_mutation(monkeypatch, drift):
+    original, expected_current = _cas_fixture_states()
+    api, state, events = _load_site_extension_api(monkeypatch, expected_current)
+    agency = "finplat-agency@staging.example.test"
+    rows = state[agency]["company_permissions"]
+
+    if drift == "role":
+        state[agency]["roles"].append("Accounts Manager")
+    elif drift == "permission_attribute":
+        rows[0]["hide_descendants"] = 0
+    elif drift == "permission_added":
+        rows.append({
+            **rows[0],
+            "name": "UP-UNEXPECTED",
+            "for_value": "Acme Trading LLC",
+        })
+        rows.sort(key=lambda row: row["name"])
+    elif drift == "permission_removed":
+        rows.pop()
+    elif drift == "permission_identity":
+        rows[0]["name"] = "UP-RENAMED"
+
+    before = json.loads(json.dumps(state))
+    with pytest.raises(api.RollbackConflictError, match="rollback conflict"):
+        api.restore_state(
+            state=json.dumps(original),
+            expected_current=json.dumps(expected_current),
+        )
+
+    assert state == before
+    assert not [
+        event for event in events
+        if event[0] in {"user.save", "permission.delete", "permission.insert"}
+    ]
+
+
+def test_site_restore_conflict_for_one_user_prevents_all_target_mutations(monkeypatch):
+    original, expected_current = _cas_fixture_states()
+    api, state, events = _load_site_extension_api(monkeypatch, expected_current)
+    customer = "finplat-customer@staging.example.test"
+    state[customer]["roles"].append("Accounts Manager")
+    before = json.loads(json.dumps(state))
+
+    with pytest.raises(api.RollbackConflictError, match=customer):
+        api.restore_state(
+            state=json.dumps(original),
+            expected_current=json.dumps(expected_current),
+        )
+
+    assert state == before
+    assert not [
+        event for event in events
+        if event[0] in {"user.save", "permission.delete", "permission.insert"}
+    ]
+
+
+@pytest.mark.parametrize("bad_part", ["expected_current", "snapshot"])
+def test_site_restore_rejects_malformed_state_before_locking_or_mutation(monkeypatch, bad_part):
+    original, expected_current = _cas_fixture_states()
+    api, state, events = _load_site_extension_api(monkeypatch, expected_current)
+    payload = json.loads(json.dumps(original if bad_part == "snapshot" else expected_current))
+    user = "finplat-agency@staging.example.test"
+    payload[user] = {"roles": ["Sales User"]}
+
+    with pytest.raises(api.frappe.ValidationError):
+        api.restore_state(
+            state=json.dumps(payload if bad_part == "snapshot" else original),
+            expected_current=json.dumps(payload if bad_part == "expected_current" else expected_current),
+        )
+
+    assert not [event for event in events if event[0] == "sql"]
+    assert not [
+        event for event in events
+        if event[0] in {"user.save", "permission.delete", "permission.insert"}
+    ]
+    assert state == expected_current
+
+
+def test_site_restore_is_a_no_op_when_original_state_is_already_present(monkeypatch):
+    original, _ = _cas_fixture_states()
+    api, state, events = _load_site_extension_api(monkeypatch, original)
+
+    result = api.restore_state(
+        state=json.dumps(original),
+        expected_current=json.dumps(original),
+    )
+
+    assert result == {"restored": original}
+    assert state == original
+    assert not [
+        event for event in events
+        if event[0] in {"user.save", "permission.delete", "permission.insert"}
+    ]
+
+
+def test_site_restore_uses_postgres_table_locks_and_requires_read_committed(monkeypatch):
+    original, expected_current = _cas_fixture_states()
+    api, state, events = _load_site_extension_api(
+        monkeypatch, expected_current, db_type="postgres", isolation="read committed"
+    )
+
+    result = api.restore_state(
+        state=json.dumps(original),
+        expected_current=json.dumps(expected_current),
+    )
+
+    assert result == {"restored": original}
+    lock_queries = [event[1] for event in events if event[0] == "sql" and event[1].startswith("LOCK TABLE")]
+    assert lock_queries == [
+        'LOCK TABLE "tabUser" IN SHARE ROW EXCLUSIVE MODE',
+        'LOCK TABLE "tabHas Role" IN SHARE ROW EXCLUSIVE MODE',
+        'LOCK TABLE "tabUser Permission" IN SHARE ROW EXCLUSIVE MODE',
+    ]
+
+
+def test_site_restore_refuses_postgres_repeatable_read_before_mutation(monkeypatch):
+    original, expected_current = _cas_fixture_states()
+    api, state, events = _load_site_extension_api(
+        monkeypatch, expected_current, db_type="postgres", isolation="repeatable read"
+    )
+
+    with pytest.raises(api.frappe.ValidationError, match="requires PostgreSQL READ COMMITTED"):
+        api.restore_state(
+            state=json.dumps(original),
+            expected_current=json.dumps(expected_current),
+        )
+
+    assert state == expected_current
+    assert not [
+        event for event in events
+        if event[0] in {"user.save", "permission.delete", "permission.insert"}
+    ]
+
+
 def test_extension_refuses_unrestorable_baseline_roles_before_any_mutation(monkeypatch):
     import importlib
     import sys
