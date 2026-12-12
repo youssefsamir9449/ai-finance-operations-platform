@@ -1492,7 +1492,10 @@ def _load_site_extension_api(monkeypatch, initial_state, *, db_type="mariadb", i
                     return [
                         {"name": row["name"], "user": user, "allow": row["allow"]}
                         for user, user_state in state.items()
-                        for row in user_state["company_permissions"]
+                        for row in (
+                            list(user_state["company_permissions"])
+                            + list(user_state.get("other_permissions", []))
+                        )
                         if row["name"] in names
                     ]
                 users = set(values)
@@ -1733,6 +1736,35 @@ def test_site_restore_rejects_malformed_state_before_locking_or_mutation(monkeyp
         if event[0] in {"user.save", "permission.delete", "permission.insert"}
     ]
     assert state == expected_current
+
+
+def test_site_restore_leaves_non_company_user_permissions_untouched(monkeypatch):
+    original, expected_current = _cas_fixture_states()
+    api, state, events = _load_site_extension_api(monkeypatch, expected_current)
+    user = "finplat-agency@staging.example.test"
+    unrelated = {
+        "name": "UP-UNRELATED-TERRITORY",
+        "user": user,
+        "allow": "Territory",
+        "for_value": "North",
+        "apply_to_all_doctypes": 1,
+        "applicable_for": None,
+        "is_default": 0,
+        "hide_descendants": 1,
+    }
+    state[user]["other_permissions"] = [dict(unrelated)]
+
+    result = api.restore_state(
+        state=json.dumps(original),
+        expected_current=json.dumps(expected_current),
+    )
+
+    assert result == {"restored": original}
+    assert state[user]["other_permissions"] == [unrelated]
+    assert not any(
+        event[0] == "permission.delete" and event[2] == unrelated["name"]
+        for event in events
+    )
 
 
 def test_site_restore_is_a_no_op_when_original_state_is_already_present(monkeypatch):
