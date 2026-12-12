@@ -313,7 +313,7 @@ def user_state(users=None):
     }
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def apply_permissions(users=None):
     _require_authority()
     entries = _integration_users(users)
@@ -352,7 +352,7 @@ def apply_permissions(users=None):
     return {"applied": applied, "state": state}
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def restore_state(state=None):
     """Restore exact Company User Permission identities and access-relevant attributes."""
     _require_authority()
