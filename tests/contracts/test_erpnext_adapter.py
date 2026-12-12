@@ -643,11 +643,12 @@ def test_ensure_draft_refuses_candidate_when_fresh_document_read_does_not_prove_
 def _match_message(*, company="Acme Trading LLC", bill_no="INV-1", supplier="SUP-1", matches=None, **overrides):
     rows = [] if matches is None else matches
     message = {
-        "contract": "finance-platform.purchase-invoice-match.v1",
+        "contract": "finance-platform.purchase-invoice-match.v2",
         "authorized": True,
         "company": company,
         "identity": {"bill_no": bill_no, "supplier": supplier},
         "complete": True,
+        "overflow": False,
         "match_count": len(rows),
         "matches": rows,
     }
@@ -694,14 +695,14 @@ def test_missing_unauthorized_or_unavailable_complete_match_capability_never_cre
         (_match_message(complete=False), "complete"),
         (
             {"message": {
-                "contract": "finance-platform.purchase-invoice-match.v1",
+                "contract": "finance-platform.purchase-invoice-match.v2",
                 "authorized": True, "company": "Acme Trading LLC",
                 "identity": {"bill_no": "INV-1", "supplier": "SUP-1"},
                 "match_count": 0, "matches": [],
             }},
             "malformed envelope",
         ),
-        (_match_message(contract="finance-platform.purchase-invoice-match.v2"), "contract"),
+        (_match_message(contract="finance-platform.purchase-invoice-match.v3"), "contract"),
         (_match_message(authorized=False), "authorised"),
         (_match_message(company="Other Company"), "different Company"),
         (_match_message(identity={"bill_no": "OTHER", "supplier": "SUP-1"}), "different invoice identity"),
@@ -746,6 +747,25 @@ def test_complete_match_rejects_malformed_or_foreign_rows(row):
             idempotency_key="bad-row",
         )
     assert not [path for method, path in site.requests if method == "POST"]
+
+
+def test_complete_match_overflow_is_explicit_and_never_adopted():
+    site = FakeErpNextSite()
+    for name in ("PI-FIRST", "PI-SECOND", "PI-THIRD"):
+        site.documents[name] = {
+            "name": name,
+            "doctype": "Purchase Invoice",
+            "company": "Acme Trading LLC",
+            "docstatus": 0,
+            "bill_no": "INV-1",
+            "supplier": "SUP-1",
+        }
+    erp = client(site)
+    with pytest.raises(ErpRequestRefused, match="overflowed"):
+        erp.find_purchase_invoice_matches(bill_no="INV-1", supplier="SUP-1")
+    assert len(site.match_requests) == 1
+    assert not [path for method, path in site.requests if method == "POST"]
+    assert len(site.documents) == 3
 
 
 def test_complete_match_refuses_site_page_cap_instead_of_accepting_partial_rows():
