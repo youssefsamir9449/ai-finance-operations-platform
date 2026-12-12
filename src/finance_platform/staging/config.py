@@ -83,7 +83,6 @@ class PostingUnderTest:
     currency: str
     voucher_type: str
     voucher_no: str
-    snapshot_path: str
 
     def __post_init__(self) -> None:
         for label, value in (
@@ -91,7 +90,6 @@ class PostingUnderTest:
             ("currency", self.currency),
             ("voucher_type", self.voucher_type),
             ("voucher_no", self.voucher_no),
-            ("snapshot_path", self.snapshot_path),
         ):
             if not isinstance(value, str) or not value.strip():
                 raise StagingConfigError(f"the posting under test needs a {label}")
@@ -273,12 +271,16 @@ def _posting(raw: Any) -> "PostingUnderTest | None":
         return None
     if not isinstance(raw, Mapping):
         raise StagingConfigError("posting must be an object when it is present")
+    if "snapshot_path" in raw:
+        raise StagingConfigError(
+            "posting.snapshot_path is not approval evidence; C11 requires an authoritative durable "
+            "approval record and never trusts a filesystem JSON snapshot"
+        )
     return PostingUnderTest(
         company=str(raw.get("company") or ""),
         currency=str(raw.get("currency") or ""),
         voucher_type=str(raw.get("voucher_type") or ""),
         voucher_no=str(raw.get("voucher_no") or ""),
-        snapshot_path=str(raw.get("snapshot_path") or ""),
     )
 
 
