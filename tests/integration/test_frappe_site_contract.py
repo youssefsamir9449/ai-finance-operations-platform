@@ -163,19 +163,20 @@ def _validate_live_baseline(site: HttpSiteOperator, users_json: str) -> dict:
         "Accounts User", "Accounts Manager", "Sales User",
         "Purchase User", "Stock User", "Report Manager",
     }
+    permission_names = set()
     for user, state in original.items():
         if not isinstance(state, dict) or set(state) != {"roles", "company_permissions"}:
             pytest.skip(f"live mutation test skipped: {user} has incomplete baseline state")
         if (
             not isinstance(state["roles"], list)
             or len(state["roles"]) != len(set(state["roles"]))
+            or state["roles"] != sorted(state["roles"])
             or set(state["roles"]) - allowed_roles
             or not isinstance(state["company_permissions"], list)
             or any(not isinstance(row, dict) or set(row) != permission_fields
                    for row in state["company_permissions"])
         ):
             pytest.skip(f"live mutation test skipped: {user} has non-restorable baseline permissions or roles")
-        permission_names = set()
         for row in state["company_permissions"]:
             if (
                 row.get("user") != user
