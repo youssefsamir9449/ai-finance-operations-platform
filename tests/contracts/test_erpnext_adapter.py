@@ -821,3 +821,53 @@ def test_complete_match_endpoint_is_bound_to_purchase_invoice_only_and_exact_par
             },
         )
     assert not site.match_requests
+
+
+@pytest.mark.parametrize(
+    "read_back",
+    [
+        {"name": "PI-RECORDED", "doctype": "Sales Invoice", "company": "Acme Trading LLC", "docstatus": 0},
+        {"name": "PI-RECORDED", "doctype": "Purchase Invoice", "docstatus": 0},
+        {"name": "PI-RECORDED", "doctype": "Purchase Invoice", "company": "Acme Trading LLC", "docstatus": 1},
+        {"name": "PI-RECORDED", "doctype": "Purchase Invoice", "company": "Acme Trading LLC", "docstatus": True},
+    ],
+    ids=["wrong-doctype", "missing-company", "submitted", "boolean-status"],
+)
+def test_completed_idempotency_record_requires_fresh_identity_company_and_exact_draft_read(read_back):
+    store = InMemoryIdempotencyStore()
+    document = payload().to_erpnext_document()
+    key = "completed-record-fresh-read"
+    store.claim(
+        key=key,
+        operation="erpnext.ensure_draft.Purchase Invoice",
+        fingerprint=fingerprint_of(document),
+    )
+    store.transition(
+        key, expected=(OperationState.PENDING,), state=OperationState.SUCCEEDED,
+        remote_ref="PI-RECORDED", detail="previously completed",
+    )
+    site = FakeErpNextSite()
+    site.documents["PI-RECORDED"] = {
+        "name": "PI-RECORDED", "doctype": "Purchase Invoice", "company": "Acme Trading LLC",
+        "docstatus": 0, "bill_no": "INV-1", "supplier": "SUP-1",
+    }
+    original = site.handle
+
+    def handle(request):
+        if request.method == "GET" and request.url.path.endswith("/PI-RECORDED"):
+            site.requests.append(("GET", "/api/resource/Purchase Invoice/PI-RECORDED"))
+            site.query_requests.append(dict(request.url.params))
+            return httpx.Response(200, json={"data": read_back})
+        return original(request)
+
+    site.handle = handle
+    erp = client(site, idempotency_store=store)
+    with pytest.raises(ErpRequestRefused):
+        erp.ensure_draft(
+            "Purchase Invoice", document, match_filters=[], idempotency_key=key
+        )
+    assert store.get(key).state is OperationState.SUCCEEDED
+    assert ("GET", "/api/resource/Purchase Invoice/PI-RECORDED") in site.requests
+    assert not site.match_requests
+    assert not [path for method, path in site.requests if method == "POST"]
+    assert len(site.documents) == 1
