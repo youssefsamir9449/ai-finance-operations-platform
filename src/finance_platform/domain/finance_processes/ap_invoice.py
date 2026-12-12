@@ -9,7 +9,7 @@ from __future__ import annotations
 from datetime import date
 from decimal import Decimal
 from enum import Enum
-from typing import Any, Mapping
+from typing import Any, Collection, Mapping, Sequence, cast
 
 from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 
@@ -166,7 +166,7 @@ class SupplierInvoicePayload(BaseModel):
         }
 
     def _tax_rows(self) -> list[dict[str, Any]]:
-        rows = []
+        rows: list[dict[str, Any]] = []
         for rate in sorted({line.tax_rate for line in self.lines if line.tax_rate > 0}):
             amount = sum(
                 (line.tax_amount for line in self.lines if line.tax_rate == rate), Decimal("0")
@@ -287,7 +287,7 @@ class DocumentReceipt(BaseModel):
     @field_validator("customer_id", "process_id", "object_key", "sha256", "filename")
     @classmethod
     def _required(cls, value: str, info: Any) -> str:
-        if not isinstance(value, str) or not value.strip():
+        if not isinstance(cast("object", value), str) or not value.strip():
             raise ValueError(f"{info.field_name} is required and must be non-empty")
         return value
 
@@ -524,7 +524,7 @@ def _is_set(value: Any) -> bool:
     if isinstance(value, (int, float, Decimal)):
         return Decimal(str(value)) != 0
     if isinstance(value, (list, tuple, dict)):
-        return len(value) > 0
+        return len(cast("Collection[object]", value)) > 0
     return True
 
 
@@ -562,8 +562,9 @@ def unsupported_material_settings(document: Mapping[str, Any]) -> tuple[str, ...
 
 def financial_projection_of_document(document: Mapping[str, Any]) -> dict[str, Any]:
     """The accounting content of a document ERPNext returned, in the approved payload's shape."""
-    items = []
-    for row in document.get("items", []) or []:
+    items: list[dict[str, Any]] = []
+    for raw_row in cast("Sequence[object]", document.get("items") or []):
+        row = cast("Mapping[str, Any]", raw_row)
         uom = _text(row.get("uom") or row.get("stock_uom"))
         rate = money_str(row.get("rate", 0))
         amount = money_str(row.get("amount", 0))
@@ -595,7 +596,7 @@ def financial_projection_of_document(document: Mapping[str, Any]) -> dict[str, A
             "add_deduct_tax": _text(row.get("add_deduct_tax")),
             "description": _text(row.get("description")),
         }
-        for row in document.get("taxes", []) or []
+        for row in cast("Sequence[Mapping[str, Any]]", document.get("taxes") or [])
     ]
     net_total = sum((Decimal(row["amount"]) for row in items), Decimal("0"))
     grand_total = _decimal_or(document.get("grand_total"), net_total)
@@ -641,16 +642,26 @@ def first_projection_difference(
         right = actual.get(key)
         where = f"{path}.{key}" if path else key
         if isinstance(left, Mapping) and isinstance(right, Mapping):
-            found = first_projection_difference(left, right, where)
+            found = first_projection_difference(
+                cast("Mapping[str, Any]", left), cast("Mapping[str, Any]", right), where
+            )
             if found:
                 return found
             continue
         if isinstance(left, list) and isinstance(right, list):
-            if len(left) != len(right):
-                return f"{where}: {len(left)} rows approved, {len(right)} on the document"
-            for index, (one, other) in enumerate(zip(left, right)):
+            left_rows = cast("list[object]", left)
+            right_rows = cast("list[object]", right)
+            if len(left_rows) != len(right_rows):
+                return (
+                    f"{where}: {len(left_rows)} rows approved, {len(right_rows)} on the document"
+                )
+            for index, (one, other) in enumerate(zip(left_rows, right_rows)):
                 if isinstance(one, Mapping) and isinstance(other, Mapping):
-                    found = first_projection_difference(one, other, f"{where}[{index}]")
+                    found = first_projection_difference(
+                        cast("Mapping[str, Any]", one),
+                        cast("Mapping[str, Any]", other),
+                        f"{where}[{index}]",
+                    )
                     if found:
                         return found
                 elif one != other:

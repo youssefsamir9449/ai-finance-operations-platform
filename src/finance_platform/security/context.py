@@ -107,7 +107,7 @@ class ActorContext:
     customer_ids: frozenset[str] = frozenset()
     legal_entities: frozenset[str] = frozenset()
     granted: frozenset[Permission] = frozenset()
-    attributes: dict[str, str] = field(default_factory=dict)
+    attributes: dict[str, str] = field(default_factory=dict[str, str])
 
     def __post_init__(self) -> None:
         disallowed = self.granted - GRANTABLE[self.kind]

@@ -21,10 +21,10 @@ import argparse
 import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
 from typing import Sequence
 
 from finance_platform.domain.approvals import (
+    ApprovalState,
     ApprovalStatus,
     ApprovalStore,
     ConcurrentModification,
@@ -59,7 +59,7 @@ class ContentionResult:
         return not self.problems
 
 
-def run(store: ApprovalStore, state, *, attempts: int = 8) -> ContentionResult:  # type: ignore[no-untyped-def]
+def run(store: ApprovalStore, state: ApprovalState, *, attempts: int = 8) -> ContentionResult:
     """Claim one approved approval from `attempts` threads at once, and report what happened."""
     if attempts < 2:
         raise ValueError("a contention check needs at least two attempts")
@@ -112,7 +112,7 @@ def run(store: ApprovalStore, state, *, attempts: int = 8) -> ContentionResult: 
     # The store is read again after every attempt has finished: this is the state a later reader
     # would see, not a value the claiming threads reported about themselves.
     final = store.get(state.approval_id)
-    claim = getattr(final, "claim", None)
+    persisted_claim = getattr(final, "claim", None)
     problems = _persisted_problems(final=final, winners=tuple(sorted(winners)))
     return ContentionResult(
         approval_id=state.approval_id,
@@ -120,8 +120,8 @@ def run(store: ApprovalStore, state, *, attempts: int = 8) -> ContentionResult: 
         winners=tuple(sorted(winners)),
         refused=tuple(sorted(refused)),
         final_status=final.status.value if final is not None else "missing",
-        persisted_operation_id=getattr(claim, "operation_id", None),
-        persisted_claimed_by=getattr(claim, "claimed_by", None),
+        persisted_operation_id=getattr(persisted_claim, "operation_id", None),
+        persisted_claimed_by=getattr(persisted_claim, "claimed_by", None),
         problems=problems,
     )
 
@@ -149,7 +149,9 @@ def _worker_failure(failures: list[BaseException]) -> BaseException:
     return first
 
 
-def _persisted_problems(*, final, winners: tuple[str, ...]) -> tuple[str, ...]:  # type: ignore[no-untyped-def]
+def _persisted_problems(
+    *, final: ApprovalState | None, winners: tuple[str, ...]
+) -> tuple[str, ...]:
     """Every reason the persisted approval does not prove the winner that was reported."""
     if len(winners) != 1:
         return ()

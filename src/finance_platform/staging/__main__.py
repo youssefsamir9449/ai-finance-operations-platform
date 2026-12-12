@@ -11,7 +11,7 @@ import argparse
 import os
 import sys
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Mapping, Sequence
 
 from finance_platform.staging import config as config_module
 from finance_platform.staging import deploy as deploy_module
@@ -25,7 +25,7 @@ class OperatorUnavailable(Exception):
     """The deployment credential is not available, so the run cannot talk to the Site."""
 
 
-def _openbao(environ):  # type: ignore[no-untyped-def]
+def _openbao(environ: Mapping[str, str]) -> Any:
     """The platform's OpenBao client, when this run was given an address and a token for it.
 
     A staging run is not the place to invent a second secret path: the client is the platform's own, it
@@ -42,7 +42,9 @@ def _openbao(environ):  # type: ignore[no-untyped-def]
     return OpenBaoClient(address, token=token, kv_mount=environ.get("OPENBAO_KV_MOUNT", "secret"))
 
 
-def _operator(config, args, openbao=None):  # type: ignore[no-untyped-def]
+def _operator(
+    config: config_module.StagingConfig, args: argparse.Namespace, openbao: Any = None
+) -> "HttpSiteOperator | None":
     """The operator for this run, or a refusal.
 
     The credential is the configuration's deployment authority and nothing else: there is no

@@ -12,7 +12,8 @@ import sys
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from datetime import datetime, timezone
-from typing import Any, Iterator, Mapping
+from collections.abc import Generator
+from typing import Any, Mapping, cast, Collection
 
 from finance_platform.domain.ids import new_correlation_id
 
@@ -56,7 +57,7 @@ def reset_correlation_id(token: Token[str | None]) -> None:
 
 
 @contextmanager
-def correlation_context(correlation_id: str | None = None) -> Iterator[str]:
+def correlation_context(correlation_id: str | None = None) -> Generator[str, None, None]:
     bound = correlation_id or new_correlation_id()
     token = bind_correlation_id(bound)
     try:
@@ -76,10 +77,10 @@ def redact(value: Any, _depth: int = 0) -> Any:
                 if str(key).lower() in REDACTED_KEYS
                 else redact(item, _depth + 1)
             )
-            for key, item in value.items()
+            for key, item in cast("Mapping[object, object]", value).items()
         }
     if isinstance(value, (list, tuple, set)):
-        return [redact(item, _depth + 1) for item in value]
+        return [redact(item, _depth + 1) for item in cast("Collection[object]", value)]
     return value
 
 

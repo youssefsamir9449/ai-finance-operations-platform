@@ -9,7 +9,9 @@ from dataclasses import asdict, is_dataclass
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from enum import Enum
-from typing import Any, Iterable, Mapping
+from typing import Any, Iterable, Mapping, cast, Collection
+
+from pydantic import BaseModel
 
 
 def new_correlation_id() -> str:
@@ -30,10 +32,13 @@ def _normalise(value: Any) -> Any:
     if is_dataclass(value) and not isinstance(value, type):
         return _normalise(asdict(value))
     if isinstance(value, Mapping):
-        return {str(key): _normalise(item) for key, item in value.items()}
+        return {
+            str(key): _normalise(item)
+            for key, item in cast("Mapping[object, object]", value).items()
+        }
     if isinstance(value, (list, tuple, set)):
-        return [_normalise(item) for item in value]
-    if hasattr(value, "model_dump"):
+        return [_normalise(item) for item in cast("Collection[object]", value)]
+    if isinstance(value, BaseModel):
         return _normalise(value.model_dump(mode="python"))
     return value
 

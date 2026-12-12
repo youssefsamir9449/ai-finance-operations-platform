@@ -13,10 +13,10 @@ from __future__ import annotations
 import os
 import weakref
 from dataclasses import dataclass
-from typing import Any, Mapping, Protocol, Sequence
+from typing import Any, Mapping, Protocol, Sequence, cast
 
 
-_AUTHENTICATED_SITE_PROBES = weakref.WeakKeyDictionary()
+_AUTHENTICATED_SITE_PROBES: "weakref.WeakKeyDictionary[object, SiteFacts]" = weakref.WeakKeyDictionary()
 
 import httpx
 
@@ -67,12 +67,12 @@ def parse_versions(payload: Any, *, site: str) -> SiteFacts:
     """
     apps: dict[str, str] = {}
     if isinstance(payload, Mapping):
-        for name, value in payload.items():
+        for name, value in cast("Mapping[object, object]", payload).items():
             key = str(name)
             if isinstance(value, str):
                 apps[key] = value
             elif isinstance(value, Mapping):
-                version = _first_text(value, APP_VERSION_KEYS)
+                version = _first_text(cast("Mapping[str, Any]", value), APP_VERSION_KEYS)
                 if version is None:
                     raise SiteUnavailable(
                         f"the Site reported {key!r} without a version, so its installation cannot be "
@@ -84,13 +84,14 @@ def parse_versions(payload: Any, *, site: str) -> SiteFacts:
                     f"the Site reported {key!r} as {type(value).__name__}, which is not an app entry"
                 )
     elif isinstance(payload, (list, tuple)):
-        for index, entry in enumerate(payload):
+        for index, entry in enumerate(cast("Sequence[object]", payload)):
             if not isinstance(entry, Mapping):
                 raise SiteUnavailable(
                     f"app entry {index} is {type(entry).__name__}, not an object"
                 )
-            name = _first_text(entry, APP_NAME_KEYS)
-            version = _first_text(entry, APP_VERSION_KEYS)
+            entry_object = cast("Mapping[str, Any]", entry)
+            name = _first_text(entry_object, APP_NAME_KEYS)
+            version = _first_text(entry_object, APP_VERSION_KEYS)
             if name is None or version is None:
                 raise SiteUnavailable(
                     f"app entry {index} does not carry both a name and a version"
@@ -131,7 +132,7 @@ class SiteOperator(Protocol):
         limit: int = 100,
         limit_start: int = 0,
         order_by: str | None = None,
-    ) -> list[dict]: ...
+    ) -> list[dict[str, Any]]: ...
 
     def count(self, doctype: str, *, filters: list[list[Any]]) -> int: ...
 
@@ -252,6 +253,7 @@ class HttpSiteOperator:
             except ValueError:
                 error_body = None
             if isinstance(error_body, Mapping):
+                error_body = cast("Mapping[str, Any]", error_body)
                 error_type = error_body.get("exc_type")
                 if isinstance(error_type, str) and error_type.isidentifier():
                     detail = error_type
@@ -264,8 +266,8 @@ class HttpSiteOperator:
                     except ValueError:
                         parsed_messages = []
                     if isinstance(parsed_messages, list):
-                        messages = []
-                        for item in parsed_messages:
+                        messages: list[str] = []
+                        for item in cast("list[object]", parsed_messages):
                             if not isinstance(item, str):
                                 continue
                             try:
@@ -274,7 +276,11 @@ class HttpSiteOperator:
                                 decoded = json.loads(item)
                             except ValueError:
                                 decoded = None
-                            message_text = decoded.get("message") if isinstance(decoded, Mapping) else None
+                            message_text = (
+                                cast("Mapping[str, Any]", decoded).get("message")
+                                if isinstance(decoded, Mapping)
+                                else None
+                            )
                             if isinstance(message_text, str) and message_text.strip():
                                 messages.append(" ".join(message_text.split()))
                         if messages:
@@ -286,8 +292,8 @@ class HttpSiteOperator:
         except ValueError as exc:
             raise SiteUnavailable(f"{method} answered with something that is not JSON") from exc
         if isinstance(body, Mapping) and "message" in body:
-            return body["message"]
-        return body
+            return cast("Mapping[str, Any]", body)["message"]
+        return cast("Any", body)
 
     def count(self, doctype: str, *, filters: list[list[Any]]) -> int:
         """How many rows match, from the Site's own count route."""
@@ -308,7 +314,8 @@ class HttpSiteOperator:
             body = response.json()
         except ValueError as exc:
             raise SiteUnavailable(f"count {doctype} answered with something that is not JSON") from exc
-        data = body.get("data") if isinstance(body, Mapping) else None
+        envelope = cast("Mapping[str, Any]", body) if isinstance(body, Mapping) else None
+        data = envelope.get("data") if envelope is not None else None
         if isinstance(data, bool) or not isinstance(data, int) or data < 0:
             raise SiteUnavailable(f"count {doctype} answered {data!r}, which is not a row count")
         return data
@@ -322,9 +329,11 @@ class HttpSiteOperator:
         limit: int = 100,
         limit_start: int = 0,
         order_by: str | None = None,
-    ) -> list[dict]:
+    ) -> list[dict[str, Any]]:
         _validate_filters(filters)
-        if not fields or not all(isinstance(field, str) and field for field in fields):
+        if not fields or not all(
+            isinstance(field, str) and field for field in cast("list[object]", fields)
+        ):
             raise SiteUnavailable(f"read {doctype} requires a non-empty list of field names")
         if limit < 1 or limit_start < 0:
             raise SiteUnavailable("read limits must be positive and offsets cannot be negative")
@@ -349,12 +358,14 @@ class HttpSiteOperator:
             body = response.json()
         except ValueError as exc:
             raise SiteUnavailable(f"read {doctype} answered with something that is not JSON") from exc
-        data = body.get("data") if isinstance(body, Mapping) else None
+        envelope = cast("Mapping[str, Any]", body) if isinstance(body, Mapping) else None
+        data = envelope.get("data") if envelope is not None else None
         if not isinstance(data, list):
             raise SiteUnavailable(f"read {doctype} answered without a data list")
-        if not all(isinstance(row, Mapping) for row in data):
+        rows = cast("list[object]", data)
+        if not all(isinstance(row, Mapping) for row in rows):
             raise SiteUnavailable(f"read {doctype} returned a malformed row")
-        return [dict(row) for row in data]
+        return [dict(cast("Mapping[str, Any]", row)) for row in rows]
 
     # -- plumbing --------------------------------------------------------
     def _request(self, method: str, path: str, **kw: Any) -> httpx.Response:
@@ -365,10 +376,12 @@ class HttpSiteOperator:
 
 
 def _validate_filters(filters: list[list[Any]]) -> None:
-    if not isinstance(filters, list) or not all(
-        isinstance(item, list) and len(item) == 3 for item in filters
-    ):
+    raw_filters = cast("object", filters)
+    if not isinstance(raw_filters, list):
         raise SiteUnavailable("Site filters must be a list of [field, operator, value] triples")
+    for item in cast("list[object]", raw_filters):
+        if not isinstance(item, list) or len(cast("list[object]", item)) != 3:
+            raise SiteUnavailable("Site filters must be a list of [field, operator, value] triples")
 
 
 def is_authenticated_live_site(

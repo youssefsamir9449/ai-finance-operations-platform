@@ -7,7 +7,7 @@ document bytes in its own database, and never overwrites an object: a correction
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Protocol
+from typing import Protocol, cast
 
 from finance_platform.domain.ids import sha256_of
 
@@ -52,7 +52,7 @@ def document_key_owner(object_key: str) -> str:
     backslash, a NUL byte, a leading slash or a different number of segments are all refused: each of
     them is a way to make a key look like one customer's while naming another object.
     """
-    if not isinstance(object_key, str) or not object_key:
+    if not isinstance(cast("object", object_key), str) or not object_key:
         raise DocumentOwnershipError("an object key is required")
     if "\\" in object_key or "\x00" in object_key or object_key.startswith("/"):
         raise DocumentOwnershipError("the object key contains a character that cannot be attributed")
@@ -111,7 +111,7 @@ def evidence_key(customer_id: str, process_id: str, sequence: int) -> str:
 class InMemoryObjectStore:
     """Test double. Never used outside tests and local development."""
 
-    objects: dict[str, bytes] = field(default_factory=dict)
+    objects: dict[str, bytes] = field(default_factory=dict[str, bytes])
 
     def put(self, key: str, data: bytes, *, content_type: str) -> StoredObject:
         self.objects[key] = data

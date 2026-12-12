@@ -21,7 +21,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from enum import Enum
-from typing import Any, Callable, Mapping, Protocol
+from typing import Any, Callable, Mapping, Protocol, cast
 
 from finance_platform.domain.canonical import (
     CANONICAL_VERSION,
@@ -29,7 +29,7 @@ from finance_platform.domain.canonical import (
     build_snapshot,
     snapshot_hash,
 )
-from finance_platform.domain.ids import new_id, payload_hash, utcnow
+from finance_platform.domain.ids import payload_hash, utcnow
 from finance_platform.security.context import ActorKind, Permission
 from finance_platform.security.identity import (
     AuthenticationUnavailable,
@@ -120,8 +120,8 @@ class AuthorizationContext:
     requested_by: str
     amount: str
     required_role: str | None = None
-    policy: Mapping[str, Any] = field(default_factory=dict)
-    metadata: Mapping[str, Any] = field(default_factory=dict)
+    policy: Mapping[str, Any] = field(default_factory=dict[str, Any])
+    metadata: Mapping[str, Any] = field(default_factory=dict[str, Any])
 
     def as_mapping(self) -> dict[str, Any]:
         return {
@@ -253,7 +253,7 @@ class ApprovalRecord:
     payload_hash_seen: str
     acknowledged_warnings: tuple[str, ...] = ()
     comment: str | None = None
-    authorization: Mapping[str, str] = field(default_factory=dict)
+    authorization: Mapping[str, str] = field(default_factory=dict[str, str])
     decision_ref: str = ""
 
 
@@ -884,7 +884,7 @@ def _money(value: Any) -> str:
 def _grand_total(financial: Mapping[str, Any]) -> Any:
     totals = financial.get("totals")
     if isinstance(totals, Mapping):
-        return totals.get("grand_total", "0")
+        return cast("Mapping[str, Any]", totals).get("grand_total", "0")
     return "0"
 
 

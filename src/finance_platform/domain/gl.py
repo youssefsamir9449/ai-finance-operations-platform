@@ -37,7 +37,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Any, Mapping
+from typing import Any, Mapping, cast
 
 from finance_platform.domain.precision import CurrencyPrecision
 
@@ -187,11 +187,11 @@ def expected_gl(
     ``precision`` is required: the Company's monetary precision decides what an amount even is, and
     a default here would let a two-decimal assumption verify a three-decimal ledger.
     """
-    if not isinstance(precision, CurrencyPrecision):  # pragma: no cover - defensive
+    if not isinstance(cast("object", precision), CurrencyPrecision):  # pragma: no cover - defensive
         raise UnsupportedTreatment(
             "the accounting precision must be resolved before an expected effect can be computed"
         )
-    header = financial.get("header") or {}
+    header: Mapping[str, Any] = cast("Mapping[str, Any]", financial.get("header") or {})
     for field_name, reason in UNSUPPORTED_DOCUMENT_SETTINGS.items():
         if _flag(header.get(field_name)):
             raise UnsupportedTreatment(f"header.{field_name}: {reason}")
@@ -211,7 +211,7 @@ def expected_gl(
     if not supplier:
         raise UnsupportedTreatment("the payload names no supplier, so the party cannot be verified")
 
-    totals = financial.get("totals") or {}
+    totals: Mapping[str, Any] = cast("Mapping[str, Any]", financial.get("totals") or {})
     grand_total = _money(totals.get("grand_total"))
     if grand_total <= 0:
         raise UnsupportedTreatment("a zero or negative invoice cannot be reconciled")

@@ -25,18 +25,21 @@ decide identity.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence, cast
 
 from finance_platform.domain.idempotency import (
     IdempotencyStore,
     IdempotencyStoreUnavailable,
     IdempotentWriter,
+    WriteResult,
 )
+import httpx
+
 from finance_platform.integrations.base import PermanentError
 from finance_platform.integrations.frappe.client import (
     DoctypeProbe,
     FrappeClient,
-    _normalise_url,
+    normalise_url,
     resource_route,
 )
 from finance_platform.security.authorization import (
@@ -256,7 +259,7 @@ class FrappeCrmClient(FrappeClient):
             resolved = DenyAllAuthorizer(
                 "the CRM client was constructed without an agency authorization boundary"
             )
-        if site and _normalise_url(site) != _normalise_url(base_url):
+        if site and normalise_url(site) != normalise_url(base_url):
             raise CrmRequestRefused(
                 "__init__",
                 f"the CRM client talks to {base_url!r} but its authority names {site!r}",
@@ -280,7 +283,15 @@ class FrappeCrmClient(FrappeClient):
     #: as `or_filters`, which is a filter dialect no check here sees - is refused, not forwarded.
     ALLOWED_PARAMS = CRM_ROUTE_PARAMS
 
-    def request(self, method, path, *, params=None, json=None, **kw):  # type: ignore[no-untyped-def]
+    def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: Mapping[str, Any] | None = None,
+        json: Any | None = None,
+        **kw: Any,
+    ) -> httpx.Response:
         """Send one request for the agency's CRM, or refuse it.
 
         The operations above are purpose-specific, but this client inherits generic reads and writes
@@ -318,7 +329,9 @@ class FrappeCrmClient(FrappeClient):
             self._check_write_policy(doctype, route.operation, json)
         return super().request(method, path, params=params, json=json, **kw)
 
-    def ensure_authorizer(self, authorizer, *, allow_same_authority: bool = True) -> None:  # type: ignore[no-untyped-def]
+    def ensure_authorizer(
+        self, authorizer: OperationAuthorizer, *, allow_same_authority: bool = True
+    ) -> None:
         """Only an agency boundary may drive the CRM client. `DenyAll` is the unbound state."""
         if not isinstance(authorizer, (AgencyAuthorizer, DenyAllAuthorizer)):
             raise CrmRequestRefused(
@@ -328,7 +341,7 @@ class FrappeCrmClient(FrappeClient):
             )
         super().ensure_authorizer(authorizer, allow_same_authority=allow_same_authority)
 
-    def _check_write_policy(self, doctype: str, operation: str, payload: Any) -> None:
+    def _check_write_policy(self, doctype: str, operation: str, payload: object) -> None:
         """The fields this operation may carry on this DocType, or a refusal.
 
         A missing DocType, a missing operation or an empty allowlist is a refusal, never "no limits":
@@ -365,7 +378,7 @@ class FrappeCrmClient(FrappeClient):
             # Only a create, and only the fields declared for this DocType: an allowance never
             # rescues an empty policy, because the empty policy is refused above.
             allowed = allowed | self.CREATE_ONLY_FIELDS.get(doctype, frozenset())
-        refused = sorted(set(payload) - allowed)
+        refused = sorted(set(cast("Mapping[str, Any]", payload)) - allowed)
         if refused:
             # The typed operations restrict which fields the platform may write (a lead's
             # `converted`, for one). An inherited generic write would otherwise skip that.
@@ -389,10 +402,10 @@ class FrappeCrmClient(FrappeClient):
         key: str,
         doctype: str,
         payload: Mapping[str, Any],
-        find_existing,
-        reconcile,
+        find_existing: Callable[[], str | None] | None,
+        reconcile: Callable[[], str | None] | None,
         identity_keyed: bool = False,
-    ):
+    ) -> WriteResult:
         writer = self._writer_or_refuse(operation)
         document = dict(payload)
         if self.supports_field(doctype, CRM_OPERATION_KEY_FIELD):

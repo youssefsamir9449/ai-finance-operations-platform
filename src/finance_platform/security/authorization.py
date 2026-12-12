@@ -21,6 +21,8 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Protocol
 
+from finance_platform.domain.integration_mappings import LegalEntity
+
 from finance_platform.security.context import (
     ActorContext,
     AuthorizationError,
@@ -171,7 +173,7 @@ class CustomerContext:
             if not value or not str(value).strip():
                 raise AuthorizationError(f"a customer scope requires an explicit {label}")
 
-    def resolve_legal_entity(self) -> object:
+    def resolve_legal_entity(self) -> LegalEntity:
         return self.gateway.resolve_legal_entity(
             customer_id=self.customer_id,
             site=self.site,

@@ -112,7 +112,7 @@ class SupplierInvoiceWorkflow:
 
         await workflow.execute_activity(
             APInvoiceActivities.resolve_binding,
-            request,
+            args=[request],
             start_to_close_timeout=timedelta(seconds=30),
             retry_policy=_FAST,
         )
@@ -120,7 +120,7 @@ class SupplierInvoiceWorkflow:
         self._state = ProcessState.EXTRACTING
         extraction = await workflow.execute_activity(
             APInvoiceActivities.extract_document,
-            request,
+            args=[request],
             start_to_close_timeout=timedelta(minutes=5),
             retry_policy=_EXTERNAL,
         )
@@ -145,7 +145,7 @@ class SupplierInvoiceWorkflow:
         self._state = ProcessState.ANALYSING
         await workflow.execute_activity(
             APInvoiceActivities.analyse_with_agent,
-            request,
+            args=[request],
             start_to_close_timeout=timedelta(minutes=10),
             retry_policy=RetryPolicy(maximum_attempts=2),
         )

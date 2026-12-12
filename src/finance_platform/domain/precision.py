@@ -37,7 +37,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
-from typing import Any, Mapping
+from typing import Any, Mapping, cast
 
 #: frappe/utils/number_format.py::NUMBER_FORMAT_MAP at the pinned commit: format -> precision.
 NUMBER_FORMAT_PRECISION: dict[str, int] = {
@@ -185,7 +185,7 @@ class PrecisionConfiguration:
         defaulted, because a default here is a precision the platform invented.
         """
         field_name_expected = field_name
-        if not isinstance(message, Mapping):
+        if not isinstance(cast("object", message), Mapping):
             raise PrecisionUnavailable(
                 "the precision endpoint did not return an object, so the configuration cannot be read"
             )
@@ -203,6 +203,7 @@ class PrecisionConfiguration:
         field = message.get("field")
         if not isinstance(field, Mapping):
             raise PrecisionUnavailable("the precision endpoint returned no GL Entry field metadata")
+        field = cast("Mapping[str, Any]", field)
         field_doctype = _required_text(field, "doctype")
         reported_field_name = _required_text(field, "fieldname")
         if field_doctype != "GL Entry":
@@ -237,6 +238,7 @@ class PrecisionConfiguration:
                 "the precision endpoint did not report whether a global currency precision is "
                 "configured"
             )
+        override = cast("Mapping[str, Any]", override)
         configured = override.get("configured")
         if not isinstance(configured, bool):
             raise PrecisionUnavailable(

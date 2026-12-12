@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from typing import Any, ClassVar, Mapping, Sequence
+from typing import Any, ClassVar, Mapping, Sequence, cast
 from urllib.parse import quote, unquote
 
 from pydantic import SecretStr
@@ -122,6 +122,12 @@ ROUTE_AUTHORIZATION: dict[str, str] = {
 
 def _normalise_url(value: str) -> str:
     return (value or "").strip().rstrip("/").lower()
+
+
+#: The JSON encoder and URL normaliser below are shared with the agency and CRM adapters, so they
+#: are part of this module's public surface rather than private helpers.
+json_parameter = _json
+normalise_url = _normalise_url
 
 
 @dataclass(frozen=True)
@@ -276,13 +282,14 @@ class FrappeClient(HttpAdapter):
         path = f"/api/resource/{quote(doctype)}/{quote(name, safe='')}"
         response = self.request("GET", path, idempotent=True, operation=f"get {doctype}")
         body = json_body(response, service=self.service, operation="get_document")
-        if not isinstance(body, Mapping) or not isinstance(body.get("data"), Mapping):
+        envelope = cast("Mapping[str, Any]", body) if isinstance(body, Mapping) else None
+        if envelope is None or not isinstance(envelope.get("data"), Mapping):
             raise MalformedResponse(
                 self.service,
                 f"get {doctype}",
                 f"the response had no document object for {doctype} {name!r}",
             )
-        return dict(body["data"])
+        return dict(cast("Mapping[str, Any]", envelope["data"]))
 
     def find_documents(
         self,
@@ -333,7 +340,7 @@ class FrappeClient(HttpAdapter):
                 f"the Site did not answer the v2 count for {doctype} with a data envelope, so "
                 "completeness of a paged read cannot be established",
             )
-        count = body["data"]
+        count = cast("Mapping[str, Any]", body)["data"]
         if isinstance(count, bool) or not isinstance(count, int) or count < 0:
             raise MalformedResponse(
                 self.service,
@@ -351,13 +358,14 @@ class FrappeClient(HttpAdapter):
             "POST", path, json=dict(document), operation=f"create {doctype}"
         )
         body = json_body(response, service=self.service, operation="create_document")
-        if not isinstance(body, Mapping) or not isinstance(body.get("data"), Mapping):
+        envelope = cast("Mapping[str, Any]", body) if isinstance(body, Mapping) else None
+        if envelope is None or not isinstance(envelope.get("data"), Mapping):
             raise MalformedResponse(
                 self.service,
                 f"create {doctype}",
                 f"the response had no created {doctype} document",
             )
-        return dict(body["data"])
+        return dict(cast("Mapping[str, Any]", envelope["data"]))
 
     def update_document(
         self, doctype: str, name: str, document: Mapping[str, Any]
@@ -368,13 +376,14 @@ class FrappeClient(HttpAdapter):
             "PUT", path, json=dict(document), operation=f"update {doctype}"
         )
         body = json_body(response, service=self.service, operation="update_document")
-        if not isinstance(body, Mapping) or not isinstance(body.get("data"), Mapping):
+        envelope = cast("Mapping[str, Any]", body) if isinstance(body, Mapping) else None
+        if envelope is None or not isinstance(envelope.get("data"), Mapping):
             raise MalformedResponse(
                 self.service,
                 f"update {doctype}",
                 f"the response had no updated {doctype} document",
             )
-        return dict(body["data"])
+        return dict(cast("Mapping[str, Any]", envelope["data"]))
 
     def submit_document(self, doctype: str, name: str) -> dict[str, Any]:
         """Submit the document the Site already holds.
@@ -411,7 +420,8 @@ class FrappeClient(HttpAdapter):
             )
         body = json_body(response, service=self.service, operation="submit_document")
         if isinstance(body, dict):
-            return body.get("message") or body.get("data") or {}
+            envelope = cast("Mapping[str, Any]", body)
+            return envelope.get("message") or envelope.get("data") or {}
         return {}
 
     # -- capability probe ------------------------------------------------

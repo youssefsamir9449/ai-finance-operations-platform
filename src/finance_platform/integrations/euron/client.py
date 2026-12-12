@@ -10,12 +10,11 @@ commit and have not been exercised against a running instance.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Mapping
+from typing import Any, Mapping, cast
 
 from pydantic import SecretStr
 
 from finance_platform.integrations.base import (
-    ConflictError,
     HttpAdapter,
     PermanentError,
     json_body,
@@ -38,7 +37,7 @@ class AgentRun:
     status: str
     output: Mapping[str, Any] | None = None
     error: str | None = None
-    raw: Mapping[str, Any] = field(default_factory=dict)
+    raw: Mapping[str, Any] = field(default_factory=dict[str, Any])
 
     @property
     def terminal(self) -> bool:
@@ -123,7 +122,7 @@ class EuronClient(HttpAdapter):
         )
 
     def _run_from(self, payload: Mapping[str, Any]) -> AgentRun:
-        data = payload.get("data", payload) if isinstance(payload, Mapping) else {}
+        data = cast("Mapping[str, Any]", payload.get("data", payload))
         run_id = str(data.get("id") or data.get("run_id") or "")
         if not run_id:
             raise PermanentError(self.service, "start_agent_run", "response had no run id")
@@ -133,7 +132,7 @@ class EuronClient(HttpAdapter):
         run = AgentRun(
             run_id=run_id,
             status=status,
-            output=output if isinstance(output, Mapping) else None,
+            output=cast("Mapping[str, Any]", output) if isinstance(output, Mapping) else None,
             error=str(error) if error else None,
             raw=dict(data),
         )

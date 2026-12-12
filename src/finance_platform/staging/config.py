@@ -15,7 +15,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, cast
 
 #: Roles an integration user may never hold. The platform never grants them, and a staging
 #: configuration that asks for them is refused rather than quietly honoured.
@@ -146,9 +146,9 @@ class DeploymentAuthority:
     api_secret_ref: str
 
     def __post_init__(self) -> None:
-        for label, reference in (
-            ("secret_ref", self.secret_ref),
-            ("api_secret_ref", self.api_secret_ref),
+        for label, reference in cast(
+            "tuple[tuple[str, object], ...]",
+            (("secret_ref", self.secret_ref), ("api_secret_ref", self.api_secret_ref)),
         ):
             if not isinstance(reference, str) or not reference.strip():
                 raise StagingConfigError(f"the deployment authority needs a {label}")
@@ -169,11 +169,14 @@ class PostingUnderTest:
     voucher_no: str
 
     def __post_init__(self) -> None:
-        for label, value in (
-            ("company", self.company),
-            ("currency", self.currency),
-            ("voucher_type", self.voucher_type),
-            ("voucher_no", self.voucher_no),
+        for label, value in cast(
+            "tuple[tuple[str, object], ...]",
+            (
+                ("company", self.company),
+                ("currency", self.currency),
+                ("voucher_type", self.voucher_type),
+                ("voucher_no", self.voucher_no),
+            ),
         ):
             if not isinstance(value, str) or not value.strip():
                 raise StagingConfigError(f"the posting under test needs a {label}")
@@ -219,7 +222,7 @@ def load(path: str | Path) -> StagingConfig:
     if not isinstance(raw, Mapping):
         raise StagingConfigError(f"{file} must contain an object")
     _refuse_inline_secrets(raw, where=str(file))
-    return from_mapping(raw)
+    return from_mapping(cast("Mapping[str, Any]", raw))
 
 
 def from_mapping(raw: Mapping[str, Any]) -> StagingConfig:
@@ -254,6 +257,7 @@ def from_mapping(raw: Mapping[str, Any]) -> StagingConfig:
             "the configuration must name a deployment_authority: the credential that configures the "
             "Site is not an integration user's"
         )
+    authority = cast("Mapping[str, Any]", authority)
     deployment_authority = DeploymentAuthority(
         secret_ref=str(authority.get("secret_ref") or ""),
         api_secret_ref=str(authority.get("api_secret_ref") or ""),
@@ -293,7 +297,7 @@ def from_mapping(raw: Mapping[str, Any]) -> StagingConfig:
 def _refuse_inline_secrets(raw: Any, *, where: str) -> None:
     """Any secret-shaped key must hold a reference, and a reference has a documented form."""
     if isinstance(raw, Mapping):
-        for key, value in raw.items():
+        for key, value in cast("Mapping[object, object]", raw).items():
             if str(key).lower() in SECRET_KEYS:
                 if not isinstance(value, str) or not value.startswith(("env:", "openbao:")):
                     raise StagingConfigError(
@@ -302,13 +306,14 @@ def _refuse_inline_secrets(raw: Any, *, where: str) -> None:
                     )
             _refuse_inline_secrets(value, where=where)
     elif isinstance(raw, list):
-        for entry in raw:
+        for entry in cast("list[object]", raw):
             _refuse_inline_secrets(entry, where=where)
 
 
 def _company(entry: Any) -> CompanyConfig:
     if not isinstance(entry, Mapping):
         raise StagingConfigError(f"a company entry must be an object, not {entry!r}")
+    entry = cast("Mapping[str, Any]", entry)
     return CompanyConfig(
         name=_text(entry, "name"), currency=_text(entry, "currency")
     )
@@ -317,6 +322,7 @@ def _company(entry: Any) -> CompanyConfig:
 def _user(entry: Any) -> IntegrationUser:
     if not isinstance(entry, Mapping):
         raise StagingConfigError(f"an integration user must be an object, not {entry!r}")
+    entry = cast("Mapping[str, Any]", entry)
     raw_roles = _list(entry, "roles")
     if not all(isinstance(role, str) and role.strip() for role in raw_roles):
         raise StagingConfigError(f"{entry.get('name')!r} roles must be non-empty role names")
@@ -343,7 +349,7 @@ def _secret_reference(reference: str, *, where: str) -> str:
     value is the password, and guessing a credential is how the wrong one gets used. A literal is
     refused outright: a configuration file is committed.
     """
-    if not isinstance(reference, str) or not reference.strip():
+    if not isinstance(cast("object", reference), str) or not reference.strip():
         raise StagingConfigError(f"{where} must be a reference (env:NAME or openbao:path#field)")
     reference = reference.strip()
     if reference.startswith("env:"):
@@ -370,6 +376,7 @@ def _posting(raw: Any) -> "PostingUnderTest | None":
         return None
     if not isinstance(raw, Mapping):
         raise StagingConfigError("posting must be an object when it is present")
+    raw = cast("Mapping[str, Any]", raw)
     if "snapshot_path" in raw:
         raise StagingConfigError(
             "posting.snapshot_path is not approval evidence; C11 requires an authoritative durable "
@@ -386,6 +393,7 @@ def _posting(raw: Any) -> "PostingUnderTest | None":
 def _extension(raw: Any) -> ExtensionSpec:
     if not isinstance(raw, Mapping):
         raise StagingConfigError("the Site extension must be described as an object")
+    raw = cast("Mapping[str, Any]", raw)
     name = _text(raw, "name")
     if name != "finance_platform_staging":
         raise StagingConfigError(
@@ -421,7 +429,7 @@ def _list(raw: Mapping[str, Any], key: str) -> list[Any]:
         return []
     if not isinstance(value, list):
         raise StagingConfigError(f"{key} must be a list")
-    return value
+    return cast("list[Any]", value)
 
 
 def _is_loopback(url: str) -> bool:

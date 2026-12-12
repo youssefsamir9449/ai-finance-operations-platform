@@ -12,7 +12,7 @@ import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 
-from typing import Mapping, Sequence
+from typing import Any, Mapping, Sequence, cast
 
 from .config import ASSIGNABLE_ROLES
 
@@ -95,42 +95,57 @@ def parse_pytest_result(name: str, return_code: int, output: str) -> Outcome:
     return Outcome(name, "FAIL", f"pytest exited with status {return_code}")
 
 
-def parse_users(raw: str) -> list[dict]:
+def parse_users(raw: str) -> list[dict[str, Any]]:
     try:
         users = json.loads(raw)
     except (TypeError, json.JSONDecodeError) as exc:
         raise AcceptanceError("FINPLAT_STAGING_USERS must be valid JSON.") from exc
     if not isinstance(users, list) or not users:
         raise AcceptanceError("FINPLAT_STAGING_USERS must be a non-empty JSON list.")
-    names, normalized = set(), []
-    for index, entry in enumerate(users):
-        if not isinstance(entry, dict) or set(entry) != {"user", "roles", "companies"}:
+    names: set[str] = set()
+    normalized: list[dict[str, Any]] = []
+    for index, entry in enumerate(cast("list[object]", users)):
+        if not isinstance(entry, dict) or set(cast("Mapping[str, Any]", entry)) != {
+            "user",
+            "roles",
+            "companies",
+        }:
             raise AcceptanceError(f"FINPLAT_STAGING_USERS entry {index + 1} must contain exactly user, roles and companies.")
-        user, roles, companies = entry["user"], entry["roles"], entry["companies"]
+        entry_object = cast("Mapping[str, Any]", entry)
+        user, roles, companies = (
+            entry_object["user"],
+            entry_object["roles"],
+            entry_object["companies"],
+        )
         if not isinstance(user, str) or not user.strip() or user in names or user in {"Administrator", "Guest", "frappe"}:
             raise AcceptanceError(f"FINPLAT_STAGING_USERS entry {index + 1} has an invalid or duplicate user.")
         names.add(user)
-        if (not isinstance(roles, list) or not roles or len(roles) != len(set(roles))
-                or any(not isinstance(role, str) or role not in ASSIGNABLE_ROLES for role in roles)):
+        role_names = cast("list[object]", roles) if isinstance(roles, list) else None
+        if (role_names is None or not role_names or len(role_names) != len(set(role_names))
+                or any(not isinstance(role, str) or role not in ASSIGNABLE_ROLES for role in role_names)):
             raise AcceptanceError(f"FINPLAT_STAGING_USERS entry {index + 1} has invalid roles.")
-        if (not isinstance(companies, list) or not companies or len(companies) != len(set(companies))
-                or any(not isinstance(company, str) or not company.strip() for company in companies)):
+        company_names = cast("list[object]", companies) if isinstance(companies, list) else None
+        if (company_names is None or not company_names or len(company_names) != len(set(company_names))
+                or any(not isinstance(company, str) or not company.strip() for company in company_names)):
             raise AcceptanceError(f"FINPLAT_STAGING_USERS entry {index + 1} has invalid Companies.")
-        normalized.append({"user": user, "roles": list(roles), "companies": list(companies)})
+        normalized.append(
+            {"user": user, "roles": list(role_names), "companies": list(company_names)}
+        )
     return normalized
 
 
-def build_mutating_user_targets(users: Sequence[Mapping]) -> list[dict]:
+def build_mutating_user_targets(users: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     if not isinstance(users, (list, tuple)) or len(users) < 2:
         raise AcceptanceError("Mutating acceptance requires at least two dedicated integration users.")
-    role_pool = set()
+    role_pool: set[str] = set()
     for entry in users:
         roles, companies = entry.get("roles"), entry.get("companies")
-        if (not isinstance(roles, list) or not roles or
-                any(not isinstance(role, str) or role not in ASSIGNABLE_ROLES for role in roles) or
-                len(roles) != len(set(roles)) or not isinstance(companies, list) or not companies):
+        role_names = cast("list[object]", roles) if isinstance(roles, list) else None
+        if (role_names is None or not role_names or
+                any(not isinstance(role, str) or role not in ASSIGNABLE_ROLES for role in role_names) or
+                len(role_names) != len(set(role_names)) or not isinstance(companies, list) or not companies):
             raise AcceptanceError("Mutating acceptance requires non-empty allowed roles and Companies.")
-        role_pool.update(roles)
+        role_pool.update(cast("list[str]", role_names))
     pool = sorted(role_pool)
     if len(pool) < 2:
         raise AcceptanceError("Mutating acceptance requires two distinct roles already assigned within the integration-user set.")
@@ -139,13 +154,19 @@ def build_mutating_user_targets(users: Sequence[Mapping]) -> list[dict]:
                  if a != b and ([a] != current_a or [b] != current_b)), None)
     if pair is None:
         raise AcceptanceError("No existing-role target pair can create a real state transition.")
-    targets = [{"user": item["user"], "roles": list(item["roles"]), "companies": list(item["companies"])}
-               for item in users]
+    targets: list[dict[str, Any]] = [
+        {
+            "user": item["user"],
+            "roles": list(item["roles"]),
+            "companies": list(item["companies"]),
+        }
+        for item in users
+    ]
     targets[0]["roles"], targets[1]["roles"] = [pair[0]], [pair[1]]
     return targets
 
 
-def validate_environment(mode: str, env: Mapping[str, str]) -> list[dict]:
+def validate_environment(mode: str, env: Mapping[str, str]) -> list[dict[str, Any]]:
     if mode not in {"preflight", "read-only", "mutating"}:
         raise AcceptanceError("Unknown acceptance mode.")
     missing = [name for name in REQUIRED if not str(env.get(name, "")).strip()]
@@ -170,7 +191,8 @@ def validate_environment(mode: str, env: Mapping[str, str]) -> list[dict]:
 
 
 def build_read_only_test_plan(env: Mapping[str, str]) -> tuple[list[str], list[tuple[str, str]]]:
-    selected, not_run = list(CORE_READ_ONLY), []
+    selected: list[str] = list(CORE_READ_ONLY)
+    not_run: list[tuple[str, str]] = []
     for name, required in OPTIONAL:
         missing = [key for key in required if not str(env.get(key, "")).strip()]
         if missing:
@@ -192,13 +214,16 @@ def sanitize(reason: str, env: Mapping[str, str]) -> str:
         users = json.loads(str(env.get("FINPLAT_STAGING_USERS", "[]")))
     except (TypeError, json.JSONDecodeError):
         users = []
-    for user in users if isinstance(users, list) else []:
+    for user in cast("list[object]", users) if isinstance(users, list) else []:
         if isinstance(user, dict):
+            user = cast("Mapping[str, Any]", user)
             for key in ("user", "roles", "companies"):
                 value = user.get(key)
                 secrets += [value] if isinstance(value, str) else value if isinstance(value, list) else []
     safe = reason
-    for value in sorted((x for x in secrets if isinstance(x, str) and x), key=len, reverse=True):
+    for value in sorted(
+        (x for x in secrets if isinstance(cast("object", x), str) and x), key=len, reverse=True
+    ):
         safe = safe.replace(value, "<redacted>")
     safe = re.sub(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", "<redacted-email>", safe)
     return safe[:500]
@@ -212,49 +237,71 @@ def safe(value: object, pattern: str = r"[A-Za-z0-9_.:+-]{1,160}") -> str:
     return value if isinstance(value, str) and re.fullmatch(pattern, value) else "<unavailable>"
 
 
-def evidence_summary(data: Mapping, sha: str = "") -> str:
+def evidence_summary(data: Mapping[str, Any], sha: str = "") -> str:
     lines = ["LIVE ACCEPTANCE EVIDENCE", "Commit: " + (safe(sha, r"[0-9a-f]{40}") if sha else "local run")]
     identity, runtime = data.get("site_identity"), data.get("mariadb_runtime")
     if isinstance(identity, dict):
+        identity = cast("Mapping[str, Any]", identity)
         lines.append(f"Site: Frappe {safe(identity.get('frappe_version'))}; extension {safe(identity.get('extension_version'))}")
     users = data.get("integration_user_state")
     if isinstance(users, dict):
+        users = cast("Mapping[str, Any]", users)
         lines.append(f"Integration users: {count(users.get('integration_user_count'))}; roles: {count(users.get('role_count'))}; Company permissions: {count(users.get('company_permission_count'))}")
     if isinstance(runtime, dict):
+        runtime = cast("Mapping[str, Any]", runtime)
         lines.append(f"MariaDB: {safe(runtime.get('server_version'))}; session isolation: {safe(runtime.get('transaction_isolation'))}")
         engines = runtime.get("table_engines", {})
         if isinstance(engines, dict):
+            engines = cast("Mapping[str, Any]", engines)
             lines.append("Engines: " + ", ".join(f"{k}={safe(engines.get(k))}" for k in ("tabUser", "tabHas Role", "tabUser Permission")))
         index = runtime.get("user_permission_index", {})
         if isinstance(index, dict):
-            cols = index.get("columns", [])
-            cols = [safe(c, r"[A-Za-z0-9_$-]{1,100}") for c in cols] if isinstance(cols, list) else []
+            index = cast("Mapping[str, Any]", index)
+            reported_cols = index.get("columns")
+            cols = (
+                [safe(column, r"[A-Za-z0-9_$-]{1,100}") for column in cast("list[object]", reported_cols)]
+                if isinstance(reported_cols, list)
+                else []
+            )
             lines.append("Selected index: " + safe(index.get("index_name"), r"[A-Za-z0-9_$-]{1,100}") + "; " + safe(index.get("index_type")) + f"; columns={cols}")
     for key, label, field in (("company_read", "Company rows", "matching_records"),
                               ("non_company_permissions", "Non-Company permission rows", "row_count")):
         item = data.get(key)
         if isinstance(item, dict):
+            item = cast("Mapping[str, Any]", item)
             lines.append(f"{label}: {count(item.get(field))}")
     for key, label in (("gl_precision", "GL precision"),):
         item = data.get(key)
         if isinstance(item, dict):
+            item = cast("Mapping[str, Any]", item)
             lines.append(f"{label}: debit={count(item.get('debit_precision'))}; credit={count(item.get('credit_precision'))}")
     item = data.get("voucher_gl")
     if isinstance(item, dict):
+        item = cast("Mapping[str, Any]", item)
         lines.append(f"Submitted voucher/GL: submitted={bool(item.get('submitted'))}; rows={count(item.get('gl_entry_count'))}; stable={bool(item.get('count_stable'))}; Company-attributed={bool(item.get('company_attributed'))}")
     for key, label in (("apply_restore", "Apply/CAS"), ("non_company_preservation", "Non-Company preservation")):
         item = data.get(key)
         if isinstance(item, dict):
+            item = cast("Mapping[str, Any]", item)
             lines.append(f"{label}: {item}")
     item = data.get("concurrent_restore")
     if isinstance(item, dict):
+        item = cast("Mapping[str, Any]", item)
         lines.append(f"Concurrent restore: winner={safe(item.get('winner'))}; loser={safe(item.get('loser'))}; HTTP={count(item.get('loser_http_status'))}; readback={bool(item.get('winner_readback_verified'))}")
     item = data.get("client_rollback")
     if isinstance(item, dict):
+        item = cast("Mapping[str, Any]", item)
         lines.append(f"Client rollback: {item}")
     cleanup = data.get("cleanup")
     if isinstance(cleanup, list):
-        lines.append("Cleanup: " + ", ".join(safe(x.get("outcome")) for x in cleanup if isinstance(x, dict)))
+        lines.append(
+            "Cleanup: "
+            + ", ".join(
+                safe(cast("Mapping[str, Any]", entry).get("outcome"))
+                for entry in cast("list[object]", cleanup)
+                if isinstance(entry, dict)
+            )
+        )
     return "\n".join(lines)
 
 
@@ -262,6 +309,7 @@ def validate_mutating_evidence(evidence: object) -> list[str]:
     """Validate the exact facts and per-test cleanup records required for mutating acceptance."""
     if not isinstance(evidence, Mapping):
         return ["evidence root must be an object"]
+    evidence = cast("Mapping[str, Any]", evidence)
 
     errors: list[str] = []
     allowed_keys = set(EVIDENCE_KEYS.values()) | {"cleanup"}
@@ -269,11 +317,12 @@ def validate_mutating_evidence(evidence: object) -> list[str]:
         errors.append("unexpected top-level evidence keys")
 
     apply_restore = evidence.get("apply_restore")
-    if not isinstance(apply_restore, Mapping) or set(apply_restore) != {
-        "state_transition", "stale_cas_conflict_http_status"
-    }:
+    if not isinstance(apply_restore, Mapping) or set(
+        cast("Mapping[str, Any]", apply_restore)
+    ) != {"state_transition", "stale_cas_conflict_http_status"}:
         errors.append("apply_restore evidence is missing, malformed, or has unexpected fields")
     else:
+        apply_restore = cast("Mapping[str, Any]", apply_restore)
         if apply_restore.get("state_transition") is not True:
             errors.append("apply_restore.state_transition must be true")
         status = apply_restore.get("stale_cas_conflict_http_status")
@@ -281,21 +330,23 @@ def validate_mutating_evidence(evidence: object) -> list[str]:
             errors.append("apply_restore.stale_cas_conflict_http_status must be 409")
 
     preservation = evidence.get("non_company_preservation")
-    if not isinstance(preservation, Mapping) or set(preservation) != {
-        "state_transition", "restoration_verified", "preserved"
-    }:
+    if not isinstance(preservation, Mapping) or set(
+        cast("Mapping[str, Any]", preservation)
+    ) != {"state_transition", "restoration_verified", "preserved"}:
         errors.append("non_company_preservation evidence is missing, malformed, or has unexpected fields")
     else:
+        preservation = cast("Mapping[str, Any]", preservation)
         for field in ("state_transition", "restoration_verified", "preserved"):
             if preservation.get(field) is not True:
                 errors.append(f"non_company_preservation.{field} must be true")
 
     concurrent = evidence.get("concurrent_restore")
-    if not isinstance(concurrent, Mapping) or set(concurrent) != {
-        "winner", "loser", "loser_http_status", "winner_readback_verified"
-    }:
+    if not isinstance(concurrent, Mapping) or set(
+        cast("Mapping[str, Any]", concurrent)
+    ) != {"winner", "loser", "loser_http_status", "winner_readback_verified"}:
         errors.append("concurrent_restore evidence is missing, malformed, or has unexpected fields")
     else:
+        concurrent = cast("Mapping[str, Any]", concurrent)
         winner, loser = concurrent.get("winner"), concurrent.get("loser")
         if winner not in ("target_a", "target_b"):
             errors.append("concurrent_restore.winner must be target_a or target_b")
@@ -313,9 +364,12 @@ def validate_mutating_evidence(evidence: object) -> list[str]:
         "confirmed_journal_restored", "stale_journal_refused",
         "unconfirmed_journals_refused", "independent_readback_verified",
     }
-    if not isinstance(rollback, Mapping) or set(rollback) != rollback_fields:
+    if not isinstance(rollback, Mapping) or set(
+        cast("Mapping[str, Any]", rollback)
+    ) != rollback_fields:
         errors.append("client_rollback evidence is missing, malformed, or has unexpected fields")
     else:
+        rollback = cast("Mapping[str, Any]", rollback)
         for field in sorted(rollback_fields):
             if rollback.get(field) is not True:
                 errors.append(f"client_rollback.{field} must be true")
@@ -324,19 +378,20 @@ def validate_mutating_evidence(evidence: object) -> list[str]:
     if not isinstance(cleanup, list):
         errors.append("cleanup evidence must be a list of exactly four per-test records")
     else:
-        if len(cleanup) != len(MUTATING_TESTS):
+        if len(cast("list[object]", cleanup)) != len(MUTATING_TESTS):
             errors.append("cleanup evidence must contain exactly four records")
         seen_tests: set[str] = set()
         allowed_outcomes = (
             "original-state-noop",
             "restored-and-independently-verified",
         )
-        for index, item in enumerate(cleanup, start=1):
-            if not isinstance(item, Mapping) or set(item) != {
-                "test", "outcome", "non_company_baseline_verified"
-            }:
+        for index, raw_item in enumerate(cast("list[object]", cleanup), start=1):
+            if not isinstance(raw_item, Mapping) or set(
+                cast("Mapping[str, Any]", raw_item)
+            ) != {"test", "outcome", "non_company_baseline_verified"}:
                 errors.append(f"cleanup record {index} is malformed or has unexpected fields")
                 continue
+            item = cast("Mapping[str, Any]", raw_item)
             test_name = item.get("test")
             if not isinstance(test_name, str) or test_name not in MUTATING_TESTS:
                 errors.append(f"cleanup record {index} has an unexpected test identity")
@@ -419,15 +474,16 @@ def run_acceptance(mode: str, environ: Mapping[str, str] | None = None) -> int:
             evidence = {}
         if not isinstance(evidence, Mapping):
             evidence = {}
-        missing = sorted({EVIDENCE_KEYS[name] for name in readonly_names} - set(evidence))
+        evidence_map = cast("Mapping[str, Any]", evidence)
+        missing = sorted({EVIDENCE_KEYS[name] for name in readonly_names} - set(evidence_map))
         if missing:
             print("Required read-only evidence missing: " + ", ".join(missing))
-            print(evidence_summary(evidence, str(env.get("GITHUB_SHA", ""))))
+            print(evidence_summary(cast("Mapping[str, Any]", evidence), str(env.get("GITHUB_SHA", ""))))
             return 1
         if mode != "mutating":
             for name, reason in not_run:
                 print(f"[NOT RUN] {name}: {reason}")
-            print(evidence_summary(evidence, str(env.get("GITHUB_SHA", ""))))
+            print(evidence_summary(cast("Mapping[str, Any]", evidence), str(env.get("GITHUB_SHA", ""))))
             print("READ-ONLY ACCEPTANCE: PASS for selected checks; unconfigured evidence remains unverified.")
             return 0
 
@@ -436,7 +492,7 @@ def run_acceptance(mode: str, environ: Mapping[str, str] | None = None) -> int:
         mutation_env[MUTATION[0]] = mutation_env[MUTATION[1]] = "1"
         if not run_suite("Mutating acceptance", MUTATING_TESTS, mutation_env, fail_fast=True):
             try:
-                print(evidence_summary(json.loads(path.read_text(encoding="utf-8")), str(env.get("GITHUB_SHA", ""))))
+                print(evidence_summary(cast("Mapping[str, Any]", json.loads(path.read_text(encoding="utf-8"))), str(env.get("GITHUB_SHA", ""))))
             except (OSError, json.JSONDecodeError):
                 pass
             print("MUTATING LIVE ACCEPTANCE: FAILED/INCOMPLETE.")
@@ -445,14 +501,14 @@ def run_acceptance(mode: str, environ: Mapping[str, str] | None = None) -> int:
             evidence = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             evidence = {}
-        evidence_errors = validate_mutating_evidence(evidence)
+        evidence_errors = validate_mutating_evidence(cast("Mapping[str, Any]", evidence))
         if evidence_errors:
             print("Mutating evidence invalid: " + "; ".join(evidence_errors))
-            print(evidence_summary(evidence, str(env.get("GITHUB_SHA", ""))))
+            print(evidence_summary(cast("Mapping[str, Any]", evidence), str(env.get("GITHUB_SHA", ""))))
             return 1
         for name, reason in not_run:
             print(f"[NOT RUN] {name}: {reason}")
-        print(evidence_summary(evidence, str(env.get("GITHUB_SHA", ""))))
+        print(evidence_summary(cast("Mapping[str, Any]", evidence), str(env.get("GITHUB_SHA", ""))))
         print("MUTATING LIVE ACCEPTANCE: PASS; four tests and four safe cleanup outcomes verified.")
         print("Gate changes require a separate evidence review.")
         return 0

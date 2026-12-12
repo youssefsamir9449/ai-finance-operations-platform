@@ -45,8 +45,9 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from typing import Any, Mapping, Sequence
-from urllib.parse import unquote
+from typing import Any, Callable, Mapping, Sequence, cast
+
+import httpx
 
 from finance_platform.domain.idempotency import (
     IdempotentWriter,
@@ -66,15 +67,17 @@ from finance_platform.integrations.erpnext.completeness import (
     read_complete,
 )
 from finance_platform.integrations.frappe.client import (
+    DoctypeProbe,
     FrappeClient,
     ResourceRoute,
-    _json,
-    _normalise_url,
+    json_parameter,
+    normalise_url,
     resource_route,
 )
 from finance_platform.security.authorization import (
     AgencyAuthorizer,
     AgencyContext,
+    AuthorizationBoundary,
     DenyAllAuthorizer,
     OperationAuthorizer,
 )
@@ -197,7 +200,9 @@ class _AgencySiteClient(FrappeClient):
         """The Company this client may act for, from the authority it was composed with."""
         return str(getattr(self._authorizer, "company", "") or "")
 
-    def ensure_authorizer(self, authorizer, *, allow_same_authority: bool = True) -> None:  # type: ignore[no-untyped-def]
+    def ensure_authorizer(
+        self, authorizer: OperationAuthorizer, *, allow_same_authority: bool = True
+    ) -> None:
         """Only an agency boundary may drive the agency Site's client.
 
         `DenyAllAuthorizer` is allowed because it is the unbound state: it authorizes nothing, so
@@ -230,7 +235,9 @@ class _AgencySiteClient(FrappeClient):
             )
         return parsed
 
-    def _conditional_update_request(self, method, path, *, json, **kw):  # type: ignore[no-untyped-def]
+    def _conditional_update_request(
+        self, method: str, path: str, *, json: Any | None, **kw: Any
+    ) -> dict[str, Any]:
         """The one RPC this transport sends: a Site-side, Company-checked conditional update.
 
         Everything about the call is decided here, before it is built: the route is this exact path
@@ -250,6 +257,7 @@ class _AgencySiteClient(FrappeClient):
             raise AgencyRequestRefused(
                 "conditional update", "the Site-side update takes one object of parameters"
             )
+        json = cast("Mapping[str, Any]", json)
         unknown = set(json) - {"doctype", "name", "values", "company"}
         if unknown:
             raise AgencyRequestRefused(
@@ -272,6 +280,7 @@ class _AgencySiteClient(FrappeClient):
             raise AgencyRequestRefused(
                 "conditional update", "an update must carry the fields it changes"
             )
+        values = cast("Mapping[str, Any]", values)
         forbidden = set(values) & {"company", "name", "doctype", "modified", "owner"}
         if forbidden:
             raise AgencyRequestRefused(
@@ -316,12 +325,13 @@ class _AgencySiteClient(FrappeClient):
                 "staging extension before writing Company-scoped documents",
             ) from exc
         body = json_body(response, service=self.service, operation="conditional update")
-        message = body.get("message") if isinstance(body, Mapping) else None
+        message = cast("Mapping[str, Any]", body).get("message") if isinstance(body, Mapping) else None
         if not isinstance(message, Mapping):
             raise AgencyRequestRefused(
                 "conditional update",
                 "the Site's answer does not carry a result object, so nothing can be confirmed",
             )
+        message = cast("Mapping[str, Any]", message)
         answered = str(message.get("company") or "")
         if answered != company:
             raise AgencyRequestRefused(
@@ -335,12 +345,15 @@ class _AgencySiteClient(FrappeClient):
                 f"the Site did not confirm the update: {message.get('reason') or message!r}",
             )
         return dict(message)
-    def _complete_read_request(self, method, path, *, json, **kw):  # type: ignore[no-untyped-def]
+    def _complete_read_request(
+        self, method: str, path: str, *, json: Any | None, **kw: Any
+    ) -> list[dict[str, Any]]:
         """Read one complete set through the exact permission-aware Site-side endpoint."""
         if str(method).upper() != "POST":
             raise AgencyRequestRefused("complete agency read", "the Site-side complete read is POST-only")
         if not isinstance(json, Mapping):
             raise AgencyRequestRefused("complete agency read", "the Site-side read takes one object")
+        json = cast("Mapping[str, Any]", json)
         allowed = {"doctype", "filters", "fields", "company"}
         unknown = set(json) - allowed
         if unknown or set(json) != allowed:
@@ -400,11 +413,12 @@ class _AgencySiteClient(FrappeClient):
             ) from exc
 
         body = json_body(response, service=self.service, operation="complete agency read")
-        message = body.get("message") if isinstance(body, Mapping) else None
-        if not isinstance(message, Mapping) or message.get("doctype") != doctype:
+        message = cast("Mapping[str, Any]", body).get("message") if isinstance(body, Mapping) else None
+        if not isinstance(message, Mapping) or cast("Mapping[str, Any]", message).get("doctype") != doctype:
             raise MalformedResponse(
                 self.service, "complete agency read", "the Site did not return the expected result object"
             )
+        message = cast("Mapping[str, Any]", message)
         if message.get("company") != company:
             raise MalformedResponse(
                 self.service, "complete agency read", "the Site answered for a different Company"
@@ -420,29 +434,31 @@ class _AgencySiteClient(FrappeClient):
             raise MalformedResponse(
                 self.service, "complete agency read", "the Site result does not contain a row list"
             )
-        if len(rows) > AGENCY_LIST_MAX_ROWS:
+        row_objects = cast("list[object]", rows)
+        if len(row_objects) > AGENCY_LIST_MAX_ROWS:
             raise MalformedResponse(
                 self.service, "complete agency read", "the Site exceeded the 500-row maximum"
             )
-        for index, row in enumerate(rows):
+        for index, row in enumerate(row_objects):
             if not isinstance(row, Mapping):
                 raise MalformedResponse(
                     self.service, "complete agency read", f"row {index} is not an object"
                 )
+            row_object = cast("Mapping[str, Any]", row)
             if doctype in self.COMPANY_SCOPED_DOCTYPES:
-                self._check_record_company(doctype, row, "complete agency read")
-        return rows
+                self._check_record_company(doctype, row_object, "complete agency read")
+        return [dict(cast("Mapping[str, Any]", row)) for row in row_objects]
 
     def complete_documents(
         self,
         doctype: str,
-        filters,
+        filters: Sequence[Sequence[Any]],
         *,
-        fields,
+        fields: Sequence[str],
         operation: str,
     ) -> list[dict[str, Any]]:
         """One named Site-side request returns the complete bounded set or refuses it."""
-        return self.request(
+        return self._complete_read_request(
             "POST",
             AGENCY_COMPLETE_READ_PATH,
             json={
@@ -451,11 +467,9 @@ class _AgencySiteClient(FrappeClient):
                 "fields": list(fields),
                 "company": self.company if doctype in self.COMPANY_SCOPED_DOCTYPES else None,
             },
-            idempotent=False,
-            operation=operation,
         )
 
-    def _scoped_filters(self, filters, operation: str):  # type: ignore[no-untyped-def]
+    def _scoped_filters(self, filters: Sequence[Any] | None, operation: str) -> list[Any]:
         """The caller's filters plus the agency Company, never a caller's Company.
 
         A caller that already names a Company is checked rather than trusted: a filter for another
@@ -468,9 +482,10 @@ class _AgencySiteClient(FrappeClient):
             )
         conditions = list(filters or [])
         for condition in conditions:
-            if not isinstance(condition, (list, tuple)) or len(condition) < 3:
+            parts = cast("Sequence[Any]", condition) if isinstance(condition, (list, tuple)) else None
+            if parts is None or len(parts) < 3:
                 raise AgencyRequestRefused(operation, f"{condition!r} is not a filter condition")
-            fieldname, operator, value = condition[0], condition[1], condition[2]
+            fieldname, operator, value = parts[0], parts[1], parts[2]
             if str(fieldname) != "company":
                 continue
             if str(operator) != "=" or str(value) != company:
@@ -483,7 +498,9 @@ class _AgencySiteClient(FrappeClient):
             return conditions
         return [*conditions, ["company", "=", company]]
 
-    def _check_written_company(self, doctype: str, document, operation: str) -> None:  # type: ignore[no-untyped-def]
+    def _check_written_company(
+        self, doctype: str, document: Mapping[str, Any] | None, operation: str
+    ) -> None:
         if doctype not in self.COMPANY_SCOPED_DOCTYPES:
             return
         company = self.company
@@ -501,7 +518,9 @@ class _AgencySiteClient(FrappeClient):
                 f"Company {company!r}, not {supplied or 'no Company'!r}",
             )
 
-    def _check_record_company(self, doctype: str, document, operation: str) -> None:  # type: ignore[no-untyped-def]
+    def _check_record_company(
+        self, doctype: str, document: Mapping[str, Any] | None, operation: str
+    ) -> None:
         if doctype not in self.COMPANY_SCOPED_DOCTYPES:
             return
         company = self.company
@@ -517,7 +536,9 @@ class _AgencySiteClient(FrappeClient):
                 f"Company {company!r}, not {supplied or 'no Company'!r}",
             )
 
-    def _check_answer(self, route: str, doctype: str, response, operation: str) -> None:  # type: ignore[no-untyped-def]
+    def _check_answer(
+        self, route: str, doctype: str, response: httpx.Response, operation: str
+    ) -> None:
         """A filter is what was asked for; the answer is what was received. Check the answer."""
         if doctype not in self.COMPANY_SCOPED_DOCTYPES:
             return
@@ -527,7 +548,8 @@ class _AgencySiteClient(FrappeClient):
             # Not JSON: the typed method's envelope validation refuses it, so there is no row to
             # attribute here and nothing is returned to a caller.
             return
-        data = body.get("data") if isinstance(body, Mapping) else None
+        envelope = cast("Mapping[str, Any]", body) if isinstance(body, Mapping) else None
+        data = envelope.get("data") if envelope is not None else None
         if route in {"get", "create", "update"}:
             # A written document whose answer names another Company is not the document this
             # transport is allowed to have written, so it is refused rather than reported as a
@@ -535,11 +557,25 @@ class _AgencySiteClient(FrappeClient):
             self._check_record_company(doctype, data, operation)
             return
         if route == "list" and isinstance(data, list):
-            for row in data:
-                self._check_record_company(doctype, row, operation)
+            for row in cast("list[object]", data):
+                self._check_record_company(
+                    doctype, cast("Mapping[str, Any]", row) if isinstance(row, Mapping) else None, operation
+                )
 
-    def request(self, method, path, *, params=None, json=None, **kw):  # type: ignore[no-untyped-def]
+    def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: Mapping[str, Any] | None = None,
+        json: Any | None = None,
+        **kw: Any,
+    ) -> Any:
         """Send one request for the agency Site, or refuse it.
+
+        The two Site-side RPC paths answer with the document they validated rather than with the
+        transport's response, so this returns the framework response for resource routes and the
+        parsed result for those two.
 
         This is the choke point, and it is the whole boundary: the route, the DocType, the Company
         filter, the fields needed to attribute the answer, the Company on a written document and the
@@ -575,11 +611,11 @@ class _AgencySiteClient(FrappeClient):
                 )
             if route.operation in {"list", "count"}:
                 filters = _load_json_param(scoped_params.get("filters"), "filters", operation)
-                scoped_params["filters"] = _json(self._scoped_filters(filters, operation))
+                scoped_params["filters"] = json_parameter(self._scoped_filters(filters, operation))
                 if route.operation == "list":
                     fields = _load_json_param(scoped_params.get("fields"), "fields", operation)
                     if fields is not None and "company" not in fields:
-                        scoped_params["fields"] = _json([*fields, "company"])
+                        scoped_params["fields"] = json_parameter([*fields, "company"])
             elif route.operation == "create":
                 self._check_written_company(doctype, json, operation)
             elif route.operation == "update":
@@ -615,22 +651,30 @@ class _AgencySiteClient(FrappeClient):
         afterwards. What it does not prove is anything about the Site's own correctness - that is Gate
         A18, which needs a real Site.
         """
-        return self.request(
+        return self._conditional_update_request(
             "POST",
             CONDITIONAL_UPDATE_PATH,
             json={"doctype": doctype, "name": name, "values": dict(values), "company": self.company},
-            idempotent=False,
-            operation=f"conditional update {doctype}",
         )
 
     # -- reads ------------------------------------------------------------
-    def find_documents(self, doctype, filters, *, fields=None, **kw):  # type: ignore[no-untyped-def]
+    def find_documents(
+        self,
+        doctype: str,
+        filters: Sequence[Sequence[Any]],
+        *,
+        fields: Sequence[str] | None = None,
+        **kw: Any,
+    ) -> list[Mapping[str, Any]]:
         """A list read. The Company filter is added by `request()`; the field is not the caller's."""
         rows = super().find_documents(doctype, filters, fields=fields, **kw)
         if doctype in self.COMPANY_SCOPED_DOCTYPES and fields is not None and "company" not in fields:
             # `request()` added `company` so each row could be attributed; a caller that did not ask
             # for it does not receive it.
-            rows = [{k: v for k, v in row.items() if k != "company"} for row in rows]
+            stripped: list[Mapping[str, Any]] = [
+                {key: value for key, value in row.items() if key != "company"} for row in rows
+            ]
+            return stripped
         return rows
 
 
@@ -666,21 +710,23 @@ class AgencySiteTransport:
         return self.__site.base_url
 
     @property
-    def authorizer(self):  # type: ignore[no-untyped-def]
+    def authorizer(self) -> OperationAuthorizer:
         return self.__site.authorizer
 
     @property
-    def boundary(self):  # type: ignore[no-untyped-def]
+    def boundary(self) -> AuthorizationBoundary:
         return self.__site.boundary
 
     @property
     def company(self) -> str:
         return self.__site.company
 
-    def ensure_authorizer(self, authorizer, *, allow_same_authority: bool = True) -> None:  # type: ignore[no-untyped-def]
+    def ensure_authorizer(
+        self, authorizer: OperationAuthorizer, *, allow_same_authority: bool = True
+    ) -> None:
         self.__site.ensure_authorizer(authorizer, allow_same_authority=allow_same_authority)
 
-    def bind_authorizer(self, authorizer) -> None:  # type: ignore[no-untyped-def]
+    def bind_authorizer(self, authorizer: OperationAuthorizer) -> None:
         self.__site.bind_authorizer(authorizer)
 
     def close(self) -> None:
@@ -690,13 +736,20 @@ class AgencySiteTransport:
     def get_document(self, doctype: str, name: str) -> dict[str, Any]:
         return self.__site.get_document(doctype, name)
 
-    def find_documents(self, doctype, filters, *, fields=None, **kw):  # type: ignore[no-untyped-def]
+    def find_documents(
+        self,
+        doctype: str,
+        filters: Sequence[Sequence[Any]],
+        *,
+        fields: Sequence[str] | None = None,
+        **kw: Any,
+    ) -> list[Mapping[str, Any]]:
         return self.__site.find_documents(doctype, filters, fields=fields, **kw)
 
-    def count_documents(self, doctype: str, filters) -> int:  # type: ignore[no-untyped-def]
+    def count_documents(self, doctype: str, filters: Sequence[Sequence[Any]]) -> int:
         return self.__site.count_documents(doctype, filters)
 
-    def create_document(self, doctype: str, document) -> dict[str, Any]:  # type: ignore[no-untyped-def]
+    def create_document(self, doctype: str, document: Mapping[str, Any]) -> dict[str, Any]:
         return self.__site.create_document(doctype, document)
 
     def conditional_company_update(
@@ -707,9 +760,9 @@ class AgencySiteTransport:
     def complete_documents(
         self,
         doctype: str,
-        filters,
+        filters: Sequence[Sequence[Any]],
         *,
-        fields,
+        fields: Sequence[str],
         operation: str,
     ) -> list[dict[str, Any]]:
         return self.__site.complete_documents(
@@ -719,20 +772,22 @@ class AgencySiteTransport:
             operation=operation,
         )
 
-    def update_document(self, doctype: str, name: str, document) -> dict[str, Any]:  # type: ignore[no-untyped-def]
+    def update_document(
+        self, doctype: str, name: str, document: Mapping[str, Any]
+    ) -> dict[str, Any]:
         return self.__site.update_document(doctype, name, document)
 
     def doctype_available(self, doctype: str) -> bool:
         return self.__site.doctype_available(doctype)
 
-    def probe_doctype(self, doctype: str):  # type: ignore[no-untyped-def]
+    def probe_doctype(self, doctype: str) -> DoctypeProbe:
         return self.__site.probe_doctype(doctype)
 
     def supports_field(self, doctype: str, fieldname: str) -> bool:
         return self.__site.supports_field(doctype, fieldname)
 
 
-def _load_json_param(raw, label: str, operation: str):  # type: ignore[no-untyped-def]
+def _load_json_param(raw: Any, label: str, operation: str) -> list[Any] | None:
     """A JSON-encoded list parameter, or a refusal. A shape the boundary cannot read is not sent."""
     if raw is None:
         return None
@@ -748,7 +803,7 @@ def _load_json_param(raw, label: str, operation: str):  # type: ignore[no-untype
         raise AgencyRequestRefused(
             operation, f"the {label} parameter must be a list, not {type(value).__name__}"
         )
-    return list(value)
+    return list(cast("Sequence[Any]", value))
 
 
 @dataclass(frozen=True)
@@ -766,14 +821,14 @@ def _text(value: object, label: str, operation: str) -> str:
     return value.strip()
 
 
-def _rows(rows: Sequence[Mapping[str, Any]] | None, label: str, operation: str) -> list[dict]:
+def _rows(rows: Sequence[object] | None, label: str, operation: str) -> list[dict[str, Any]]:
     if not rows:
         raise AgencyRequestRefused(operation, f"{label} must contain at least one row")
-    out: list[dict] = []
+    out: list[dict[str, Any]] = []
     for index, row in enumerate(rows):
         if not isinstance(row, Mapping):
             raise AgencyRequestRefused(operation, f"{label}[{index}] is not an object")
-        out.append(dict(row))
+        out.append(dict(cast("Mapping[str, Any]", row)))
     return out
 
 
@@ -782,7 +837,7 @@ class AgencyErpNext:
 
     def __init__(
         self,
-        transport: FrappeClient,
+        transport: AgencySiteTransport,
         *,
         company: str,
         site: str = "",
@@ -830,14 +885,14 @@ class AgencyErpNext:
                     "__init__",
                     "the authorization boundary and the adapter name different Companies",
                 )
-            if _normalise_url(getattr(self._authorizer, "transport_base_url", "")) != _normalise_url(
+            if normalise_url(getattr(self._authorizer, "transport_base_url", "")) != normalise_url(
                 self.site
             ):
                 raise AgencyRequestRefused(
                     "__init__",
                     "the authorization boundary and the adapter name different Sites",
                 )
-        if _normalise_url(getattr(transport, "base_url", "")) != _normalise_url(self.site):
+        if normalise_url(getattr(transport, "base_url", "")) != normalise_url(self.site):
             raise AgencyRequestRefused(
                 "__init__",
                 f"the transport talks to {getattr(transport, 'base_url', '')!r} but the adapter is "
@@ -862,7 +917,7 @@ class AgencyErpNext:
             )
         return self._writer
 
-    def _company(self, value: str, operation: str) -> str:
+    def _company(self, value: str | None, operation: str) -> str:
         """The agency's Company, or a refusal. Never a caller's choice."""
         if value is None or not str(value).strip():
             return self.company
@@ -912,7 +967,7 @@ class AgencyErpNext:
         key: str,
         doctype: str,
         payload: Mapping[str, Any],
-        find_existing,
+        find_existing: Callable[[], str | None] | None,
         identity_keyed: bool = False,
     ) -> WriteResult:
         """Create one draft through the durable writer, or return the one already recorded."""

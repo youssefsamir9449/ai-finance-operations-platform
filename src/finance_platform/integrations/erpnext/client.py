@@ -10,14 +10,14 @@ import json
 import re
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any, Mapping, Sequence
+from typing import Any, Mapping, Sequence, cast
 from urllib.parse import quote, unquote
 
+import httpx
 from pydantic import SecretStr
 
 from finance_platform.domain.finance_processes.ap_invoice import (
     PostingVerification,
-    SupplierInvoicePayload,
     financial_projection_of_document,
     first_projection_difference,
 )
@@ -153,11 +153,15 @@ class ErpNextCompanyBinding:
     currency: str
 
     def __post_init__(self) -> None:
-        for label, value in (
-            ("customer", self.customer_id), ("Site", self.site), ("Site URL", self.site_base_url),
-            ("credential reference", self.secret_path), ("legal entity", self.legal_entity),
-            ("Company", self.company), ("Company currency", self.currency),
-        ):
+        required = cast(
+            "tuple[tuple[str, object], ...]",
+            (
+                ("customer", self.customer_id), ("Site", self.site), ("Site URL", self.site_base_url),
+                ("credential reference", self.secret_path), ("legal entity", self.legal_entity),
+                ("Company", self.company), ("Company currency", self.currency),
+            ),
+        )
+        for label, value in required:
             if not isinstance(value, str) or not value.strip():
                 raise ValueError(f"an ERPNext Company binding requires an explicit {label}")
 
@@ -189,6 +193,12 @@ ERP_ROUTE_PARAMS: dict[str, frozenset[str]] = {
 #: own so it cannot be used to read anything else, and it is authorized like a read.
 PROBE_PARAMS: frozenset[str] = frozenset({"fields", "limit_page_length"})
 PROBE_FIELDS: tuple[str, ...] = ("name",)
+
+
+#: Sentinel for the header parameter of ErpNextClient.request. The parameter exists only so the
+#: override keeps the adapter's request() signature; supplying it is refused, exactly as an
+#: unexpected keyword argument always was.
+_NO_CALLER_HEADERS: object = object()
 
 
 class ErpRequestRefused(PermanentError):
@@ -232,7 +242,7 @@ def _canonical_erp_path(route: ErpRoute, *, api_version: str) -> str:
     raise ValueError(f"no canonical path for {route.operation!r}")
 
 
-def erp_route(method: str, path: str, *, api_version: str) -> ErpRoute | None:
+def erp_route(method: object, path: object, *, api_version: str) -> ErpRoute | None:
     """Parse a canonical customer-Site path, refusing ambiguous spellings and normalization tricks."""
     if not isinstance(method, str) or not isinstance(path, str):
         return None
@@ -469,7 +479,7 @@ class ErpNextClient(FrappeClient):
             return []
         if not isinstance(value, list):
             raise ErpRequestRefused(operation, "Company-scoped filters must be a JSON list")
-        return value
+        return cast("list[Any]", value)
 
     def _company_filters(self, params: dict[str, Any], *, doctype: str, operation: str) -> None:
         company = self._require_company(doctype, operation)
@@ -477,9 +487,9 @@ class ErpNextClient(FrappeClient):
         checked: list[list[Any]] = []
         saw_company = False
         for condition in filters:
-            if not isinstance(condition, (list, tuple)) or len(condition) != 3:
+            if not isinstance(condition, (list, tuple)) or len(cast("Sequence[Any]", condition)) != 3:
                 raise ErpRequestRefused(operation, "Company filters must be three-part flat conditions")
-            field_name, operator, value = condition
+            field_name, operator, value = cast("tuple[Any, Any, Any]", condition)
             if not isinstance(field_name, str) or not isinstance(operator, str):
                 raise ErpRequestRefused(operation, "filter fields and operators must be strings")
             if field_name.casefold() == "company":
@@ -488,7 +498,7 @@ class ErpNextClient(FrappeClient):
                 saw_company = True
                 if operator != "=" or value != company:
                     raise ErpRequestRefused(operation, f"Company filter must be exactly company = {company!r}")
-            checked.append(list(condition))
+            checked.append(list(cast("Sequence[Any]", condition)))
         if not saw_company:
             checked.append(["company", "=", company])
         params["filters"] = json.dumps(checked)
@@ -504,10 +514,12 @@ class ErpNextClient(FrappeClient):
             fields = json.loads(raw) if isinstance(raw, str) else raw
         except (TypeError, ValueError) as exc:
             raise ErpRequestRefused(operation, f"the fields parameter is not valid JSON: {exc}") from exc
-        if not isinstance(fields, list) or any(not isinstance(field, str) for field in fields):
+        if not isinstance(fields, list) or any(
+            not isinstance(field, str) for field in cast("list[object]", fields)
+        ):
             raise ErpRequestRefused(operation, "Company-scoped fields must be a JSON list of names")
-        if "company" not in fields:
-            params["fields"] = json.dumps([*fields, "company"])
+        if "company" not in cast("list[str]", fields):
+            params["fields"] = json.dumps([*cast("list[str]", fields), "company"])
 
     @staticmethod
     def _response_document(response: Any, operation: str) -> Mapping[str, Any]:
@@ -515,9 +527,12 @@ class ErpNextClient(FrappeClient):
             body = response.json()
         except (ValueError, AttributeError) as exc:
             raise ErpRequestRefused(operation, "the Site returned a non-JSON document") from exc
-        if not isinstance(body, Mapping) or not isinstance(body.get("data"), Mapping):
+        if not isinstance(body, Mapping):
             raise ErpRequestRefused(operation, "the Site response did not contain a document object")
-        return body["data"]
+        envelope = cast("Mapping[str, Any]", body)
+        if not isinstance(envelope.get("data"), Mapping):
+            raise ErpRequestRefused(operation, "the Site response did not contain a document object")
+        return cast("Mapping[str, Any]", envelope["data"])
 
     def _check_document_identity(self, document: Mapping[str, Any], *, doctype: str, name: str, operation: str) -> None:
         if document.get("name") != name:
@@ -566,22 +581,24 @@ class ErpNextClient(FrappeClient):
 
         def inspect(item: Any) -> None:
             if isinstance(item, Mapping):
-                marker = id(item)
+                mapping = cast("Mapping[object, object]", item)
+                marker = id(mapping)
                 if marker in visited:
                     return
                 visited.add(marker)
-                for key, child in item.items():
+                for key, child in mapping.items():
                     if isinstance(key, str) and key.casefold() == "docstatus":
                         raise ErpRequestRefused(
                             operation, "docstatus is platform-controlled and cannot be supplied by callers"
                         )
                     inspect(child)
             elif isinstance(item, (list, tuple)):
-                marker = id(item)
+                sequence = cast("Sequence[object]", item)
+                marker = id(sequence)
                 if marker in visited:
                     return
                 visited.add(marker)
-                for child in item:
+                for child in sequence:
                     inspect(child)
 
         inspect(value)
@@ -597,7 +614,7 @@ class ErpNextClient(FrappeClient):
 
     def _check_probe_shape(self, params: dict[str, Any], operation: str) -> None:
         """Constrain the metadata probe to one name column and exactly one requested row."""
-        if set(params) != PROBE_PARAMS:
+        if set(params) != set(PROBE_PARAMS):
             raise ErpRequestRefused(operation, "the metadata probe requires exactly fields and limit_page_length")
 
         raw_fields = params.get("fields")
@@ -644,7 +661,15 @@ class ErpNextClient(FrappeClient):
                 operation,
                 "the Site returned a non-JSON Company-scoped list response",
             ) from exc
-        if not isinstance(body, Mapping) or not isinstance(body.get("data"), list):
+        if not isinstance(body, Mapping):
+            raise MalformedResponse(
+                self.service,
+                operation,
+                "the Site returned a malformed Company-scoped list envelope",
+            )
+        envelope = cast("Mapping[str, Any]", body)
+        rows = envelope.get("data")
+        if not isinstance(rows, list):
             raise MalformedResponse(
                 self.service,
                 operation,
@@ -654,14 +679,15 @@ class ErpNextClient(FrappeClient):
         if policy is None or not policy.company_scoped:
             raise ErpRequestRefused(operation, f"{doctype} has no approved Company-row response policy")
         company = self._require_company(doctype, operation)
-        for index, row in enumerate(body["data"]):
+        for index, row in enumerate(cast("list[object]", rows)):
             if not isinstance(row, Mapping):
                 raise MalformedResponse(
                     self.service,
                     operation,
                     f"row {index} is not an object with Company attribution",
                 )
-            if row.get("company") != company:
+            row_object = cast("Mapping[str, Any]", row)
+            if row_object.get("company") != company:
                 raise ErpRequestRefused(
                     operation,
                     f"row {index} is missing company attribution or belongs to another Company",
@@ -671,7 +697,7 @@ class ErpNextClient(FrappeClient):
         self, params: Mapping[str, Any], operation: str
     ) -> None:
         """Allow only the exact identity and immutable Company for a complete PI lookup."""
-        if set(params) != self.ROUTE_PARAMS["match"]:
+        if set(params) != set(self.ROUTE_PARAMS["match"]):
             raise ErpRequestRefused(
                 operation, "complete Purchase Invoice matching takes exactly company, bill_no and supplier"
             )
@@ -702,13 +728,14 @@ class ErpNextClient(FrappeClient):
             raise ErpRequestRefused(operation, "the complete-match endpoint returned non-JSON content") from exc
         if not isinstance(body, Mapping) or "message" not in body:
             raise ErpRequestRefused(operation, "the complete-match endpoint omitted the Frappe message envelope")
-        message = body.get("message")
+        message = cast("Mapping[str, Any]", body).get("message")
         required = {
             "contract", "authorized", "company", "identity", "complete",
             "overflow", "match_count", "match_count_lower_bound", "matches",
         }
-        if not isinstance(message, Mapping) or set(message) != required:
+        if not isinstance(message, Mapping) or set(cast("Mapping[str, Any]", message)) != required:
             raise ErpRequestRefused(operation, "the complete-match response has an unsupported or malformed envelope")
+        message = cast("Mapping[str, Any]", message)
         if message.get("contract") != PURCHASE_INVOICE_MATCH_CONTRACT:
             raise ErpRequestRefused(operation, "the Site does not advertise the required complete-match contract")
         if message.get("authorized") is not True:
@@ -716,8 +743,9 @@ class ErpNextClient(FrappeClient):
         if message.get("company") != company:
             raise ErpRequestRefused(operation, "the complete-match capability is bound to a different Company")
         identity = message.get("identity")
-        if not isinstance(identity, Mapping) or set(identity) != {"bill_no", "supplier"}:
+        if not isinstance(identity, Mapping) or set(cast("Mapping[str, Any]", identity)) != {"bill_no", "supplier"}:
             raise ErpRequestRefused(operation, "the complete-match response omitted the exact identity")
+        identity = cast("Mapping[str, Any]", identity)
         if identity.get("bill_no") != bill_no or identity.get("supplier") != supplier:
             raise ErpRequestRefused(operation, "the complete-match response is bound to a different invoice identity")
 
@@ -726,9 +754,10 @@ class ErpNextClient(FrappeClient):
         matches = message.get("matches")
         overflow = message.get("overflow")
         complete = message.get("complete")
+        match_rows = cast("list[object]", matches) if isinstance(matches, list) else None
         if (
-            not isinstance(matches, list)
-            or len(matches) > PURCHASE_INVOICE_MATCH_MAX_ROWS
+            match_rows is None
+            or len(match_rows) > PURCHASE_INVOICE_MATCH_MAX_ROWS
             or type(overflow) is not bool
             or type(complete) is not bool
         ):
@@ -738,7 +767,7 @@ class ErpNextClient(FrappeClient):
                 complete
                 or count is not None
                 or lower_bound != PURCHASE_INVOICE_MATCH_MAX_ROWS + 1
-                or len(matches) != PURCHASE_INVOICE_MATCH_MAX_ROWS
+                or len(match_rows) != PURCHASE_INVOICE_MATCH_MAX_ROWS
             ):
                 raise ErpRequestRefused(operation, "the Site's overflow result has inconsistent lower-bound evidence")
             raise ErpRequestRefused(
@@ -747,7 +776,7 @@ class ErpNextClient(FrappeClient):
         if (
             not complete
             or type(count) is not int
-            or count != len(matches)
+            or count != len(match_rows)
             or lower_bound is not None
         ):
             raise ErpRequestRefused(operation, "the Site did not prove that the matching result is complete")
@@ -755,21 +784,22 @@ class ErpNextClient(FrappeClient):
         validated: list[Mapping[str, Any]] = []
         seen: set[str] = set()
         row_fields = {"doctype", "name", "company", "docstatus"}
-        for index, row in enumerate(matches):
-            if not isinstance(row, Mapping) or set(row) != row_fields:
+        for index, row in enumerate(match_rows):
+            if not isinstance(row, Mapping) or set(cast("Mapping[str, Any]", row)) != row_fields:
                 raise ErpRequestRefused(operation, f"complete-match row {index} is malformed")
-            name = row.get("name")
-            if row.get("doctype") != "Purchase Invoice":
+            row_object = cast("Mapping[str, Any]", row)
+            name = row_object.get("name")
+            if row_object.get("doctype") != "Purchase Invoice":
                 raise ErpRequestRefused(operation, f"complete-match row {index} has the wrong DocType")
             if not isinstance(name, str) or not name.strip() or name in seen:
                 raise ErpRequestRefused(operation, f"complete-match row {index} has an invalid or repeated identity")
             seen.add(name)
-            if row.get("company") != company:
+            if row_object.get("company") != company:
                 raise ErpRequestRefused(operation, f"complete-match row {name!r} is missing or outside the bound Company")
-            status = row.get("docstatus")
+            status = row_object.get("docstatus")
             if type(status) is not int or status not in {0, 1, 2}:
                 raise ErpRequestRefused(operation, f"complete-match row {name!r} has malformed lifecycle status")
-            validated.append(dict(row))
+            validated.append(dict(row_object))
         return tuple(validated)
 
     def find_purchase_invoice_matches(
@@ -807,13 +837,14 @@ class ErpNextClient(FrappeClient):
             raise ErpRequestRefused(operation, "the ensure endpoint returned non-JSON content") from exc
         if not isinstance(body, Mapping) or "message" not in body:
             raise ErpRequestRefused(operation, "the ensure endpoint omitted the Frappe message envelope")
-        message = body.get("message")
+        message = cast("Mapping[str, Any]", body).get("message")
         required = {
             "contract", "outcome", "authorized", "authorized_as", "authorized_role",
             "company", "identity", "doctype", "name", "docstatus",
         }
-        if not isinstance(message, Mapping) or set(message) != required:
+        if not isinstance(message, Mapping) or set(cast("Mapping[str, Any]", message)) != required:
             raise ErpRequestRefused(operation, "the ensure response has an unsupported or malformed envelope")
+        message = cast("Mapping[str, Any]", message)
         if message.get("contract") != PURCHASE_INVOICE_ENSURE_CONTRACT:
             raise ErpRequestRefused(operation, "the Site does not advertise the required ensure contract")
         if message.get("authorized") is not True:
@@ -825,8 +856,9 @@ class ErpNextClient(FrappeClient):
         if message.get("company") != company:
             raise ErpRequestRefused(operation, "the ensure result is bound to a different Company")
         identity = message.get("identity")
-        if not isinstance(identity, Mapping) or set(identity) != {"bill_no", "supplier"}:
+        if not isinstance(identity, Mapping) or set(cast("Mapping[str, Any]", identity)) != {"bill_no", "supplier"}:
             raise ErpRequestRefused(operation, "the ensure response omitted the exact identity")
+        identity = cast("Mapping[str, Any]", identity)
         if identity.get("bill_no") != bill_no or identity.get("supplier") != supplier:
             raise ErpRequestRefused(operation, "the ensure response is bound to a different invoice identity")
         outcome = message.get("outcome")
@@ -856,7 +888,7 @@ class ErpNextClient(FrappeClient):
             body = response.json()
         except (ValueError, AttributeError) as exc:
             raise ErpRequestRefused(operation, "the capability endpoint returned non-JSON content") from exc
-        message = body.get("message") if isinstance(body, Mapping) else None
+        message = cast("Mapping[str, Any]", body).get("message") if isinstance(body, Mapping) else None
         required = {
             "contract", "match_contract", "ensure_contract", "identity_doctype", "uniqueness",
             "database", "database_version", "transaction_isolation", "innodb_snapshot_isolation",
@@ -866,8 +898,9 @@ class ErpNextClient(FrappeClient):
             "backfill_reservation_count", "runtime_hook_expected", "runtime_hook_handlers",
             "runtime_hook_registered", "readiness_errors", "ready", "authorized_as",
         }
-        if not isinstance(message, Mapping) or set(message) != required:
+        if not isinstance(message, Mapping) or set(cast("Mapping[str, Any]", message)) != required:
             raise ErpRequestRefused(operation, "the capability response has an unsupported or malformed envelope")
+        message = cast("Mapping[str, Any]", message)
         if message.get("contract") != PURCHASE_INVOICE_CAPABILITY_CONTRACT:
             raise ErpRequestRefused(operation, "the Site does not advertise the required identity capability contract")
         if message.get("ensure_contract") != PURCHASE_INVOICE_ENSURE_CONTRACT:
@@ -946,11 +979,12 @@ class ErpNextClient(FrappeClient):
         required_columns = {
             "name", "reservation_key", "identity_tuple", "company", "bill_no", "supplier", "purchase_invoice"
         }
+        column_names = cast("list[object]", columns) if isinstance(columns, list) else None
         if (
-            not isinstance(columns, list)
-            or any(not isinstance(column, str) for column in columns)
-            or len(columns) != len(set(columns))
-            or not required_columns.issubset(columns)
+            column_names is None
+            or any(not isinstance(column, str) for column in column_names)
+            or len(column_names) != len(set(column_names))
+            or not required_columns.issubset(column_names)
         ):
             raise ErpRequestRefused(operation, "the reservation table is missing required physical columns")
         if message.get("identity_primary_key") != ["name"]:
@@ -979,21 +1013,23 @@ class ErpNextClient(FrappeClient):
             )
 
         hook_handlers = message.get("runtime_hook_handlers")
+        handlers = cast("list[object]", hook_handlers) if isinstance(hook_handlers, list) else None
         if (
             message.get("runtime_hook_expected") != PURCHASE_INVOICE_VALIDATE_HOOK
             or message.get("runtime_hook_registered") is not True
-            or not isinstance(hook_handlers, list)
-            or any(not isinstance(item, str) for item in hook_handlers)
-            or hook_handlers.count(PURCHASE_INVOICE_VALIDATE_HOOK) != 1
+            or handlers is None
+            or any(not isinstance(item, str) for item in handlers)
+            or handlers.count(PURCHASE_INVOICE_VALIDATE_HOOK) != 1
         ):
             raise ErpRequestRefused(
                 operation, "the Site's merged runtime Purchase Invoice validate hook is missing or unexpected"
             )
         readiness_errors = message.get("readiness_errors")
+        reported_errors = cast("list[object]", readiness_errors) if isinstance(readiness_errors, list) else None
         if (
-            not isinstance(readiness_errors, list)
-            or any(not isinstance(item, str) or not item for item in readiness_errors)
-            or readiness_errors
+            reported_errors is None
+            or any(not isinstance(item, str) or not item for item in reported_errors)
+            or reported_errors
         ):
             raise ErpRequestRefused(operation, "the Site reported identity capability readiness errors")
         if message.get("ready") is not True:
@@ -1044,7 +1080,7 @@ class ErpNextClient(FrappeClient):
         )
 
     def _check_precision_parameters(self, params: Mapping[str, Any], operation: str) -> None:
-        if set(params) != self.ROUTE_PARAMS["precision"]:
+        if set(params) != set(self.ROUTE_PARAMS["precision"]):
             raise ErpRequestRefused(operation, "precision takes exactly company, currency and field")
         if params.get("company") != self._require_company("GL Entry", operation):
             raise ErpRequestRefused(operation, "precision Company does not match the immutable binding")
@@ -1055,15 +1091,16 @@ class ErpNextClient(FrappeClient):
 
     def request(
         self,
-        method: str,
-        path: str,
+        method: object,
+        path: object,
         *,
-        params: Mapping[str, Any] | None = None,
+        params: object = None,
         json: Any | None = None,
+        headers: object = _NO_CALLER_HEADERS,
         idempotent: bool = False,
         operation: str | None = None,
         allow_reauth: bool = True,
-    ):
+    ) -> httpx.Response:
         """Enforce routes, authorization, Company scope and document identity before the send.
 
         The explicit signature does not expose headers or arbitrary transport kwargs. Authentication,
@@ -1072,6 +1109,12 @@ class ErpNextClient(FrappeClient):
         label = operation or f"{method} {path}"
         if type(idempotent) is not bool or type(allow_reauth) is not bool:
             raise ErpRequestRefused(label, "retry and re-authentication flags must be booleans")
+        if headers is not _NO_CALLER_HEADERS:
+            # A caller-supplied header set could override the identity the Site sees. Headers are
+            # generated by the adapter; the parameter is accepted only so this override stays a
+            # compatible request() and refuses anything a caller tries to pass.
+            raise TypeError("request() does not accept caller-supplied headers")
+        document_body = cast("Mapping[str, Any]", json) if isinstance(json, Mapping) else None
         verb = method.upper() if isinstance(method, str) else ""
         route = erp_route(verb, path, api_version=self._api_version)
         if route is None:
@@ -1082,7 +1125,7 @@ class ErpNextClient(FrappeClient):
             if not isinstance(params, Mapping):
                 raise ErpRequestRefused(label, "query parameters must be a mapping")
             seen: set[str] = set()
-            for key, value in params.items():
+            for key, value in cast("Mapping[object, object]", params).items():
                 if not isinstance(key, str) or not key:
                     raise ErpRequestRefused(label, "query parameter names must be non-empty strings")
                 folded = key.casefold()
@@ -1091,7 +1134,7 @@ class ErpNextClient(FrappeClient):
                 seen.add(folded)
                 supplied[key] = value
 
-        if route.operation == "list" and (set(supplied) == PROBE_PARAMS or operation == f"probe {route.doctype}"):
+        if route.operation == "list" and (set(supplied) == set(PROBE_PARAMS) or operation == f"probe {route.doctype}"):
             route = ErpRoute("probe", route.doctype)
             label = f"probe {route.doctype}"
             self._check_probe_shape(supplied, label)
@@ -1114,9 +1157,13 @@ class ErpNextClient(FrappeClient):
             raise ErpRequestRefused(label, "read routes do not accept JSON request bodies")
         # v1 is a reference-only compatibility contract. Caller document values are discarded.
         if route.operation == "submit" and self._api_version == "v1":
-            if not isinstance(json, Mapping) or set(json) != {"doc"} or not isinstance(json.get("doc"), Mapping):
+            if (
+                document_body is None
+                or set(document_body) != {"doc"}
+                or not isinstance(document_body.get("doc"), Mapping)
+            ):
                 raise ErpRequestRefused(label, "v1 submit requires exactly a doc object")
-            reference = json["doc"]
+            reference = cast("Mapping[str, Any]", document_body["doc"])
             doctype, name = reference.get("doctype"), reference.get("name")
             if not isinstance(doctype, str) or not doctype.strip() or not isinstance(name, str) or not name.strip():
                 raise ErpRequestRefused(label, "v1 submit needs explicit doctype and name")
@@ -1151,32 +1198,38 @@ class ErpNextClient(FrappeClient):
             if route.operation == "list":
                 self._include_company_field(supplied, label)
 
-        outbound_json = json
+        outbound_json: object = cast("object", json)
         response_check = policy.response_checks.get(route.operation)
         if route.operation in {"create", "update"} and scoped:
-            if not isinstance(json, Mapping):
+            if document_body is None:
                 raise ErpRequestRefused(label, "Company-scoped writes require a document object")
-            if "doctype" in json and json.get("doctype") != route.doctype:
+            if "doctype" in document_body and document_body.get("doctype") != route.doctype:
                 raise ErpRequestRefused(label, "the document body DocType cannot override the route DocType")
             if response_check in {"draft_document_company", "owned_draft_update"}:
                 self._reject_caller_docstatus(json, label)
         if response_check == "atomic_ensure_result":
-            if not isinstance(json, Mapping) or set(json) != {"company", "bill_no", "supplier", "document"}:
+            if document_body is None or set(document_body) != {"company", "bill_no", "supplier", "document"}:
                 raise ErpRequestRefused(
                     label, "the ensure request carries exactly company, bill_no, supplier and document"
                 )
-            if json.get("company") != self.company:
+            if document_body.get("company") != self.company:
                 raise ErpRequestRefused(label, "the ensure request Company does not match the immutable binding")
             for field in ("bill_no", "supplier"):
-                value = json.get(field)
+                value = document_body.get(field)
                 if not isinstance(value, str) or not value.strip():
                     raise ErpRequestRefused(label, f"the ensure request needs a non-empty {field}")
-            if not isinstance(json.get("document"), Mapping):
+            if not isinstance(document_body.get("document"), Mapping):
                 raise ErpRequestRefused(label, "the ensure request document must be an object")
         if response_check == "draft_document_company":
-            if not isinstance(json, Mapping) or json.get("company") != self.company:
+            if document_body is None or document_body.get("company") != self.company:
                 raise ErpRequestRefused(label, "Company-scoped create requires explicit matching Company")
-        if route.operation == "update" and scoped and "company" in json and json.get("company") != self.company:
+        if (
+            route.operation == "update"
+            and scoped
+            and document_body is not None
+            and "company" in document_body
+            and document_body.get("company") != self.company
+        ):
             raise ErpRequestRefused(label, "update cannot assign another Company")
         if response_check == "owned_draft_update":
             current = self.get_document(route.doctype, route.name)
@@ -1221,8 +1274,8 @@ class ErpNextClient(FrappeClient):
                 self._parse_ensure_result(
                     response,
                     company=self.company or "",
-                    bill_no=str((outbound_json or {}).get("bill_no", "")),
-                    supplier=str((outbound_json or {}).get("supplier", "")),
+                    bill_no=str((document_body or {}).get("bill_no", "")),
+                    supplier=str((document_body or {}).get("supplier", "")),
                     operation=label,
                 )
             except ErpRequestRefused as exc:
@@ -1259,20 +1312,22 @@ class ErpNextClient(FrappeClient):
     ) -> list[Mapping[str, Any]]:
         """A malformed list is a GL refusal, not a generic one, so callers keep one error type."""
         try:
-            rows = super().find_documents(
-                doctype,
-                filters,
-                fields=fields,
-                limit=limit,
-                limit_start=limit_start,
-                order_by=order_by,
+            rows: list[Mapping[str, Any]] = list(
+                super().find_documents(
+                    doctype,
+                    filters,
+                    fields=fields,
+                    limit=limit,
+                    limit_start=limit_start,
+                    order_by=order_by,
+                )
             )
             policy = CUSTOMER_DOCTYPE_POLICY.get(doctype)
             if policy is not None and policy.company_scoped and (
                 fields is None or "company" not in fields
             ):
                 # The boundary's Company column is internal unless the typed caller asked for it.
-                rows = [{key: value for key, value in row.items() if key != "company"} for row in rows]
+                rows[:] = [{key: value for key, value in row.items() if key != "company"} for row in rows]
             return rows
         except ErpRequestRefused as exc:
             if doctype == "GL Entry":
@@ -1365,7 +1420,7 @@ class ErpNextClient(FrappeClient):
                         + ", ".join(missing)
                     )
                 seen.add(name)
-                collected.append(row)
+                collected.append(dict(row))
         if len(collected) != initial:
             raise GLResultIncomplete(
                 f"the Site reported {initial} GL entries for {voucher_no} and {len(collected)} were "
@@ -1459,7 +1514,7 @@ class ErpNextClient(FrappeClient):
                 "cannot be read"
             )
         return PrecisionConfiguration.from_site_response(
-            body["message"],
+            cast("Mapping[str, Any]", body)["message"],
             company=company,
             currency=currency,
             field_name=field_name,
@@ -1469,7 +1524,7 @@ class ErpNextClient(FrappeClient):
     def ensure_draft(
         self,
         doctype: str,
-        document: Mapping[str, Any],
+        document: object,
         *,
         match_filters: Sequence[Sequence[Any]],
         idempotency_key: str = "",
@@ -1509,6 +1564,7 @@ class ErpNextClient(FrappeClient):
         company = self._require_company(doctype, f"ensure draft {doctype}")
         if not isinstance(document, Mapping):
             raise ErpRequestRefused(f"ensure draft {doctype}", "the draft payload must be a document object")
+        document = cast("Mapping[str, Any]", document)
 
         identity_filters: dict[str, str] = {}
         for condition in match_filters:
@@ -1570,7 +1626,9 @@ class ErpNextClient(FrappeClient):
                         f"multiple matching {doctype} documents were found; refusing ambiguous adoption",
                     )
 
-                row = existing[0]
+                row = next(iter(existing), None)
+                if row is None:
+                    return None
                 name = row.get("name")
                 if not isinstance(name, str) or not name.strip():
                     raise ErpRequestRefused(
@@ -1766,7 +1824,7 @@ class ErpNextClient(FrappeClient):
 
         entries = self.gl_entries(name, company=company, voucher_type=voucher_type)
         result = verify_gl(
-            entries,
+            tuple(entries),
             expected,
             company=company,
             voucher_no=name,

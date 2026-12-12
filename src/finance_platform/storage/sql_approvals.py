@@ -23,7 +23,7 @@ import json
 import sqlite3
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Collection, Mapping, cast
 
 from finance_platform.domain.approvals import (
     ApprovalDecision,
@@ -115,9 +115,12 @@ def _encode(value: Any) -> Any:
     if isinstance(value, ApprovalStatus):
         return {"__status__": value.value}
     if isinstance(value, Mapping):
-        return {str(key): _encode(item) for key, item in value.items()}
+        return {
+            str(key): _encode(item)
+            for key, item in cast("Mapping[object, object]", value).items()
+        }
     if isinstance(value, (list, tuple)):
-        return [_encode(item) for item in value]
+        return [_encode(item) for item in cast("Collection[object]", value)]
     if hasattr(value, "value") and type(value).__name__.endswith("Enum"):  # any other enum
         return value.value
     return value
@@ -125,15 +128,16 @@ def _encode(value: Any) -> Any:
 
 def _decode(value: Any) -> Any:
     if isinstance(value, dict):
-        if set(value) == {"__datetime__"}:
-            return _parse(value["__datetime__"])
-        if set(value) == {"__actor_kind__"}:
-            return ActorKind(value["__actor_kind__"])
-        if set(value) == {"__status__"}:
-            return ApprovalStatus(value["__status__"])
-        return {key: _decode(item) for key, item in value.items()}
+        mapping = cast("Mapping[str, Any]", value)
+        if set(mapping) == {"__datetime__"}:
+            return _parse(mapping["__datetime__"])
+        if set(mapping) == {"__actor_kind__"}:
+            return ActorKind(mapping["__actor_kind__"])
+        if set(mapping) == {"__status__"}:
+            return ApprovalStatus(mapping["__status__"])
+        return {key: _decode(item) for key, item in mapping.items()}
     if isinstance(value, list):
-        return [_decode(item) for item in value]
+        return [_decode(item) for item in cast("list[object]", value)]
     return value
 
 
@@ -489,14 +493,15 @@ def _apply(
 
 
 def _state(row: sqlite3.Row) -> ApprovalState:
-    request_doc = _loads(row["request_doc"]) or {}
-    identity_doc = request_doc.get("identity") or {}
+    request_doc = cast("Mapping[str, Any]", _loads(row["request_doc"]) or {})
+    identity_doc = cast("Mapping[str, Any]", request_doc.get("identity") or {})
+    authorization_doc = cast("Mapping[str, Any]", request_doc.get("authorization") or {})
     authorization = AuthorizationContext(
-        requested_by=str((request_doc.get("authorization") or {}).get("requested_by") or ""),
-        amount=str((request_doc.get("authorization") or {}).get("amount") or "0"),
-        required_role=(request_doc.get("authorization") or {}).get("required_role") or None,
-        policy=(request_doc.get("authorization") or {}).get("policy") or {},
-        metadata=(request_doc.get("authorization") or {}).get("metadata") or {},
+        requested_by=str(authorization_doc.get("requested_by") or ""),
+        amount=str(authorization_doc.get("amount") or "0"),
+        required_role=authorization_doc.get("required_role") or None,
+        policy=authorization_doc.get("policy") or {},
+        metadata=authorization_doc.get("metadata") or {},
     )
     request = ApprovalRequest(
         approval_id=str(request_doc["approval_id"]),

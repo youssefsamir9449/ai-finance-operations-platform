@@ -140,7 +140,7 @@ class IdempotencyStore(Protocol):
 class InMemoryIdempotencyStore:
     """Test double. It enforces the same contract, and it is not durable: never deploy it."""
 
-    records: dict[str, IdempotencyRecord] = field(default_factory=dict)
+    records: dict[str, IdempotencyRecord] = field(default_factory=dict[str, IdempotencyRecord])
 
     def claim(
         self, *, key: str, operation: str, fingerprint: str

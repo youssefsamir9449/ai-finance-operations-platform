@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import re
-from typing import Mapping
+from typing import Any, Mapping, cast
 
 from finance_platform.staging.config import (
     EXTENSION_API_CONTRACT,
@@ -168,52 +168,60 @@ def _method_arguments(config: StagingConfig, name: str) -> dict[str, object]:
     return {"users": _users_argument(config)}
 
 
+def _payload(answer: Any) -> Mapping[str, Any]:
+    """The answer read as a mapping, in a branch that has already validated its shape."""
+    return cast("Mapping[str, Any]", answer)
+
+
 def _answer_is_usable(name: str, answer: object, config: StagingConfig) -> tuple[bool, str]:
     """Validate endpoint envelopes and exact target sets, never only their truthiness."""
-    from finance_platform.staging.verify import _flag_is, _permission_contract
+    from finance_platform.staging.verify import flag_is, permission_contract
 
     expected_users = {user.name for user in config.users}
     expected_companies = {company.name for company in config.companies}
     if name == "version":
-        if not isinstance(answer, Mapping) or set(answer) != {"app", "version"}:
+        if not isinstance(answer, Mapping) or set(_payload(answer)) != {"app", "version"}:
             return False, "the version method answered without the exact app/version object"
-        version = answer.get("version")
+        version = _payload(answer).get("version")
         if not isinstance(version, str) or not version.strip():
             return False, "the version method answered without a version"
-        if answer.get("app") != config.extension.name:
+        if _payload(answer).get("app") != config.extension.name:
             return False, "the version method reported an unexpected app name"
-        return True, f"reported {answer['app']} {version}"
+        return True, f"reported {_payload(answer)['app']} {version}"
     if name == "company_permissions":
-        if not isinstance(answer, Mapping) or set(answer) != expected_users:
+        if not isinstance(answer, Mapping) or set(_payload(answer)) != expected_users:
             return False, "company_permissions omitted or added integration users"
-        details = []
+        details: list[str] = []
         for user in config.users:
-            ok, detail = _permission_contract(
-                user.name, expected_companies, answer[user.name]
+            ok, detail = permission_contract(
+                user.name, expected_companies, _payload(answer)[user.name]
             )
             if not ok:
                 details.append(f"{user.name}: {detail}")
         return not details, "; ".join(details) if details else "complete permission rows for every user"
     if name == "non_company_permissions":
-        if not isinstance(answer, Mapping) or set(answer) != expected_users:
+        if not isinstance(answer, Mapping) or set(_payload(answer)) != expected_users:
             return False, "non_company_permissions omitted or added integration users"
         fields = {
             "name", "user", "allow", "for_value", "apply_to_all_doctypes",
             "applicable_for", "is_default", "hide_descendants",
         }
-        details = []
+        details: list[str] = []
         total_rows = 0
-        seen_names = set()
+        seen_names: set[str] = set()
         for user in config.users:
-            rows = answer[user.name]
-            if not isinstance(rows, list):
+            reported_rows = _payload(answer)[user.name]
+            if not isinstance(reported_rows, list):
                 details.append(f"{user.name}: non-Company permission rows are not a list")
                 continue
-            names = []
-            for row in rows:
-                if not isinstance(row, Mapping) or set(row) != fields:
+            names: list[str] = []
+            for raw_row in cast("list[object]", reported_rows):
+                if not isinstance(raw_row, Mapping) or set(
+                    cast("Mapping[str, Any]", raw_row)
+                ) != fields:
                     details.append(f"{user.name}: a non-Company permission row is incomplete")
                     continue
+                row = cast("Mapping[str, Any]", raw_row)
                 row_name = row.get("name")
                 if (
                     not isinstance(row_name, str) or not row_name
@@ -250,59 +258,74 @@ def _answer_is_usable(name: str, answer: object, config: StagingConfig) -> tuple
             "db_type", "server_version", "transaction_isolation",
             "table_engines", "user_permission_index",
         }
-        if not isinstance(answer, Mapping) or set(answer) != required:
+        if not isinstance(answer, Mapping) or set(_payload(answer)) != required:
             return False, "mariadb_runtime did not return the exact runtime metadata object"
-        if answer.get("db_type") != "mariadb":
+        if _payload(answer).get("db_type") != "mariadb":
             return False, "the Site database is not MariaDB"
-        version = answer.get("server_version")
+        version = _payload(answer).get("server_version")
         if not isinstance(version, str) or not version.strip():
             return False, "MariaDB server version is missing"
-        isolation = answer.get("transaction_isolation")
+        isolation = _payload(answer).get("transaction_isolation")
         if (
             not isinstance(isolation, str)
             or isolation.upper().replace("_", "-") != "REPEATABLE-READ"
         ):
             return False, f"MariaDB session isolation is not REPEATABLE-READ: {isolation!r}"
-        engines = answer.get("table_engines")
+        engines = _payload(answer).get("table_engines")
         expected_tables = {"tabUser", "tabHas Role", "tabUser Permission"}
-        if (
-            not isinstance(engines, Mapping)
-            or set(engines) != expected_tables
-            or any(value != "INNODB" for value in engines.values())
+        if not isinstance(engines, Mapping):
+            return False, "the required User, Has Role and User Permission tables are not all InnoDB"
+        engines_by_table = cast("Mapping[str, Any]", engines)
+        if set(engines_by_table) != expected_tables or any(
+            value != "INNODB" for value in engines_by_table.values()
         ):
             return False, "the required User, Has Role and User Permission tables are not all InnoDB"
-        index = answer.get("user_permission_index")
+        index = _payload(answer).get("user_permission_index")
+        if not isinstance(index, Mapping):
+            return False, "the selected User Permission index is not a safe BTREE index led by user"
+        index_fields = cast("Mapping[str, Any]", index)
+        reported_columns = index_fields.get("columns")
+        index_columns = (
+            cast("list[object]", reported_columns) if isinstance(reported_columns, list) else None
+        )
         if (
-            not isinstance(index, Mapping)
-            or set(index) != {"index_name", "index_type", "columns"}
-            or not isinstance(index.get("index_name"), str)
-            or not re.fullmatch(r"[A-Za-z0-9_]{1,64}", index["index_name"])
-            or index.get("index_type") != "BTREE"
-            or not isinstance(index.get("columns"), list)
-            or not index["columns"]
-            or not all(isinstance(column, str) and column for column in index["columns"])
-            or index["columns"][0] != "user"
+            set(index_fields) != {"index_name", "index_type", "columns"}
+            or not isinstance(index_fields.get("index_name"), str)
+            or not re.fullmatch(r"[A-Za-z0-9_]{1,64}", str(index_fields["index_name"]))
+            or index_fields.get("index_type") != "BTREE"
+            or index_columns is None
+            or not index_columns
+            or not all(isinstance(column, str) and column for column in index_columns)
+            or index_columns[0] != "user"
         ):
             return False, "the selected User Permission index is not a safe BTREE index led by user"
         return True, (
             f"MariaDB {version.strip()}, REPEATABLE-READ, required tables InnoDB, "
-            f"selected index {index['index_name']}({', '.join(index['columns'])})"
+            f"selected index {index_fields['index_name']}"
+            f"({', '.join(cast('list[str]', index_columns))})"
         )
     if name == "user_state":
-        if not isinstance(answer, Mapping) or set(answer) != expected_users:
+        if not isinstance(answer, Mapping) or set(_payload(answer)) != expected_users:
             return False, "user_state omitted or added integration users"
-        details = []
+        details: list[str] = []
         for user in config.users:
-            state = answer[user.name]
-            if not isinstance(state, Mapping) or set(state) != {"roles", "company_permissions"}:
+            reported_state = _payload(answer)[user.name]
+            if not isinstance(reported_state, Mapping) or set(
+                cast("Mapping[str, Any]", reported_state)
+            ) != {"roles", "company_permissions"}:
                 details.append(f"{user.name}: state has an invalid response schema")
                 continue
+            state = cast("Mapping[str, Any]", reported_state)
             roles = state.get("roles")
-            if not isinstance(roles, list) or not all(isinstance(role, str) for role in roles):
+            if not isinstance(roles, list) or not all(
+                isinstance(role, str) for role in cast("list[object]", roles)
+            ):
                 details.append(f"{user.name}: roles are malformed")
-            elif set(roles) != set(user.roles) or len(roles) != len(user.roles):
+            elif set(cast("list[str]", roles)) != set(user.roles) or len(
+                cast("list[str]", roles)
+            ) != len(user.roles):
                 details.append(f"{user.name}: roles do not match configuration")
-            ok, detail = _permission_contract(
+            ok, detail = permission_contract(
                 user.name, expected_companies, state.get("company_permissions")
             )
             if not ok:
@@ -311,35 +334,41 @@ def _answer_is_usable(name: str, answer: object, config: StagingConfig) -> tuple
     if name == "isolation":
         if (
             not isinstance(answer, Mapping)
-            or set(answer) != {"isolated", "per_user"}
-            or not isinstance(answer.get("isolated"), bool)
+            or set(_payload(answer)) != {"isolated", "per_user"}
+            or not isinstance(_payload(answer).get("isolated"), bool)
         ):
             return False, "isolation did not return the exact boolean/per-user object"
-        per_user = answer.get("per_user")
-        if not isinstance(per_user, Mapping) or set(per_user) != expected_users:
+        per_user = _payload(answer).get("per_user")
+        if not isinstance(per_user, Mapping) or set(
+            cast("Mapping[str, Any]", per_user)
+        ) != expected_users:
             return False, "isolation omitted or added per-user results"
-        details = []
+        per_user = cast("Mapping[str, Any]", per_user)
+        details: list[str] = []
         expected_fields = {
             "user", "allow", "for_value", "apply_to_all_doctypes",
             "applicable_for", "is_default", "hide_descendants",
         }
         required = {"ok", "expected", "actual", "missing", "unexpected", "duplicates", "invalid"}
         for user in config.users:
-            item = per_user[user.name]
-            if not isinstance(item, Mapping) or set(item) != required:
+            reported_item = per_user[user.name]
+            if not isinstance(reported_item, Mapping) or set(
+                cast("Mapping[str, Any]", reported_item)
+            ) != required:
                 details.append(f"{user.name}: isolation response is incomplete")
                 continue
+            item = cast("Mapping[str, Any]", reported_item)
             list_fields = ("expected", "actual", "missing", "unexpected", "duplicates", "invalid")
             if not isinstance(item.get("ok"), bool) or any(
                 not isinstance(item.get(field), list) for field in list_fields
             ) or any(
-                not all(isinstance(value, str) for value in item[field])
+                not all(isinstance(value, str) for value in cast("list[object]", item[field]))
                 for field in ("missing", "unexpected", "duplicates", "invalid")
             ):
                 details.append(f"{user.name}: isolation response has invalid field types")
                 continue
-            expected_rows = item["expected"]
-            if not all(isinstance(row, Mapping) and set(row) == expected_fields for row in expected_rows):
+            expected_rows = cast("list[Mapping[str, Any]]", item["expected"])
+            if not all(set(row) == expected_fields for row in expected_rows):
                 details.append(f"{user.name}: expected permission rows are malformed")
                 continue
             expected_values = {str(row.get("for_value") or "") for row in expected_rows}
@@ -348,16 +377,16 @@ def _answer_is_usable(name: str, answer: object, config: StagingConfig) -> tuple
             if any(
                 row.get("user") != user.name
                 or row.get("allow") != "Company"
-                or not _flag_is(row.get("apply_to_all_doctypes"), 1)
+                or not flag_is(row.get("apply_to_all_doctypes"), 1)
                 or row.get("applicable_for") not in (None, "")
-                or not _flag_is(row.get("is_default"), 0)
-                or not _flag_is(row.get("hide_descendants"), 1)
+                or not flag_is(row.get("is_default"), 0)
+                or not flag_is(row.get("hide_descendants"), 1)
                 for row in expected_rows
             ):
                 details.append(f"{user.name}: expected permission rows have non-global behavior")
             try:
-                actual_ok, actual_detail = _permission_contract(
-                    user.name, expected_companies, item["actual"]
+                actual_ok, actual_detail = permission_contract(
+                    user.name, expected_companies, item.get("actual")
                 )
             except SiteUnavailable as exc:
                 details.append(f"{user.name}: {exc}")
@@ -376,10 +405,12 @@ def _answer_is_usable(name: str, answer: object, config: StagingConfig) -> tuple
                     f"unexpected {item['unexpected']}, duplicates {item['duplicates']}, "
                     f"invalid {item['invalid']}"
                 )
-        summary_matches = answer["isolated"] == all(
-            isinstance(per_user[user.name], Mapping)
-            and per_user[user.name].get("ok") is True
-            for user in config.users
+        summary_matches = _payload(answer)["isolated"] == all(
+            isinstance(raw_user_item, Mapping)
+            and cast("Mapping[str, Any]", raw_user_item).get("ok") is True
+            for raw_user_item in (
+                per_user[name] for name in per_user
+            )
         )
         if not summary_matches:
             details.append("the isolation summary contradicts its per-user results")
@@ -397,16 +428,18 @@ def _probe_method(operator: SiteOperator, config: StagingConfig, method: str) ->
             except SiteUnavailable as exc:
                 return Check(f"method:{method}", False, str(exc))
             if not isinstance(answer, list) or not all(
-                isinstance(role, str) and role for role in answer
+                isinstance(role, str) and role for role in cast("list[object]", answer)
             ):
                 return Check(f"method:{method}", False, f"user_roles for {user.name} returned a malformed role list")
-            if set(answer) != set(user.roles) or len(answer) != len(user.roles):
+            reported_roles = cast("list[str]", answer)
+            if set(reported_roles) != set(user.roles) or len(reported_roles) != len(user.roles):
                 return Check(
                     f"method:{method}",
                     False,
-                    f"roles for {user.name} differ: expected {sorted(user.roles)}, found {sorted(answer)}",
+                    f"roles for {user.name} differ: expected {sorted(user.roles)}, "
+                    f"found {sorted(reported_roles)}",
                 )
-            if set(answer) & {"System Manager", "Administrator"}:
+            if set(reported_roles) & {"System Manager", "Administrator"}:
                 return Check(f"method:{method}", False, f"{user.name} has a prohibited privileged role")
         return Check(f"method:{method}", True, "exact roles verified for every integration user")
     try:
@@ -428,17 +461,17 @@ def _extension_reported_version(operator: SiteOperator, config: StagingConfig) -
         return Check("extension:reported_version", False, str(exc))
     if (
         not isinstance(answer, Mapping)
-        or set(answer) != {"app", "version"}
-        or answer.get("app") != config.extension.name
-        or not isinstance(answer.get("version"), str)
-        or not answer["version"].strip()
+        or set(_payload(answer)) != {"app", "version"}
+        or _payload(answer).get("app") != config.extension.name
+        or not isinstance(_payload(answer).get("version"), str)
+        or not _payload(answer)["version"].strip()
     ):
         return Check(
             "extension:reported_version",
             False,
             "the extension version endpoint returned an unexpected or malformed response",
         )
-    reported = answer["version"]
+    reported = _payload(answer)["version"]
     return Check(
         "extension:reported_version",
         reported == config.extension.version,

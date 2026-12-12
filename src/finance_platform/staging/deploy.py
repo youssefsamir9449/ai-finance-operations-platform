@@ -22,7 +22,7 @@ import json
 import os
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, cast
 
 from finance_platform.staging.config import (
     ASSIGNABLE_ROLES,
@@ -47,6 +47,16 @@ ENTRY_STATES = (ATTEMPTED, CONFIRMED, UNCERTAIN, FAILED)
 
 #: The steps a rollback may undo, and the method each one undoes with.
 UNDO_METHODS = {APPLY_PERMISSIONS: RESTORE_STATE}
+
+
+def _payload(answer: Any) -> Mapping[str, Any]:
+    """A validated answer, read as a JSON object."""
+    return cast("Mapping[str, Any]", answer)
+
+
+def _rows(value: Any) -> list[object]:
+    """A validated answer, read as a JSON list."""
+    return cast("list[object]", value)
 
 
 class ProvisioningRequired(Exception):
@@ -93,8 +103,8 @@ class JournalEntry:
     state: str
     detail: str = ""
     verified_by: str = ""
-    readback: Mapping[str, Any] = field(default_factory=dict)
-    changes: Mapping[str, Any] = field(default_factory=dict)
+    readback: Mapping[str, Any] = field(default_factory=dict[str, Any])
+    changes: Mapping[str, Any] = field(default_factory=dict[str, Any])
 
 
 @dataclass(frozen=True)
@@ -104,7 +114,7 @@ class Journal:
     extension_version: str
     entries: tuple[JournalEntry, ...] = ()
     #: The state the Site was in before the first step, so a rollback restores rather than guesses.
-    snapshot: Mapping[str, Any] = field(default_factory=dict)
+    snapshot: Mapping[str, Any] = field(default_factory=dict[str, Any])
     snapshot_version: int = 2
 
     def to_json(self) -> dict[str, Any]:
@@ -228,24 +238,29 @@ def _capture_state(operator: SiteOperator, config: StagingConfig) -> dict[str, A
         params={"users": json.dumps(users_argument(config))},
     )
     expected_users = {user.name for user in config.users}
-    if not isinstance(answer, Mapping) or set(answer) != expected_users:
+    if not isinstance(answer, Mapping) or set(_payload(answer)) != expected_users:
         raise SiteUnavailable(
             "the Site did not return the exact integration-user state set, so a rollback could not restore it"
         )
-    snapshot = {}
-    permission_names = set()
-    for user, state in answer.items():
-        if not isinstance(state, Mapping) or set(state) != {"roles", "company_permissions"}:
+    snapshot: dict[str, Any] = {}
+    permission_names: set[str] = set()
+    for user, raw_state in _payload(answer).items():
+        if not isinstance(raw_state, Mapping) or set(_payload(raw_state)) != {
+            "roles",
+            "company_permissions",
+        }:
             raise SiteUnavailable(f"the Site returned malformed state for {user}")
-        roles = state.get("roles")
-        permissions = state.get("company_permissions")
+        state = cast("Mapping[str, Any]", raw_state)
+        roles = _payload(state).get("roles")
+        permissions = _payload(state).get("company_permissions")
+        role_names = _rows(roles) if isinstance(roles, list) else None
         if (
-            not isinstance(roles, list)
-            or not all(isinstance(role, str) and role for role in roles)
-            or len(roles) != len(set(roles))
+            role_names is None
+            or not all(isinstance(role, str) and role for role in role_names)
+            or len(role_names) != len(set(role_names))
         ):
             raise SiteUnavailable(f"the Site returned malformed or duplicate roles for {user}")
-        unsupported = sorted(set(roles) - ASSIGNABLE_ROLES)
+        unsupported = sorted(set(cast("list[str]", role_names)) - ASSIGNABLE_ROLES)
         if unsupported:
             raise SiteUnavailable(
                 f"{user} has baseline roles outside the restorable extension allowlist {unsupported}; "
@@ -253,34 +268,37 @@ def _capture_state(operator: SiteOperator, config: StagingConfig) -> dict[str, A
             )
         if not isinstance(permissions, list):
             raise SiteUnavailable(f"the Site returned no complete Company permission rows for {user}")
-        for row in permissions:
-            if not isinstance(row, Mapping) or set(row) != {
+        for raw_row in _rows(permissions):
+            if not isinstance(raw_row, Mapping) or set(_payload(raw_row)) != {
                 "name", "user", "allow", "for_value", "apply_to_all_doctypes",
                 "applicable_for", "is_default", "hide_descendants",
             }:
                 raise SiteUnavailable(f"the Site returned an incomplete Company permission snapshot for {user}")
+            row = cast("Mapping[str, Any]", raw_row)
             if (
-                row.get("user") != user
-                or row.get("allow") != "Company"
-                or not isinstance(row.get("name"), str)
-                or not row.get("name")
-                or not isinstance(row.get("for_value"), str)
-                or not row.get("for_value")
+                _payload(row).get("user") != user
+                or _payload(row).get("allow") != "Company"
+                or not isinstance(_payload(row).get("name"), str)
+                or not _payload(row).get("name")
+                or not isinstance(_payload(row).get("for_value"), str)
+                or not _payload(row).get("for_value")
             ):
                 raise SiteUnavailable(f"the Site returned a foreign or unidentified permission row for {user}")
             if row["name"] in permission_names:
                 raise SiteUnavailable("the Site returned duplicate permission identities across integration users")
-            permission_names.add(row["name"])
+            permission_names.add(str(_payload(row)["name"]))
             if any(
-                not (_flag_is(row.get(field), 0) or _flag_is(row.get(field), 1))
+                not (_flag_is(_payload(row).get(field), 0) or _flag_is(_payload(row).get(field), 1))
                 for field in ("apply_to_all_doctypes", "is_default", "hide_descendants")
             ):
                 raise SiteUnavailable(f"the Site returned invalid permission flags for {user}")
-            if row.get("applicable_for") not in (None, "") and not isinstance(row.get("applicable_for"), str):
+            if _payload(row).get("applicable_for") not in (None, "") and not isinstance(_payload(row).get("applicable_for"), str):
                 raise SiteUnavailable(f"the Site returned invalid DocType applicability for {user}")
         snapshot[str(user)] = {
-            "roles": sorted(roles),
-            "company_permissions": [dict(row) for row in permissions],
+            "roles": sorted(cast("list[str]", role_names)),
+            "company_permissions": [
+                dict(cast("Mapping[str, Any]", item)) for item in _rows(permissions)
+            ],
         }
     return snapshot
 
@@ -358,30 +376,35 @@ def _verify_step(
             params={"users": json.dumps(users)},
         )
     except SiteUnavailable as exc:
-        observed = state if isinstance(state, Mapping) else {}
+        observed: Mapping[str, Any] = _payload(state) if isinstance(state, Mapping) else {}
         return False, f"the Site read-back could not be completed: {exc}", True, observed
 
     expected_names = {user.name for user in config.users}
-    if not isinstance(state, Mapping) or set(state) != expected_names:
+    if not isinstance(state, Mapping) or set(_payload(state)) != expected_names:
         return False, "the Site user_state response has missing or unexpected users", True, {}
     if (
         not isinstance(isolation, Mapping)
-        or set(isolation) != {"isolated", "per_user"}
-        or not isinstance(isolation.get("isolated"), bool)
-        or not isinstance(isolation.get("per_user"), Mapping)
-        or set(isolation["per_user"]) != expected_names
+        or set(_payload(isolation)) != {"isolated", "per_user"}
+        or not isinstance(_payload(isolation).get("isolated"), bool)
+        or not isinstance(_payload(isolation).get("per_user"), Mapping)
+        or set(_payload(isolation)["per_user"]) != expected_names
     ):
-        return False, "the Site isolation response is malformed or has missing users", True, state
+        return (
+            False,
+            "the Site isolation response is malformed or has missing users",
+            True,
+            _payload(state),
+        )
 
-    problems = []
+    problems: list[str] = []
     unverifiable = False
     expected_order = [user.name for user in config.users]
     if (
         not isinstance(mutation_answer, Mapping)
-        or set(mutation_answer) != {"applied", "state"}
-        or mutation_answer.get("applied") != expected_order
-        or not isinstance(mutation_answer.get("state"), Mapping)
-        or set(mutation_answer["state"]) != expected_names
+        or set(_payload(mutation_answer)) != {"applied", "state"}
+        or _payload(mutation_answer).get("applied") != expected_order
+        or not isinstance(_payload(mutation_answer).get("state"), Mapping)
+        or set(_payload(mutation_answer)["state"]) != expected_names
     ):
         problems.append("apply_permissions returned a malformed or incomplete response")
     expected_companies = {company.name for company in config.companies}
@@ -390,75 +413,85 @@ def _verify_step(
         "applicable_for", "is_default", "hide_descendants",
     }
     for configured in config.users:
-        actual = state[configured.name]
-        if not isinstance(actual, Mapping) or set(actual) != {"roles", "company_permissions"}:
+        raw_actual = _payload(state)[configured.name]
+        if not isinstance(raw_actual, Mapping) or set(_payload(raw_actual)) != {
+            "roles",
+            "company_permissions",
+        }:
             problems.append(f"{configured.name}: malformed user state")
             unverifiable = True
             continue
+        actual = cast("Mapping[str, Any]", raw_actual)
         roles = actual.get("roles")
         permissions = actual.get("company_permissions")
+        role_names = _rows(roles) if isinstance(roles, list) else None
         if (
-            not isinstance(roles, list)
-            or not all(isinstance(role, str) and role for role in roles)
-            or len(roles) != len(set(roles))
+            role_names is None
+            or not all(isinstance(role, str) and role for role in role_names)
+            or len(role_names) != len(set(role_names))
         ):
             problems.append(f"{configured.name}: malformed role read-back")
             unverifiable = True
-        elif set(roles) != set(configured.roles) or len(roles) != len(configured.roles):
+        elif set(cast("list[str]", role_names)) != set(configured.roles) or len(
+            role_names
+        ) != len(configured.roles):
             problems.append(
-                f"{configured.name}: roles expected {sorted(configured.roles)}, found {sorted(roles)}"
+                f"{configured.name}: roles expected {sorted(configured.roles)}, "
+                f"found {sorted(cast('list[str]', role_names))}"
             )
         if not isinstance(permissions, list):
             problems.append(f"{configured.name}: missing Company permission read-back")
             unverifiable = True
             continue
-        companies = []
-        for row in permissions:
-            if not isinstance(row, Mapping) or set(row) != permission_fields:
+        companies: list[str] = []
+        for raw_row in _rows(permissions):
+            if not isinstance(raw_row, Mapping) or set(_payload(raw_row)) != permission_fields:
                 problems.append(f"{configured.name}: incomplete Company permission row")
                 unverifiable = True
                 continue
+            row = cast("Mapping[str, Any]", raw_row)
             if (
-                not isinstance(row.get("name"), str)
-                or not row.get("name")
-                or not isinstance(row.get("for_value"), str)
-                or not row.get("for_value")
+                not isinstance(_payload(row).get("name"), str)
+                or not _payload(row).get("name")
+                or not isinstance(_payload(row).get("for_value"), str)
+                or not _payload(row).get("for_value")
                 or any(
-                    not (_flag_is(row.get(field), 0) or _flag_is(row.get(field), 1))
+                    not (_flag_is(_payload(row).get(field), 0) or _flag_is(_payload(row).get(field), 1))
                     for field in ("apply_to_all_doctypes", "is_default", "hide_descendants")
                 )
             ):
                 problems.append(f"{configured.name}: malformed Company permission identity or flags")
                 unverifiable = True
-            company = str(row.get("for_value") or "")
+            company = str(_payload(row).get("for_value") or "")
             companies.append(company)
             if (
-                row.get("user") != configured.name
-                or row.get("allow") != "Company"
-                or not _flag_is(row.get("apply_to_all_doctypes"), 1)
-                or row.get("applicable_for") not in (None, "")
-                or not _flag_is(row.get("is_default"), 0)
-                or not _flag_is(row.get("hide_descendants"), 1)
-                or not row.get("name")
+                _payload(row).get("user") != configured.name
+                or _payload(row).get("allow") != "Company"
+                or not _flag_is(_payload(row).get("apply_to_all_doctypes"), 1)
+                or _payload(row).get("applicable_for") not in (None, "")
+                or not _flag_is(_payload(row).get("is_default"), 0)
+                or not _flag_is(_payload(row).get("hide_descendants"), 1)
+                or not _payload(row).get("name")
             ):
                 problems.append(f"{configured.name}: Company permission for {company} is not canonical")
         if set(companies) != expected_companies or len(companies) != len(expected_companies):
             problems.append(
                 f"{configured.name}: Companies expected {sorted(expected_companies)}, found {sorted(companies)}"
             )
-        report = isolation["per_user"][configured.name]
+        raw_report = _payload(_payload(isolation)["per_user"])[configured.name]
         required_report = {
             "ok", "expected", "actual", "missing", "unexpected", "duplicates", "invalid"
         }
-        if not isinstance(report, Mapping) or set(report) != required_report:
+        if not isinstance(raw_report, Mapping) or set(_payload(raw_report)) != required_report:
             problems.append(f"{configured.name}: the Site isolation result has an invalid schema")
             unverifiable = True
         else:
-            if not isinstance(report.get("ok"), bool):
+            report = cast("Mapping[str, Any]", raw_report)
+            if not isinstance(_payload(report).get("ok"), bool):
                 problems.append(f"{configured.name}: the Site isolation result has no boolean status")
             list_fields = ("expected", "actual", "missing", "unexpected", "duplicates", "invalid")
-            if not isinstance(report.get("ok"), bool) or any(
-                not isinstance(report.get(field), list) for field in list_fields
+            if not isinstance(_payload(report).get("ok"), bool) or any(
+                not isinstance(_payload(report).get(field), list) for field in list_fields
             ):
                 problems.append(f"{configured.name}: the Site isolation result has invalid field types")
                 unverifiable = True
@@ -476,24 +509,24 @@ def _verify_step(
                     "applicable_for", "is_default", "hide_descendants",
                 }
                 if not all(
-                    isinstance(row, Mapping) and set(row) == expected_fields
-                    for row in expected_rows
+                    isinstance(row, Mapping) and set(_payload(row)) == expected_fields
+                    for row in _rows(expected_rows)
                 ):
                     problems.append(f"{configured.name}: expected permission rows are malformed")
                     unverifiable = True
                 else:
-                    expected_values = {str(row.get("for_value") or "") for row in expected_rows}
+                    expected_values = {str(_payload(row).get("for_value") or "") for row in _rows(expected_rows)}
                     if expected_values != expected_companies or len(expected_rows) != len(expected_companies):
                         problems.append(f"{configured.name}: expected Company permission set is wrong")
                         unverifiable = True
                     if any(
-                        row.get("user") != configured.name
-                        or row.get("allow") != "Company"
-                        or not _flag_is(row.get("apply_to_all_doctypes"), 1)
-                        or row.get("applicable_for") not in (None, "")
-                        or not _flag_is(row.get("is_default"), 0)
-                        or not _flag_is(row.get("hide_descendants"), 1)
-                        for row in expected_rows
+                        _payload(row).get("user") != configured.name
+                        or _payload(row).get("allow") != "Company"
+                        or not _flag_is(_payload(row).get("apply_to_all_doctypes"), 1)
+                        or _payload(row).get("applicable_for") not in (None, "")
+                        or not _flag_is(_payload(row).get("is_default"), 0)
+                        or not _flag_is(_payload(row).get("hide_descendants"), 1)
+                        for row in _rows(expected_rows)
                     ):
                         problems.append(f"{configured.name}: expected permission behavior is not canonical")
                         unverifiable = True
@@ -503,28 +536,35 @@ def _verify_step(
                 calculated_ok = (
                     set(companies) == expected_companies
                     and len(companies) == len(expected_companies)
-                    and not any(report[field] for field in ("missing", "unexpected", "duplicates", "invalid"))
+                    and not any(_payload(report)[field] for field in ("missing", "unexpected", "duplicates", "invalid"))
                 )
                 if report["ok"] is not calculated_ok:
                     problems.append(f"{configured.name}: isolation status contradicts its details")
                     unverifiable = True
-                if report.get("ok") is not True:
+                if _payload(report).get("ok") is not True:
                     problems.append(f"{configured.name}: the Site isolation result is not successful")
 
-        if isinstance(mutation_answer, Mapping) and isinstance(mutation_answer.get("state"), Mapping):
-            if mutation_answer["state"].get(configured.name) != actual:
+        if isinstance(mutation_answer, Mapping) and isinstance(
+            _payload(mutation_answer).get("state"), Mapping
+        ):
+            if _payload(_payload(mutation_answer)["state"]).get(configured.name) != actual:
                 problems.append(f"{configured.name}: apply response and read-back state disagree")
 
-    if isolation["isolated"] is not all(
-        isinstance(isolation["per_user"].get(name), Mapping)
-        and isolation["per_user"][name].get("ok") is True
+    if _payload(isolation)["isolated"] is not all(
+        isinstance(_payload(_payload(isolation)["per_user"]).get(name), Mapping)
+        and _payload(_payload(_payload(isolation)["per_user"])[name]).get("ok") is True
         for name in expected_names
     ):
         problems.append("the Site isolation summary contradicts per-user results")
         unverifiable = True
     if problems:
-        return False, "; ".join(problems), unverifiable, state
-    return True, "roles and exact global Company permissions match for every configured user", False, state
+        return False, "; ".join(problems), unverifiable, _payload(state)
+    return (
+        True,
+        "roles and exact global Company permissions match for every configured user",
+        False,
+        _payload(state),
+    )
 
 
 def _permission_changes(
@@ -538,52 +578,53 @@ def _permission_changes(
         "applicable_for", "is_default", "hide_descendants",
     }
     seen_permission_names: set[str] = set()
-    for user, state in after.items():
+    for user, raw_state in _payload(after).items():
         if (
-            not isinstance(state, Mapping)
-            or set(state) != {"roles", "company_permissions"}
-            or not isinstance(state.get("roles"), list)
-            or not all(isinstance(role, str) and role for role in state["roles"])
-            or len(state["roles"]) != len(set(state["roles"]))
-            or not isinstance(state.get("company_permissions"), list)
+            not isinstance(raw_state, Mapping)
+            or set(_payload(raw_state)) != {"roles", "company_permissions"}
+            or not isinstance(_payload(raw_state).get("roles"), list)
+            or not all(isinstance(role, str) and role for role in _rows(_payload(raw_state)["roles"]))
+            or len(_payload(raw_state)["roles"]) != len(set(_rows(_payload(raw_state)["roles"])))
+            or not isinstance(_payload(raw_state).get("company_permissions"), list)
         ):
             return {}
-        for row in state["company_permissions"]:
+        state = cast("Mapping[str, Any]", raw_state)
+        for row in _rows(state["company_permissions"]):
             if (
                 not isinstance(row, Mapping)
-                or set(row) != permission_fields
-                or row.get("user") != user
-                or row.get("allow") != "Company"
-                or not isinstance(row.get("name"), str)
-                or not row.get("name")
-                or not isinstance(row.get("for_value"), str)
-                or not row.get("for_value")
+                or set(_payload(row)) != permission_fields
+                or _payload(row).get("user") != user
+                or _payload(row).get("allow") != "Company"
+                or not isinstance(_payload(row).get("name"), str)
+                or not _payload(row).get("name")
+                or not isinstance(_payload(row).get("for_value"), str)
+                or not _payload(row).get("for_value")
                 or row["name"] in seen_permission_names
                 or any(
-                    not (_flag_is(row.get(field), 0) or _flag_is(row.get(field), 1))
+                    not (_flag_is(_payload(row).get(field), 0) or _flag_is(_payload(row).get(field), 1))
                     for field in ("apply_to_all_doctypes", "is_default", "hide_descendants")
                 )
             ):
                 return {}
-            seen_permission_names.add(row["name"])
+            seen_permission_names.add(_payload(row)["name"])
 
     changes: dict[str, Any] = {}
     for user in sorted(before):
         old_state = before[user]
         new_state = after[user]
-        old_roles = sorted(str(role) for role in old_state.get("roles") or [])
-        new_roles = sorted(str(role) for role in new_state.get("roles") or [])
+        old_roles = sorted(str(role) for role in _rows(old_state.get("roles") or []))
+        new_roles = sorted(str(role) for role in _rows(new_state.get("roles") or []))
         old_permissions = old_state.get("company_permissions")
         new_permissions = new_state.get("company_permissions")
         old_rows = {
-            str(row["name"]): dict(row)
-            for row in old_permissions
-            if isinstance(row, Mapping) and row.get("name")
+            str(_payload(row)["name"]): dict(cast("Mapping[str, Any]", row))
+            for row in _rows(old_permissions)
+            if isinstance(row, Mapping) and _payload(row).get("name")
         }
         new_rows = {
-            str(row["name"]): dict(row)
-            for row in new_permissions
-            if isinstance(row, Mapping) and row.get("name")
+            str(_payload(row)["name"]): dict(cast("Mapping[str, Any]", row))
+            for row in _rows(new_permissions)
+            if isinstance(row, Mapping) and _payload(row).get("name")
         }
         created = [new_rows[name] for name in sorted(set(new_rows) - set(old_rows))]
         removed = [old_rows[name] for name in sorted(set(old_rows) - set(new_rows))]
@@ -617,55 +658,63 @@ def _validate_user_state_map(
         "name", "user", "allow", "for_value", "apply_to_all_doctypes",
         "applicable_for", "is_default", "hide_descendants",
     }
-    if not isinstance(state, Mapping) or set(state) != expected_users:
+    if not isinstance(state, Mapping) or set(_payload(state)) != expected_users:
         raise ValueError(f"{label} does not contain the exact integration-user set")
 
     permission_names: set[str] = set()
     normalized: dict[str, dict[str, Any]] = {}
     for user in sorted(expected_users):
-        user_state = state[user]
-        if not isinstance(user_state, Mapping) or set(user_state) != {"roles", "company_permissions"}:
+        raw_user_state = _payload(state)[user]
+        if not isinstance(raw_user_state, Mapping) or set(_payload(raw_user_state)) != {
+            "roles",
+            "company_permissions",
+        }:
             raise ValueError(f"{label} for {user} is missing roles or Company permission rows")
+        user_state = cast("Mapping[str, Any]", raw_user_state)
         roles = user_state["roles"]
         rows = user_state["company_permissions"]
+        role_names = _rows(roles) if isinstance(roles, list) else None
         if (
-            not isinstance(roles, list)
-            or not all(isinstance(role, str) and role for role in roles)
-            or len(roles) != len(set(roles))
-            or roles != sorted(roles)
-            or set(roles) - ASSIGNABLE_ROLES
+            role_names is None
+            or not all(isinstance(role, str) and role for role in role_names)
+            or len(role_names) != len(set(role_names))
+            or cast("list[str]", role_names) != sorted(cast("list[str]", role_names))
+            or set(cast("list[str]", role_names)) - ASSIGNABLE_ROLES
         ):
             raise ValueError(f"{label} for {user} contains malformed or unrestorable roles")
         if not isinstance(rows, list):
             raise ValueError(f"{label} for {user} lacks a Company permission list")
-        copied_rows = []
-        for row in rows:
-            if not isinstance(row, Mapping) or set(row) != permission_fields:
+        copied_rows: list[Mapping[str, Any]] = []
+        for raw_row in _rows(rows):
+            if not isinstance(raw_row, Mapping) or set(_payload(raw_row)) != permission_fields:
                 raise ValueError(f"{label} for {user} contains an incomplete Company permission row")
+            row = cast("Mapping[str, Any]", raw_row)
             if (
-                row.get("user") != user
-                or row.get("allow") != "Company"
-                or not isinstance(row.get("name"), str)
-                or not row.get("name")
-                or not isinstance(row.get("for_value"), str)
-                or not row.get("for_value")
+                _payload(row).get("user") != user
+                or _payload(row).get("allow") != "Company"
+                or not isinstance(_payload(row).get("name"), str)
+                or not _payload(row).get("name")
+                or not isinstance(_payload(row).get("for_value"), str)
+                or not _payload(row).get("for_value")
             ):
                 raise ValueError(f"{label} for {user} contains a foreign or unidentified permission row")
             if row["name"] in permission_names:
                 raise ValueError(f"{label} contains duplicate User Permission identities")
-            permission_names.add(row["name"])
+            permission_names.add(str(row["name"]))
             if any(
-                not (_flag_is(row.get(field), 0) or _flag_is(row.get(field), 1))
+                not (_flag_is(_payload(row).get(field), 0) or _flag_is(_payload(row).get(field), 1))
                 for field in ("apply_to_all_doctypes", "is_default", "hide_descendants")
             ):
                 raise ValueError(f"{label} for {user} contains invalid permission behavior flags")
-            if row.get("applicable_for") not in (None, "") and not isinstance(row.get("applicable_for"), str):
+            if _payload(row).get("applicable_for") not in (None, "") and not isinstance(_payload(row).get("applicable_for"), str):
                 raise ValueError(f"{label} for {user} contains invalid DocType applicability")
             copied_rows.append(dict(row))
-        if [row["name"] for row in copied_rows] != sorted(row["name"] for row in copied_rows):
+        if [_payload(row)["name"] for row in copied_rows] != sorted(
+            _payload(row)["name"] for row in copied_rows
+        ):
             raise ValueError(f"{label} for {user} has non-canonical permission row order")
         normalized[user] = {
-            "roles": list(roles),
+            "roles": list(cast("list[str]", role_names)),
             "company_permissions": copied_rows,
         }
     return normalized
@@ -751,14 +800,14 @@ def rollback(
 
     if (
         not isinstance(restore_answer, Mapping)
-        or set(restore_answer) != {"restored"}
-        or not isinstance(restore_answer.get("restored"), Mapping)
-        or set(restore_answer["restored"]) != expected_users
+        or set(_payload(restore_answer)) != {"restored"}
+        or not isinstance(_payload(restore_answer).get("restored"), Mapping)
+        or set(_payload(_payload(restore_answer)["restored"])) != expected_users
     ):
         raise SiteUnavailable("the Site returned an incomplete or malformed rollback response")
     try:
         endpoint_readback = _validate_user_state_map(
-            restore_answer["restored"],
+            _payload(restore_answer)["restored"],
             expected_users,
             label="the restore endpoint response",
         )
@@ -782,9 +831,9 @@ def _snapshot_users(snapshot: Mapping[str, Any]) -> list[dict[str, Any]]:
     return [
         {
             "user": user,
-            "roles": list(state["roles"]),
+            "roles": list(_payload(state)["roles"]),
             "companies": sorted(
-                {str(row["for_value"]) for row in state["company_permissions"]}
+                {str(_payload(row)["for_value"]) for row in state["company_permissions"]}
             ),
         }
         for user, state in snapshot.items()
@@ -808,41 +857,42 @@ def _validate_journal(journal: Journal) -> None:
         "name", "user", "allow", "for_value", "apply_to_all_doctypes",
         "applicable_for", "is_default", "hide_descendants",
     }
-    all_permission_names = set()
+    all_permission_names: set[str] = set()
     for user, state in journal.snapshot.items():
-        if not isinstance(state, Mapping) or not isinstance(state.get("roles"), list):
+        if not isinstance(state, Mapping) or not isinstance(_payload(state).get("roles"), list):
             raise ValueError(f"the snapshot for {user} lacks a roles list")
-        permissions = state.get("company_permissions")
+        permissions = _payload(state).get("company_permissions")
         if not isinstance(permissions, list):
             raise ValueError(f"the snapshot for {user} lacks complete Company permission rows")
-        roles = state["roles"]
+        roles = _rows(state["roles"])
         if (
             not all(isinstance(role, str) and role for role in roles)
             or len(roles) != len(set(roles))
             or set(roles) - ASSIGNABLE_ROLES
         ):
             raise ValueError(f"the snapshot for {user} contains invalid, duplicate or unrestorable roles")
-        for row in permissions:
+        for raw_row in _rows(permissions):
             if (
-                not isinstance(row, Mapping)
-                or set(row) != permission_fields
-                or row.get("user") != user
-                or row.get("allow") != "Company"
-                or not isinstance(row.get("name"), str)
-                or not row.get("name")
-                or not isinstance(row.get("for_value"), str)
-                or not row.get("for_value")
+                not isinstance(raw_row, Mapping)
+                or set(_payload(raw_row)) != permission_fields
+                or _payload(raw_row).get("user") != user
+                or _payload(raw_row).get("allow") != "Company"
+                or not isinstance(_payload(raw_row).get("name"), str)
+                or not _payload(raw_row).get("name")
+                or not isinstance(_payload(raw_row).get("for_value"), str)
+                or not _payload(raw_row).get("for_value")
             ):
                 raise ValueError(f"the snapshot for {user} contains an incomplete permission record")
+            row = cast("Mapping[str, Any]", raw_row)
             if row["name"] in all_permission_names:
                 raise ValueError(f"the snapshot for {user} contains duplicate permission identities")
-            all_permission_names.add(row["name"])
+            all_permission_names.add(str(row["name"]))
             if any(
-                not (_flag_is(row.get(field), 0) or _flag_is(row.get(field), 1))
+                not (_flag_is(_payload(row).get(field), 0) or _flag_is(_payload(row).get(field), 1))
                 for field in ("apply_to_all_doctypes", "is_default", "hide_descendants")
             ):
                 raise ValueError(f"the snapshot for {user} contains invalid permission flags")
-            if row.get("applicable_for") not in (None, "") and not isinstance(row.get("applicable_for"), str):
+            if _payload(row).get("applicable_for") not in (None, "") and not isinstance(_payload(row).get("applicable_for"), str):
                 raise ValueError(f"the snapshot for {user} contains invalid DocType applicability")
     for entry in journal.entries:
         if entry.step not in UNDO_METHODS:
@@ -868,41 +918,45 @@ def load_journal(path: str | Path) -> Journal:
         raise ValueError(f"{file} is not valid JSON: {exc}") from exc
     if not isinstance(raw, Mapping):
         raise ValueError(f"{file} does not contain a journal object")
-    entries_raw = raw.get("entries") or []
+    entries_raw: Any = _payload(raw).get("entries") or []
     if not isinstance(entries_raw, list):
         raise ValueError("the journal's entries are not a list")
-    entries = []
-    for entry in entries_raw:
-        if not isinstance(entry, Mapping):
+    entries: list[JournalEntry] = []
+    for raw_entry in _rows(entries_raw):
+        if not isinstance(raw_entry, Mapping):
             raise ValueError("a journal entry is not an object")
-        readback = entry.get("readback") or {}
-        changes = entry.get("changes") or {}
+        entry: Mapping[str, Any] = _payload(raw_entry)
+        readback: Any = entry.get("readback") or {}
+        changes: Any = entry.get("changes") or {}
         if not isinstance(readback, Mapping) or not isinstance(changes, Mapping):
             raise ValueError("a journal entry's read-back or permission changes are malformed")
         entries.append(
             JournalEntry(
                 step=str(entry.get("step") or ""),
                 method=str(entry.get("method") or ""),
-                params=dict(entry.get("params") or {}),
+                params=dict(cast("Mapping[str, Any]", entry.get("params") or {})),
                 state=str(entry.get("state") or ""),
                 detail=str(entry.get("detail") or ""),
                 verified_by=str(entry.get("verified_by") or ""),
-                readback=dict(readback),
-                changes=dict(changes),
+                readback=dict(cast("Mapping[str, Any]", readback)),
+                changes=dict(cast("Mapping[str, Any]", changes)),
             )
         )
-    snapshot_version = raw.get("snapshot_version", 1)
+    snapshot_version = _payload(raw).get("snapshot_version", 1)
     if not isinstance(snapshot_version, int) or isinstance(snapshot_version, bool):
         raise ValueError("the journal snapshot_version is invalid")
-    snapshot = raw.get("snapshot") or {}
+    snapshot: Any = _payload(raw).get("snapshot") or {}
     if not isinstance(snapshot, Mapping):
         raise ValueError("the journal's snapshot is not an object")
     journal = Journal(
-        site=str(raw.get("site") or ""),
-        extension=str(raw.get("extension") or ""),
-        extension_version=str(raw.get("extension_version") or ""),
+        site=str(_payload(raw).get("site") or ""),
+        extension=str(_payload(raw).get("extension") or ""),
+        extension_version=str(_payload(raw).get("extension_version") or ""),
         entries=tuple(entries),
-        snapshot={str(user): dict(state) for user, state in snapshot.items()},
+        snapshot={
+            str(user): dict(cast("Mapping[str, Any]", state))
+            for user, state in _payload(snapshot).items()
+        },
         snapshot_version=snapshot_version,
     )
     _validate_journal(journal)

@@ -5,17 +5,19 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
-from typing import Mapping
+from typing import Any, Mapping, cast
 
 from finance_platform.domain.gl import GL_ENTRY_FIELDS, REQUIRED_ENTRY_FIELDS
 from finance_platform.domain.precision import (
     PRECISION_METHOD,
+    CurrencyPrecision,
     PrecisionConfiguration,
     PrecisionUnavailable,
     resolve_gl_entry_precision,
 )
 from finance_platform.staging.config import (
     NON_SITE_GATES,
+    PostingUnderTest,
     StagingConfig,
     extension_api_method,
 )
@@ -75,15 +77,20 @@ def _users_argument(config: StagingConfig) -> str:
 
 
 def _roles_answer(answer: object, *, user: str) -> list[str]:
-    if not isinstance(answer, list) or not all(isinstance(role, str) and role for role in answer):
+    rows = cast("list[object]", answer) if isinstance(answer, list) else None
+    if rows is None or not all(isinstance(role, str) and role for role in rows):
         raise SiteUnavailable(f"user_roles for {user} did not return a list of role names")
-    if len(answer) != len(set(answer)):
+    if len(rows) != len(set(rows)):
         raise SiteUnavailable(f"user_roles for {user} returned duplicate role names")
-    return answer
+    return cast("list[str]", rows)
 
 
 def _flag_is(value: object, expected: int) -> bool:
     return isinstance(value, (int, bool)) and value in (0, 1) and value == expected
+
+
+#: Public aliases for the two validators the preflight kit shares with this module.
+flag_is = _flag_is
 
 
 def _permission_contract(user: str, expected_companies: set[str], answer: object) -> tuple[bool, str]:
@@ -92,11 +99,14 @@ def _permission_contract(user: str, expected_companies: set[str], answer: object
     actual_companies: list[str] = []
     permission_names: list[str] = []
     invalid: list[str] = []
-    for index, row in enumerate(answer):
-        if not isinstance(row, Mapping) or set(row) != set(_PERMISSION_FIELDS):
+    for index, row in enumerate(cast("list[object]", answer)):
+        if not isinstance(row, Mapping) or set(cast("Mapping[str, Any]", row)) != set(
+            _PERMISSION_FIELDS
+        ):
             raise SiteUnavailable(
                 f"company_permissions for {user} returned an incomplete permission row at index {index}"
             )
+        row = cast("Mapping[str, Any]", row)
         value = str(row.get("for_value") or "")
         actual_companies.append(value)
         if row.get("user") != user or row.get("allow") != "Company":
@@ -158,8 +168,9 @@ def a18(config: StagingConfig, operator: SiteOperator) -> list[GateCheck]:
         extension_api_method(config.extension.name, "company_permissions"),
         params={"users": users_json},
     )
-    if not isinstance(permissions, Mapping) or set(permissions) != expected_users:
+    if not isinstance(permissions, Mapping) or set(cast("Mapping[str, Any]", permissions)) != expected_users:
         raise SiteUnavailable("company_permissions returned missing or unexpected integration users")
+    permissions = cast("Mapping[str, Any]", permissions)
     for user in config.users:
         ok, detail = _permission_contract(
             user.name, expected_companies, permissions[user.name]
@@ -172,15 +183,18 @@ def a18(config: StagingConfig, operator: SiteOperator) -> list[GateCheck]:
     )
     if not isinstance(isolation, Mapping):
         raise SiteUnavailable("isolation did not return an object")
+    isolation = cast("Mapping[str, Any]", isolation)
     if not isinstance(isolation.get("isolated"), bool):
         raise SiteUnavailable("isolation did not return a boolean isolated value")
     per_user = isolation.get("per_user")
-    if not isinstance(per_user, Mapping) or set(per_user) != expected_users:
+    if not isinstance(per_user, Mapping) or set(cast("Mapping[str, Any]", per_user)) != expected_users:
         raise SiteUnavailable("isolation returned missing or unexpected per-user results")
+    per_user = cast("Mapping[str, Any]", per_user)
     for user in config.users:
         item = per_user[user.name]
         if not isinstance(item, Mapping):
             raise SiteUnavailable(f"isolation for {user.name} is not an object")
+        item = cast("Mapping[str, Any]", item)
         required = {"ok", "expected", "actual", "missing", "unexpected", "duplicates", "invalid"}
         if set(item) != required or not isinstance(item.get("ok"), bool):
             raise SiteUnavailable(f"isolation for {user.name} has an invalid response schema")
@@ -192,17 +206,18 @@ def a18(config: StagingConfig, operator: SiteOperator) -> list[GateCheck]:
             "applicable_for", "is_default", "hide_descendants",
         }
         if not all(
-            isinstance(row, Mapping) and set(row) == expected_fields
-            for row in item["expected"]
+            isinstance(row, Mapping) and set(cast("Mapping[str, Any]", row)) == expected_fields
+            for row in cast("list[object]", item["expected"])
         ):
             raise SiteUnavailable(f"isolation for {user.name} returned malformed expected permission objects")
         if not all(
-            isinstance(row, Mapping) and set(row) == set(_PERMISSION_FIELDS)
-            for row in item["actual"]
+            isinstance(row, Mapping)
+            and set(cast("Mapping[str, Any]", row)) == set(_PERMISSION_FIELDS)
+            for row in cast("list[object]", item["actual"])
         ):
             raise SiteUnavailable(f"isolation for {user.name} returned malformed actual permission objects")
         expected_values = {company.name for company in config.companies}
-        for row in item["expected"]:
+        for row in cast("list[Mapping[str, Any]]", item["expected"]):
             if (
                 row.get("user") != user.name
                 or row.get("allow") != "Company"
@@ -215,10 +230,16 @@ def a18(config: StagingConfig, operator: SiteOperator) -> list[GateCheck]:
                     f"isolation for {user.name} reported an expected permission with unsafe semantics"
                 )
         for field in ("missing", "unexpected", "duplicates", "invalid"):
-            if not all(isinstance(value, str) for value in item[field]):
+            if not all(isinstance(value, str) for value in cast("list[object]", item[field])):
                 raise SiteUnavailable(f"isolation for {user.name} returned malformed {field} details")
-        reported_expected = {str(row.get("for_value") or "") for row in item["expected"]}
-        reported_actual = {str(row.get("for_value") or "") for row in item["actual"]}
+        reported_expected = {
+            str(row.get("for_value") or "")
+            for row in cast("list[Mapping[str, Any]]", item["expected"])
+        }
+        reported_actual = {
+            str(row.get("for_value") or "")
+            for row in cast("list[Mapping[str, Any]]", item["actual"])
+        }
         if reported_expected != expected_values or len(item["expected"]) != len(expected_values):
             raise SiteUnavailable(f"isolation for {user.name} reported an unexpected expected Company set")
         if item["actual"] != permissions[user.name]:
@@ -247,12 +268,17 @@ def a18(config: StagingConfig, operator: SiteOperator) -> list[GateCheck]:
         extension_api_method(config.extension.name, "user_state"),
         params={"users": users_json},
     )
-    if not isinstance(state, Mapping) or set(state) != expected_users:
+    if not isinstance(state, Mapping) or set(cast("Mapping[str, Any]", state)) != expected_users:
         raise SiteUnavailable("user_state returned missing or unexpected integration users")
+    state = cast("Mapping[str, Any]", state)
     for user in config.users:
         item = state[user.name]
-        if not isinstance(item, Mapping) or set(item) != {"roles", "company_permissions"}:
+        if not isinstance(item, Mapping) or set(cast("Mapping[str, Any]", item)) != {
+            "roles",
+            "company_permissions",
+        }:
             raise SiteUnavailable(f"user_state for {user.name} has an invalid response schema")
+        item = cast("Mapping[str, Any]", item)
         roles = _roles_answer(item.get("roles"), user=user.name)
         role_ok = set(roles) == set(user.roles)
         state_permissions_ok, state_permissions_detail = _permission_contract(
@@ -288,9 +314,9 @@ def _posting(config: StagingConfig):
 
 
 def _precision(
-    operator: SiteOperator, posting
-) -> tuple[CurrencyPrecision, Mapping, Mapping]:
-    answers = {}
+    operator: SiteOperator, posting: PostingUnderTest
+) -> tuple[CurrencyPrecision, Mapping[str, Any], Mapping[str, Any]]:
+    answers: dict[str, Mapping[str, Any]] = {}
     for field_name in ("debit", "credit"):
         answer = operator.call(
             PRECISION_METHOD,
@@ -304,7 +330,7 @@ def _precision(
             raise SiteUnavailable(
                 f"the precision method answered for {field_name} with something that is not an object"
             )
-        answers[field_name] = answer
+        answers[field_name] = cast("Mapping[str, Any]", answer)
     try:
         debit = PrecisionConfiguration.from_site_response(
             answers["debit"], company=posting.company, currency=posting.currency, field_name="debit"
@@ -318,7 +344,7 @@ def _precision(
     return resolved, answers["debit"], answers["credit"]
 
 
-def _gl_filters(posting) -> list[list]:
+def _gl_filters(posting: PostingUnderTest) -> list[list[Any]]:
     return [
         ["voucher_type", "=", posting.voucher_type],
         ["voucher_no", "=", posting.voucher_no],
@@ -326,7 +352,7 @@ def _gl_filters(posting) -> list[list]:
     ]
 
 
-def _voucher_state(operator: SiteOperator, posting) -> GateCheck:
+def _voucher_state(operator: SiteOperator, posting: PostingUnderTest) -> GateCheck:
     rows = operator.read(
         posting.voucher_type,
         filters=[["name", "=", posting.voucher_no]],
@@ -337,14 +363,14 @@ def _voucher_state(operator: SiteOperator, posting) -> GateCheck:
         raise SiteUnavailable(
             f"{posting.voucher_type} {posting.voucher_no} is not available on the Site"
         )
-    if len(rows) != 1 or not isinstance(rows[0], Mapping):
+    if len(rows) != 1 or not isinstance(cast("object", rows[0]), Mapping):
         raise SiteUnavailable(
             f"{posting.voucher_type} {posting.voucher_no} did not resolve to exactly one voucher"
         )
     voucher = rows[0]
     if not all(field in voucher for field in ("name", "company", "docstatus")):
         raise SiteUnavailable("the voucher response lacks name, Company or docstatus")
-    problems = []
+    problems: list[str] = []
     if voucher["name"] != posting.voucher_no:
         problems.append(f"returned voucher name {voucher['name']!r}")
     if voucher["company"] != posting.company:
@@ -362,12 +388,17 @@ def _voucher_state(operator: SiteOperator, posting) -> GateCheck:
 
 
 def _complete_gl(
-    operator: SiteOperator, posting
-) -> tuple[list[dict], int, bool, int]:
+    operator: SiteOperator, posting: PostingUnderTest
+) -> tuple[list[dict[str, Any]], int, bool, int]:
     """Count, read every bounded page, probe beyond the end, then re-count."""
     filters = _gl_filters(posting)
     initial = operator.count(GL_ENTRY, filters=filters)
-    if isinstance(initial, bool) or not isinstance(initial, int) or initial < 0:
+    reported_initial = cast("object", initial)
+    if (
+        isinstance(reported_initial, bool)
+        or not isinstance(reported_initial, int)
+        or reported_initial < 0
+    ):
         raise SiteUnavailable(f"the Site returned an invalid GL count {initial!r}")
     if initial == 0:
         raise SiteUnavailable(
@@ -380,7 +411,7 @@ def _complete_gl(
             "row verification limit"
         )
 
-    rows: list[dict] = []
+    rows: list[dict[str, Any]] = []
     names: set[str] = set()
     while len(rows) < initial:
         requested = min(GL_PAGE_SIZE, initial - len(rows))
@@ -392,7 +423,9 @@ def _complete_gl(
             limit_start=len(rows),
             order_by="name asc",
         )
-        if not isinstance(page, list) or not all(isinstance(row, Mapping) for row in page):
+        if not isinstance(cast("object", page), list) or not all(
+            isinstance(row, Mapping) for row in cast("list[object]", page)
+        ):
             raise SiteUnavailable("the GL paged read returned a malformed page")
         if not page:
             raise SiteUnavailable(
@@ -430,7 +463,7 @@ def _complete_gl(
                     raise SiteUnavailable(f"a returned GL row has malformed {amount_field}") from None
                 if not amount.is_finite():
                     raise SiteUnavailable(f"a returned GL row has non-finite {amount_field}")
-        rows.extend(dict(row) for row in page)
+        rows.extend(dict(cast("Mapping[str, Any]", row)) for row in cast("list[object]", page))
 
     beyond = operator.read(
         GL_ENTRY,
@@ -440,12 +473,19 @@ def _complete_gl(
         limit_start=initial,
         order_by="name asc",
     )
-    if not isinstance(beyond, list) or not all(isinstance(row, Mapping) for row in beyond):
+    if not isinstance(cast("object", beyond), list) or not all(
+        isinstance(row, Mapping) for row in cast("list[object]", beyond)
+    ):
         raise SiteUnavailable("the GL extra-row probe returned a malformed response")
     if len(beyond) > 1:
         raise SiteUnavailable("the GL extra-row probe exceeded its one-row limit")
     final = operator.count(GL_ENTRY, filters=filters)
-    if isinstance(final, bool) or not isinstance(final, int) or final < 0:
+    reported_final = cast("object", final)
+    if (
+        isinstance(reported_final, bool)
+        or not isinstance(reported_final, int)
+        or reported_final < 0
+    ):
         raise SiteUnavailable(f"the Site returned an invalid final GL count {final!r}")
     return rows, initial, bool(beyond), final
 
@@ -619,3 +659,7 @@ def verify_all(
 ) -> tuple[GateResult, ...]:
     wanted = gates or config.gates
     return tuple(verify(gate, config, operator=operator) for gate in wanted)
+
+
+#: The permission-row validator, shared with the preflight kit.
+permission_contract = _permission_contract

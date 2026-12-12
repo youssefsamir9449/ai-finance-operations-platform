@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal
-from typing import Any, Callable, Mapping, Protocol
+from typing import Any, Callable, Mapping, Protocol, cast
 
 from temporalio import activity
 from temporalio.exceptions import ApplicationError
@@ -31,6 +31,7 @@ from finance_platform.domain.finance_processes.extraction import (
 )
 from finance_platform.domain.finance_processes.ap_invoice import (
     AgentAnalysis,
+    AgentFinding,
     APInvoiceRequest,
     ApprovalInfo,
     DecisionReference,
@@ -44,7 +45,6 @@ from finance_platform.domain.finance_processes.ap_invoice import (
     SupplierInvoicePayload,
     ValidationResult,
     ValidationSummary,
-    UnrepresentableDocument,
     approval_subject,
     draft_matches_snapshot,
     financial_projection_of_document,
@@ -116,7 +116,9 @@ class APInvoiceActivities:
     policy: ValidationPolicy = field(default_factory=ValidationPolicy)
     #: Keyed by (customer, process): a process id is not globally unique, so two customers' process
     #: 1 must not share one evidence chain.
-    _evidence: dict[tuple[str, str], EvidenceLog] = field(default_factory=dict)
+    _evidence: dict[tuple[str, str], EvidenceLog] = field(
+        default_factory=dict[tuple[str, str], EvidenceLog]
+    )
 
     # -- helpers ---------------------------------------------------------
     def _evidence_log(self, request: APInvoiceRequest) -> EvidenceLog:
@@ -414,18 +416,21 @@ class APInvoiceActivities:
             },
             wait_seconds=60,
         )
-        output = dict(run.output or {})
+        output: dict[str, Any] = dict(run.output or {})
         # Numbers an agent returns are discarded: only narrative fields survive validation.
         analysis = AgentAnalysis(
             narrative=str(output.get("narrative", "")),
             findings=tuple(
-                {
-                    "kind": str(f.get("kind", "note")),
-                    "detail": str(f.get("detail", "")),
-                    "severity": str(f.get("severity", "info")),
-                }
-                for f in output.get("findings", [])
-                if isinstance(f, Mapping)
+                AgentFinding(
+                    kind=str(f.get("kind", "note")),
+                    detail=str(f.get("detail", "")),
+                    severity=str(f.get("severity", "info")),
+                )
+                for f in (
+                    cast("Mapping[str, Any]", raw)
+                    for raw in cast("list[object]", output.get("findings") or [])
+                    if isinstance(raw, Mapping)
+                )
             ),
             open_questions=tuple(str(q) for q in output.get("open_questions", [])),
             run_id=run.run_id,
@@ -620,7 +625,7 @@ class APInvoiceActivities:
                 type="NormalizedDocumentMissing",
                 non_retryable=True,
             )
-        if not isinstance(normalized, NormalizedInvoice):
+        if not isinstance(cast("object", normalized), NormalizedInvoice):
             raise ApplicationError(
                 "the normalized document is not the expected record",
                 type="NormalizedDocumentMissing",

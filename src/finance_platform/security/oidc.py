@@ -33,8 +33,7 @@ import binascii
 import json
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from decimal import Decimal
-from typing import Any, Callable, Mapping, Protocol
+from typing import Any, Callable, Mapping, Protocol, cast
 
 from finance_platform.domain.ids import utcnow
 from finance_platform.security.context import ActorKind, Permission
@@ -125,7 +124,7 @@ class CryptographySignatureVerifier:
         genuine ES256 assertion would be refused. The conversion is the one the JWS spec describes,
         and anything that is not exactly 64 bytes is not a signature this algorithm produced.
         """
-        if not isinstance(signature, (bytes, bytearray)) or len(signature) != 64:
+        if not isinstance(cast("object", signature), (bytes, bytearray)) or len(signature) != 64:
             return None
         r = int.from_bytes(signature[:32], "big")
         s = int.from_bytes(signature[32:], "big")
@@ -147,7 +146,9 @@ class OidcConfig:
     #: Roles an approver must hold, all of them.
     required_roles: frozenset[str] = frozenset()
     #: How a role becomes a platform permission. A role not in this map grants nothing.
-    role_permissions: Mapping[str, frozenset[Permission]] = field(default_factory=dict)
+    role_permissions: Mapping[str, frozenset[Permission]] = field(
+        default_factory=dict[str, frozenset[Permission]]
+    )
     #: The claims that carry the tenant scope. Absent or empty is a refusal: an approval is for one
     #: customer and one legal entity, and a principal with neither cannot be authorized for one.
     customer_claim: str = "customer_ids"
@@ -183,7 +184,7 @@ class OidcConfig:
                 f"{sorted(unknown)} is not an allowed signing algorithm"
             )
         for kid, key in self.keys.items():
-            if not isinstance(key, str) or "BEGIN PUBLIC KEY" not in key:
+            if not isinstance(cast("object", key), str) or "BEGIN PUBLIC KEY" not in key:
                 raise IdentityConfigurationError(
                     f"the key for {kid!r} is not a PEM public key"
                 )
@@ -195,10 +196,6 @@ def _b64url_decode(value: str) -> bytes:
         return base64.urlsafe_b64decode(value + padding)
     except (binascii.Error, ValueError) as exc:
         raise AuthenticationRejected("the assertion is not valid base64url") from exc
-
-
-def _b64url_encode(value: bytes) -> str:
-    return base64.urlsafe_b64encode(value).rstrip(b"=").decode("ascii")
 
 
 class OidcIdentityVerifier:
@@ -218,7 +215,7 @@ class OidcIdentityVerifier:
 
     # -- the verifier contract ------------------------------------------
     def verify(self, assertion: str) -> PrincipalClaims:
-        if not isinstance(assertion, str) or not assertion.strip():
+        if not isinstance(cast("object", assertion), str) or not assertion.strip():
             raise AuthenticationRejected("no assertion was supplied")
         header, claims, signing_input, signature = self._split(assertion)
         algorithm = str(header.get("alg") or "")
@@ -262,7 +259,7 @@ class OidcIdentityVerifier:
             raise AuthenticationRejected(f"the assertion's {label} is not JSON") from exc
         if not isinstance(parsed, Mapping):
             raise AuthenticationRejected(f"the assertion's {label} is not an object")
-        return parsed
+        return cast("Mapping[str, Any]", parsed)
 
     def _check_time(self, claims: Mapping[str, Any]) -> None:
         now = self._clock()
