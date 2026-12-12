@@ -142,6 +142,8 @@ extension function signatures with the declared argument lists.
 | `company_permissions` | `users` | Exact user map of full Company permission rows | Deployment principal; exact integration target set | Read-only |
 | `isolation` | `users` | `{isolated, per_user}` with full comparison details | Deployment principal; exact integration target set | Read-only |
 | `user_state` | `users` | Exact user map of `{roles, company_permissions}` | Deployment principal; exact integration target set | Read-only |
+| `non_company_permissions` | `users` | Complete non-Company User Permission rows for the exact integration allowlist | Deployment principal; exact integration target set | Read-only |
+| `mariadb_runtime` | none | MariaDB server version, session isolation, required table engines and selected User Permission index metadata | Deployment principal | Read-only; MariaDB only |
 | `apply_permissions` | `users` | `{applied, state}` | Deployment principal; exact integration target set | Mutating |
 | `restore_state` | `state, expected_current` | `{restored}` or HTTP 409 conflict | Deployment principal; exact integration target set | Mutating, POST only |
 
@@ -312,16 +314,27 @@ called. It cannot install itself.
 | Live integration | Actual installed Frappe 15 app metadata, authenticated endpoint access, User Permission state, voucher/GL count and pages, both precision fields. These tests require a real Site and skip otherwise. |
 
 Live tests require `FINPLAT_FRAPPE_SITE_URL`, `FINPLAT_FRAPPE_API_KEY` and
-`FINPLAT_FRAPPE_API_SECRET`. Optional tests also require `FINPLAT_FRAPPE_COMPANY`,
+`FINPLAT_FRAPPE_API_SECRET`. The read-only `mariadb_runtime` endpoint reports the fixed MariaDB
+metadata used by the CAS path; its result is diagnostic evidence only and does not prove the locking
+queries executed. The `non_company_permissions` endpoint reads only complete non-Company User Permission
+rows for the exact configured integration allowlist, without accepting arbitrary DocTypes or fields. Optional tests also require `FINPLAT_FRAPPE_COMPANY`,
 `FINPLAT_FRAPPE_CURRENCY`, `FINPLAT_FRAPPE_VOUCHER_TYPE`, `FINPLAT_FRAPPE_VOUCHER`,
 `FINPLAT_STAGING_USERS`, `FINPLAT_FRAPPE_UNREGISTERED_USER`, and the optional unauthorized-principal
 API credentials.
 
-The real `apply_permissions` / `restore_state` round-trip test is additionally opt-in through
-`FINPLAT_STAGING_ALLOW_MUTATING_LIVE_TESTS=1`. Run it only against a disposable staging Site with
-dedicated allowlisted integration accounts. It captures the full original state, applies the configured
-roles/Companies, verifies real read-back and isolation, and restores the original snapshot in a
-`finally` block, checking that the original permission row names and fields are back. Each skip reason
+The real `apply_permissions` / `restore_state`, concurrent CAS and client rollback tests are additionally
+opt-in through both `FINPLAT_STAGING_ALLOW_MUTATING_LIVE_TESTS=1` and
+`FINPLAT_STAGING_DISPOSABLE_SITE_CONFIRMED=1`. The second variable is an explicit operator attestation,
+not an inference from the hostname or successful authentication. Set it only after confirming that the
+Site is isolated and disposable, the extension version is correct, the deployment principal is authorized,
+and all target accounts are dedicated integration users. Run them only against that disposable Site. It captures the full original state, applies the configured roles/Companies, verifies real read-back and
+isolation, and in `finally` obtains a fresh Site read-back before using that exact state as the CAS
+precondition for restoration. It then checks an independent read-back against the original snapshot.
+The concurrency test starts two independent authenticated HTTP requests behind a barrier using distinct
+valid target maps and expects one winner and one HTTP 409 loser. The client rollback test invokes the real
+`deploy.rollback` with a confirmed journal, verifies stale and attempted-journal refusal, then checks the
+original state independently. A non-Company preservation test skips when the Site has no such rows, rather
+than treating an empty set as demonstrated preservation. Each skip reason
 names the missing setting. Skipped tests are not reported as passing.
 
 ## Current external prerequisites
