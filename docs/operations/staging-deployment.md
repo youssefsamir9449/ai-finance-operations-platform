@@ -134,6 +134,48 @@ Reads the journal and undoes the applied steps newest first. `--dry-run` prints 
 sends nothing. With no journal it refuses rather than assuming there is nothing to undo. With no Site it
 refuses and claims nothing: an undo that was not performed is not an undo.
 
+## The integration accounts, and what they may do
+
+The configuration names each integration account, the roles it holds and the Companies it may see. The
+kit converges both, in both directions: a missing role or Company is added, and one the configuration does
+not name is removed, because an extra Company is a wider visibility than the deployment intended.
+
+| Account in the template | Roles it holds | Companies it may see |
+| --- | --- | --- |
+| `finplat-agency@staging.example.test` | `Accounts User`, `Sales User` | every Company in the configuration's `companies` list |
+| `finplat-customer@staging.example.test` | `Accounts User` | the same list |
+
+The Companies are configured once, at the top level, and every integration account is restricted to that
+set: the kit has no per-user Company list, so a deployment that needs one account kept to one Company
+needs a second configuration and a second Site. A restriction is a Frappe `User Permission` on `Company`
+with `apply_to_all_doctypes`, so it applies to every document the account touches rather than to one
+DocType. `Administrator` and the protected system users are refused outright: the extension will not
+modify them, and a configuration that names one is refused before anything is sent.
+
+The roles above are the template's, not a recommendation: the roles a deployment actually needs are the
+ones its workflow calls, and `ASSIGNABLE_ROLES` in the extension is the ceiling.
+
+## An interrupted deployment
+
+`deploy` writes each step to the journal before it sends it, so a run that dies halfway leaves a record of
+the last step it attempted and the state it captured before starting. A step whose request went out but
+whose answer never came back is recorded as uncertain, not as failed and not as done: the request may have
+completed on the Site, and only the Site can say.
+
+To recover:
+
+1. Read the journal. The last entry says which step was in flight and in which state.
+2. Run `preflight`. It reads the Site's current state without changing it, and its `[FAIL]` lines say what
+   is not converged.
+3. Run `deploy` again. The plan is idempotent: an extension at the declared version is not installed
+   again, and the permission step converges rather than toggles, so a second run finishes the first one.
+4. If the run has to be abandoned, `rollback --journal <path>` puts back the roles and Company permissions
+   the journal captured, and refuses when the Site it is pointed at is not the Site in the journal, or when
+   the extension is no longer at the version the journal was written against.
+
+Rollback restores roles and Company permissions only. It does not remove the extension - that is an
+operator's `bench remove-app` - and it does not undo a financial posting, which no staging step makes.
+
 ## Secrets
 
 No key, password or token belongs in the configuration, in Git, in evidence, in a journal or in a
