@@ -147,12 +147,20 @@ a screenshot of a settings page is not evidence.
 | --- | --- |
 | The Site's identity and Frappe version | which Site was tested, and against which version the extension was written |
 | The integration user's roles, and the effective DocType permissions for the seven agency DocTypes | the credential cannot submit, cancel, or touch another DocType |
-| The User Permission on `Company`, and a read showing another Company's document is invisible | the Company restriction is real, not documented |
-| A foreign-Company update attempt refused by the Site, with the Site's own error | the Site enforces it, not only the platform |
+| The User Permission on `Company`, the configured `finance_platform_staging_agency_company`, and a read showing another Company's document is invisible | both the site configuration and Frappe's effective User Permission restrict Company scope |
+| A complete read with all session prerequisites captured: MariaDB, `REPEATABLE READ`, autocommit off, active request transaction, and InnoDB for the DocType and permission tables | every page ran under the required transaction/snapshot conditions |
+| A concurrent writer inserts a matching row during pagination | the complete result remains the same transaction snapshot or the whole read refuses |
+| A concurrent writer deletes a matching row during pagination | the complete result remains the same transaction snapshot or the whole read refuses |
+| A concurrent writer deletes one matching row and inserts another while preserving the total count | an unchanged count cannot hide a skipped identity; the result is one snapshot or a refusal |
+| A complete read with server-imposed short pages, stable ordering, duplicate/missing identities, missing fields and a result over 500 rows | page advancement, identity checks, malformed-input refusal and the maximum work as specified |
+| Complete reads using users with and without applicable User Permissions | `frappe.get_list()` enforces the actual integration user's permission boundary |
+| A foreign-Company update attempt refused by the Site, with the Site's own error | the Site enforces Company isolation, not only the platform |
 | A Company-reassignment attempt refused by the Site | a document cannot be moved between Companies |
+| A two-transaction update test where transaction B commits an unrelated field change before transaction A obtains the lock | the locked document is loaded after the wait and the unrelated committed value is preserved |
+| A write-permission refusal exercised against the locked document by the actual Site user | document-level permissions are applied to the same locked document instance |
+| A failed post-save Company verification with the request transaction rolled back | no partial or invalid update is committed |
+| A non-InnoDB DocType table refused by the conditional update | its row lock is not assumed to exist |
 | A submit attempt refused by the Site | the credential has no submit path anywhere |
-| An update through the conditional update on two Companies, both refused and allowed cases | the Site-side boundary works for both |
-| A `SELECT ... FOR UPDATE` on a non-transactional table refused by the method | the lock is real, not assumed |
 | The network policy, shown from outside the allowlist | the API is not public |
 | A rotation performed end to end | the credential can be replaced without an outage or a code change |
 
