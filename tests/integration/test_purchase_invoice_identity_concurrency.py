@@ -22,8 +22,8 @@ one here is the test cleaning up after itself, and it is the only place that is 
 from __future__ import annotations
 
 import os
+import json
 import threading
-import time
 import uuid
 from typing import Any
 
@@ -52,14 +52,71 @@ IDENTITY_DOCTYPE = "Finance Platform Purchase Invoice Identity"
 def _init(site: str | None = None) -> None:
     import frappe
 
-    frappe.init(site=site or SITE, sites_path=SITES_PATH)
-    frappe.connect()
+    try:
+        frappe.init(site=site or SITE, sites_path=SITES_PATH)
+        frappe.connect()
+    except Exception:
+        try:
+            frappe.destroy()
+        except Exception:
+            pass
+        raise
 
 
 def _destroy() -> None:
     import frappe
 
     frappe.destroy()
+
+
+def _database_evidence(frappe) -> dict[str, Any]:
+    engine = str(frappe.db.db_type or "").lower()
+    if engine == "mariadb":
+        row = frappe.db.sql(
+            "SELECT CONNECTION_ID() AS connection_id, VERSION() AS database_version, "
+            "@@transaction_isolation AS isolation",
+            as_dict=True,
+        )[0]
+    elif engine == "postgres":
+        row = frappe.db.sql(
+            "SELECT pg_backend_pid() AS connection_id, "
+            "current_setting('server_version') AS database_version, "
+            "current_setting('transaction_isolation') AS isolation",
+            as_dict=True,
+        )[0]
+    else:
+        raise AssertionError(f"unsupported live-test database engine: {engine!r}")
+    return {
+        "frappe_version": str(getattr(frappe, "__version__", "") or ""),
+        "database_engine": engine,
+        "database_version": str(row.get("database_version") or ""),
+        "transaction_isolation": str(row.get("isolation") or ""),
+        "connection_id": str(row.get("connection_id") or ""),
+        "workflow_run_id": os.environ.get("GITHUB_RUN_ID", "local"),
+        "commit_sha": os.environ.get("GITHUB_SHA", "local"),
+    }
+
+
+def _synchronize_at_reservation_insert(frappe, barrier: threading.Barrier, evidence: dict[str, Any]):
+    """Wait after identity.claim's negative lookup and immediately before its INSERT savepoint."""
+    database = frappe.db
+    original = database.savepoint
+    reached = False
+
+    def synchronized_savepoint(name: str) -> None:
+        nonlocal reached
+        if isinstance(name, str) and name.startswith("fp_identity_") and not reached:
+            reached = True
+            evidence["reservation_boundary_reached"] = True
+            barrier.wait(timeout=30)
+        original(name)
+
+    database.savepoint = synchronized_savepoint
+
+    def restore() -> None:
+        database.savepoint = original
+
+    return restore
 
 
 @pytest.fixture()
@@ -69,16 +126,26 @@ def bench():
     _init()
     import frappe
 
-    if not frappe.db.exists("DocType", IDENTITY_DOCTYPE):
-        _destroy()
-        pytest.skip("the finance_platform_erpnext app is not installed on this Site")
-    config = frappe.conf.get("finance_platform_purchase_invoice") or {}
-    if config.get("integration_user") != INTEGRATION_USER:
-        _destroy()
-        pytest.skip("the Site's finance_platform_purchase_invoice block does not name this principal")
-    created: list[str] = []
-    yield created
-    _destroy()
+    try:
+        if not frappe.db.exists("DocType", IDENTITY_DOCTYPE):
+            pytest.skip("the finance_platform_erpnext app is not installed on this Site")
+        config = frappe.conf.get("finance_platform_purchase_invoice") or {}
+        if config.get("integration_user") != INTEGRATION_USER:
+            pytest.skip("the Site's finance_platform_purchase_invoice block does not name this principal")
+        evidence = _database_evidence(frappe)
+        expected = os.environ.get("FINPLAT_EXPECTED_DB", "").strip().lower()
+        if expected and evidence["database_engine"] != expected:
+            pytest.fail(
+                f"manual run expected database {expected!r}, but the configured Site uses "
+                f"{evidence['database_engine']!r}"
+            )
+        print(f"Frappe Bench evidence: {evidence}")
+        yield []
+    finally:
+        try:
+            frappe.db.rollback()
+        finally:
+            _destroy()
 
 
 def _cleanup(bill_no: str) -> None:
@@ -86,14 +153,19 @@ def _cleanup(bill_no: str) -> None:
     _init()
     import frappe
 
-    for name in frappe.get_all(
-        "Purchase Invoice", filters={"bill_no": bill_no}, pluck="name"
-    ):
-        frappe.db.delete(IDENTITY_DOCTYPE, {"purchase_invoice": name})
-        frappe.delete_doc("Purchase Invoice", name, force=True, ignore_permissions=True)
-    frappe.db.delete(IDENTITY_DOCTYPE, {"bill_no": bill_no})
-    frappe.db.commit()
-    _destroy()
+    try:
+        for name in frappe.get_all(
+            "Purchase Invoice", filters={"bill_no": bill_no}, pluck="name"
+        ):
+            frappe.db.delete(IDENTITY_DOCTYPE, {"purchase_invoice": name})
+            frappe.delete_doc("Purchase Invoice", name, force=True, ignore_permissions=True)
+        frappe.db.delete(IDENTITY_DOCTYPE, {"bill_no": bill_no})
+        frappe.db.commit()
+    except Exception:
+        frappe.db.rollback()
+        raise
+    finally:
+        _destroy()
 
 
 def _fresh_bill_no() -> str:
@@ -113,67 +185,160 @@ def _document(bill_no: str, **overrides: Any) -> dict[str, Any]:
     return document
 
 
-def _ensure_in_thread(bill_no: str, results: list, index: int, *, delay: float = 0.0) -> None:
-    """One independent transaction: its own connection, its own request."""
+def _run_worker(
+    bill_no: str,
+    results: list,
+    evidence: list[dict[str, Any]],
+    index: int,
+    barrier: threading.Barrier,
+    operation,
+) -> None:
+    """Run one document operation in a genuinely independent Frappe transaction."""
+    frappe = None
+    restore_savepoint = None
+    connected = False
+    state = evidence[index]
     try:
         _init()
-        import frappe
+        import frappe as frappe_module
 
-        from finance_platform_erpnext import api
-
+        frappe = frappe_module
+        connected = True
         frappe.set_user(INTEGRATION_USER)
-        if delay:
-            time.sleep(delay)
-        results[index] = api.ensure_purchase_invoice_draft(
-            company=COMPANY, bill_no=bill_no, supplier=SUPPLIER, document=_document(bill_no)
-        )
-    except Exception as exc:  # noqa: BLE001 - the outcome of a loser is part of what is asserted
+        state.update(_database_evidence(frappe))
+        expected = os.environ.get("FINPLAT_EXPECTED_DB", "").strip().lower()
+        if expected and state["database_engine"] != expected:
+            raise AssertionError(
+                f"manual run expected database {expected!r}, got {state['database_engine']!r}"
+            )
+        restore_savepoint = _synchronize_at_reservation_insert(frappe, barrier, state)
+        value = operation(frappe)
+        # Direct Python invocation is not an HTTP request. Commit only after the whole operation succeeds.
+        frappe.db.commit()
+        state["committed"] = True
+        results[index] = value
+    except Exception as exc:  # noqa: BLE001 - expected loser outcomes are asserted by the controller
         results[index] = exc
+        state["error"] = f"{type(exc).__name__}: {exc}"
+        if connected and frappe is not None:
+            try:
+                frappe.db.rollback()
+                state["rolled_back"] = True
+            except Exception as rollback_error:  # noqa: BLE001
+                state["rollback_error"] = f"{type(rollback_error).__name__}: {rollback_error}"
     finally:
-        _destroy()
+        if connected and frappe is not None:
+            try:
+                if restore_savepoint is not None:
+                    restore_savepoint()
+            except Exception as restore_error:  # noqa: BLE001
+                state["restore_error"] = f"{type(restore_error).__name__}: {restore_error}"
+            try:
+                # Also close a post-commit read transaction before destroying this worker's connection.
+                frappe.db.rollback()
+                state["connection_rolled_back_before_destroy"] = True
+            except Exception as rollback_error:  # noqa: BLE001
+                state["final_rollback_error"] = f"{type(rollback_error).__name__}: {rollback_error}"
+            try:
+                _destroy()
+                state["destroyed"] = True
+            except Exception as destroy_error:  # noqa: BLE001
+                state["destroy_error"] = f"{type(destroy_error).__name__}: {destroy_error}"
+        else:
+            try:
+                _destroy()
+                state["destroyed"] = True
+            except Exception as destroy_error:  # noqa: BLE001
+                state["destroy_error"] = f"{type(destroy_error).__name__}: {destroy_error}"
 
 
-def _run_together(bill_no: str, *, native: bool = False, delay: float = 0.05) -> list:
-    results: list = [None, None]
-    threads = [
-        threading.Thread(target=_ensure_in_thread, args=(bill_no, results, 0)),
-        threading.Thread(
-            target=_native_create_in_thread if native else _ensure_in_thread,
-            args=(bill_no, results, 1),
+def _ensure_in_thread(
+    bill_no: str, results: list, index: int, barrier: threading.Barrier, evidence: list[dict[str, Any]]
+) -> None:
+    """One independent Atomic Ensure transaction."""
+    from finance_platform_erpnext import api
+
+    _run_worker(
+        bill_no, results, evidence, index, barrier,
+        lambda frappe: api.ensure_purchase_invoice_draft(
+            company=COMPANY, bill_no=bill_no, supplier=SUPPLIER, document=_document(bill_no)
         ),
-    ]
-    for thread in threads:
-        thread.start()
-        time.sleep(delay)
-    for thread in threads:
-        thread.join(timeout=60)
-    return results
+    )
 
 
-def _native_create_in_thread(bill_no: str, results: list, index: int) -> None:
-    """A normal Desk/REST creation: the framework's own document lifecycle, no platform call."""
-    try:
-        _init()
-        import frappe
-
-        frappe.set_user(INTEGRATION_USER)
+def _native_create_in_thread(
+    bill_no: str, results: list, index: int, barrier: threading.Barrier, evidence: list[dict[str, Any]]
+) -> None:
+    """A native Frappe document lifecycle, independent from the Atomic Ensure request."""
+    def create(frappe):
         document = frappe.get_doc(_document(bill_no))
         document.insert()
-        results[index] = document.name
-    except Exception as exc:  # noqa: BLE001 - losing the race is an expected outcome here
-        results[index] = exc
+        return document.name
+
+    _run_worker(bill_no, results, evidence, index, barrier, create)
+
+
+def _run_together(bill_no: str, *, native: bool = False) -> tuple[list, list[dict[str, Any]]]:
+    results: list = [None, None]
+    evidence: list[dict[str, Any]] = [{}, {}]
+    barrier = threading.Barrier(2, timeout=30)
+    worker = _native_create_in_thread if native else _ensure_in_thread
+    threads = [
+        threading.Thread(
+            target=_ensure_in_thread, args=(bill_no, results, 0, barrier, evidence), name="atomic-ensure-0"
+        ),
+        threading.Thread(
+            target=worker, args=(bill_no, results, 1, barrier, evidence), name="identity-racer-1"
+        ),
+    ]
+    try:
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=65)
+        alive = [thread.name for thread in threads if thread.is_alive()]
+        if alive:
+            barrier.abort()
+            for thread in threads:
+                if thread.is_alive():
+                    thread.join(timeout=10)
+            still_alive = [thread.name for thread in threads if thread.is_alive()]
+            raise AssertionError(
+                f"concurrency workers did not terminate after join timeout: {alive}; still alive: {still_alive}"
+            )
     finally:
-        _destroy()
+        if barrier.n_waiting:
+            barrier.abort()
+
+    assert not barrier.broken, "reservation-boundary barrier broke or timed out"
+    assert all(item.get("reservation_boundary_reached") for item in evidence), evidence
+    assert all(item.get("destroyed") for item in evidence), evidence
+    assert all("rollback_error" not in item and "final_rollback_error" not in item for item in evidence), evidence
+    assert all("destroy_error" not in item and "restore_error" not in item for item in evidence), evidence
+    assert len({item.get("connection_id") for item in evidence}) == 2, evidence
+    assert all(item.get("connection_id") for item in evidence), evidence
+    assert all(item.get("database_engine") for item in evidence), evidence
+    assert all(item.get("database_version") for item in evidence), evidence
+    assert all(item.get("frappe_version") for item in evidence), evidence
+    for item in evidence:
+        if item["database_engine"] == "mariadb":
+            isolation = item["transaction_isolation"].replace("-", " ").upper()
+            assert isolation == "REPEATABLE READ", item
+    print(f"Concurrent transaction evidence: {evidence}")
+    return results, evidence
 
 
 def _committed(bill_no: str) -> tuple[list[str], list[str]]:
     _init()
     import frappe
 
-    invoices = frappe.get_all("Purchase Invoice", filters={"bill_no": bill_no}, pluck="name")
-    reservations = frappe.get_all(IDENTITY_DOCTYPE, filters={"bill_no": bill_no}, pluck="name")
-    _destroy()
-    return invoices, reservations
+    try:
+        invoices = frappe.get_all("Purchase Invoice", filters={"bill_no": bill_no}, pluck="name")
+        reservations = frappe.get_all(IDENTITY_DOCTYPE, filters={"bill_no": bill_no}, pluck="name")
+        frappe.db.rollback()
+        return invoices, reservations
+    finally:
+        _destroy()
 
 
 # -- A. two platform requests race -------------------------------------
@@ -181,7 +346,7 @@ def _committed(bill_no: str) -> tuple[list[str], list[str]]:
 def test_two_independent_ensure_requests_commit_one_invoice(bench):
     bill_no = _fresh_bill_no()
     try:
-        results = _run_together(bill_no)
+        results, evidence = _run_together(bill_no)
         invoices, reservations = _committed(bill_no)
 
         assert len(invoices) == 1, invoices
@@ -190,6 +355,7 @@ def test_two_independent_ensure_requests_commit_one_invoice(bench):
             result["outcome"] for result in results if isinstance(result, dict)
         )
         assert outcomes == ["created", "existing"], results
+        assert all(item.get("committed") is True for item in evidence), evidence
         names = {result["name"] for result in results if isinstance(result, dict)}
         assert names == set(invoices)
     finally:
@@ -201,14 +367,17 @@ def test_two_independent_ensure_requests_commit_one_invoice(bench):
 def test_a_native_create_racing_the_endpoint_still_commits_one_invoice(bench):
     bill_no = _fresh_bill_no()
     try:
-        results = _run_together(bill_no, native=True)
+        results, evidence = _run_together(bill_no, native=True)
         invoices, reservations = _committed(bill_no)
 
         assert len(invoices) == 1, invoices
         assert len(reservations) == 1, reservations
-        loser = next(result for result in results if isinstance(result, Exception))
-        # The loser is refused by the Site's own validation, whichever path it took.
+        loser_index = next(index for index, result in enumerate(results) if isinstance(result, Exception))
+        loser = results[loser_index]
+        # The losing native/document operation must roll back its transaction completely.
         assert "reserved" in str(loser) or "identity" in str(loser).lower(), loser
+        assert evidence[loser_index].get("rolled_back") is True, evidence
+        assert evidence[1 - loser_index].get("committed") is True, evidence
     finally:
         _cleanup(bill_no)
 
@@ -228,16 +397,20 @@ def test_a_different_supplier_or_company_is_a_different_identity(bench):
             company=COMPANY, bill_no=bill_no, supplier=SUPPLIER, document=_document(bill_no)
         )
         # Same number, another supplier: allowed.
-        other_supplier = frappe.get_all("Supplier", pluck="name", limit=1)
-        if other_supplier and other_supplier[0] != SUPPLIER:
-            second = api.ensure_purchase_invoice_draft(
-                company=COMPANY,
-                bill_no=bill_no,
-                supplier=other_supplier[0],
-                document=_document(bill_no, supplier=other_supplier[0]),
-            )
-            assert second["outcome"] == "created"
-            assert second["name"] != first["name"]
+        other_supplier = frappe.get_all(
+            "Supplier", filters={"name": ("!=", SUPPLIER)}, pluck="name", limit_page_length=1
+        )
+        if not other_supplier:
+            frappe.db.rollback()
+            pytest.skip("the Site has no second Supplier to prove supplier-scoped identity")
+        second = api.ensure_purchase_invoice_draft(
+            company=COMPANY,
+            bill_no=bill_no,
+            supplier=other_supplier[0],
+            document=_document(bill_no, supplier=other_supplier[0]),
+        )
+        assert second["outcome"] == "created"
+        assert second["name"] != first["name"]
         frappe.db.commit()
         _destroy()
     finally:
@@ -265,11 +438,12 @@ def test_a_reservation_does_not_survive_a_rolled_back_transaction(bench):
         assert reservations == []
 
         # A later, complete request creates exactly one invoice.
-        results = _run_together(bill_no)
+        results, evidence = _run_together(bill_no)
         invoices, reservations = _committed(bill_no)
         assert len(invoices) == 1
         assert len(reservations) == 1
         assert [r for r in results if isinstance(r, dict)][0]["outcome"] in {"created", "existing"}
+        assert all(item.get("committed") is True for item in evidence), evidence
     finally:
         _cleanup(bill_no)
 
