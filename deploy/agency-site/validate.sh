@@ -4,6 +4,7 @@ set -Eeuo pipefail
 set +x
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+REPO_ROOT="$(cd -- "$SCRIPT_DIR/../.." && pwd -P)"
 APP_LOCK="$SCRIPT_DIR/apps.lock.json"
 ENV_LOCK="$SCRIPT_DIR/environment.lock.json"
 
@@ -12,7 +13,19 @@ ENV_LOCK="$SCRIPT_DIR/environment.lock.json"
 : "${AGENCY_ERPNext_COMPANY:?Set AGENCY_ERPNext_COMPANY to the configured Agency Company}"
 : "${AGENCY_BASE_URL:?Set AGENCY_BASE_URL to the running Agency Site URL, e.g. http://127.0.0.1:8000}"
 
-for command_name in python3.14 bench git curl; do
+if [[ "$AGENCY_BENCH_PATH" != /* || "$AGENCY_BENCH_PATH" == "$REPO_ROOT"/* ]]; then
+  printf 'AGENCY_BENCH_PATH must be absolute and outside the platform repository.\n' >&2
+  exit 2
+fi
+
+for required_path in apps/frappe/.git apps/erpnext/.git apps/crm/.git sites config env/bin/python Procfile; do
+  if [[ ! -e "$AGENCY_BENCH_PATH/$required_path" ]]; then
+    printf 'Agency Bench is incomplete; missing %s.\n' "$AGENCY_BENCH_PATH/$required_path" >&2
+    exit 2
+  fi
+done
+
+for command_name in python3.14 bench git curl node yarn mariadb redis-server; do
   command -v "$command_name" >/dev/null 2>&1 || {
     printf 'Required validation command is missing: %s\n' "$command_name" >&2
     exit 2
@@ -41,6 +54,35 @@ PY
 if [[ "${#LOCK_VALUES[@]}" -ne 9 ]]; then
   printf 'Could not read all Agency lock values.\n' >&2
   exit 2
+fi
+
+EXPECTED_PYTHON="${LOCK_VALUES[3]}"
+EXPECTED_BENCH="${LOCK_VALUES[4]}"
+EXPECTED_NODE="${LOCK_VALUES[5]}"
+EXPECTED_YARN="${LOCK_VALUES[6]}"
+EXPECTED_MARIADB="${LOCK_VALUES[7]}"
+EXPECTED_REDIS="${LOCK_VALUES[8]}"
+
+assert_version() {
+  local actual="$1" expected="$2" label="$3"
+  if [[ "$actual" != "$expected" ]]; then
+    printf '%s version mismatch: expected %s, found %s\n' "$label" "$expected" "$actual" >&2
+    exit 1
+  fi
+}
+
+assert_version "$(python3.14 --version | awk '{print $2}')" "$EXPECTED_PYTHON" "Host Python"
+assert_version "$("$AGENCY_BENCH_PATH/env/bin/python" --version | awk '{print $2}')" "$EXPECTED_PYTHON" "Bench Python"
+assert_version "$(bench --version | awk '{print $NF}')" "$EXPECTED_BENCH" "Frappe Bench"
+assert_version "$(node --version | sed 's/^v//')" "$EXPECTED_NODE" "Node.js"
+assert_version "$(yarn --version)" "$EXPECTED_YARN" "Yarn"
+if ! mariadb --version | grep -Fq "$EXPECTED_MARIADB"; then
+  printf 'MariaDB client version mismatch: expected %s.\n' "$EXPECTED_MARIADB" >&2
+  exit 1
+fi
+if ! redis-server --version | grep -Fq "v=$EXPECTED_REDIS"; then
+  printf 'Redis server version mismatch: expected %s.\n' "$EXPECTED_REDIS" >&2
+  exit 1
 fi
 
 verify_app() {
