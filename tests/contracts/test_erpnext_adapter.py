@@ -617,6 +617,7 @@ def _match_message(*, company="Acme Trading LLC", bill_no="INV-1", supplier="SUP
     ("mode", "status"),
     [
         ("missing", 404),
+        ("disabled", 403),
         ("unauthorized", 403),
         ("runtime-unavailable", 503),
     ],
@@ -626,6 +627,8 @@ def test_missing_unauthorized_or_unavailable_complete_match_capability_never_cre
     site = FakeErpNextSite()
     if mode == "missing":
         site.match_lookup_enabled = False
+    elif mode == "disabled":
+        site.match_lookup_disabled = True
     else:
         site.match_lookup_status = status
     erp = client(site, idempotency_store=store)
