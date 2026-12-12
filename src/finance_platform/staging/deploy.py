@@ -22,7 +22,7 @@ import json
 import os
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, cast
 
 from finance_platform.staging.config import (
     ASSIGNABLE_ROLES,
@@ -47,6 +47,16 @@ ENTRY_STATES = (ATTEMPTED, CONFIRMED, UNCERTAIN, FAILED)
 
 #: The steps a rollback may undo, and the method each one undoes with.
 UNDO_METHODS = {APPLY_PERMISSIONS: RESTORE_STATE}
+
+
+def _payload(answer: Any) -> Mapping[str, Any]:
+    """A validated answer, read as a JSON object."""
+    return cast("Mapping[str, Any]", answer)
+
+
+def _rows(value: Any) -> list[object]:
+    """A validated answer, read as a JSON list."""
+    return cast("list[object]", value)
 
 
 class ProvisioningRequired(Exception):
@@ -93,8 +103,8 @@ class JournalEntry:
     state: str
     detail: str = ""
     verified_by: str = ""
-    readback: Mapping[str, Any] = field(default_factory=dict)
-    changes: Mapping[str, Any] = field(default_factory=dict)
+    readback: Mapping[str, Any] = field(default_factory=dict[str, Any])
+    changes: Mapping[str, Any] = field(default_factory=dict[str, Any])
 
 
 @dataclass(frozen=True)
@@ -104,7 +114,7 @@ class Journal:
     extension_version: str
     entries: tuple[JournalEntry, ...] = ()
     #: The state the Site was in before the first step, so a rollback restores rather than guesses.
-    snapshot: Mapping[str, Any] = field(default_factory=dict)
+    snapshot: Mapping[str, Any] = field(default_factory=dict[str, Any])
     snapshot_version: int = 2
 
     def to_json(self) -> dict[str, Any]:
@@ -232,20 +242,25 @@ def _capture_state(operator: SiteOperator, config: StagingConfig) -> dict[str, A
         raise SiteUnavailable(
             "the Site did not return the exact integration-user state set, so a rollback could not restore it"
         )
-    snapshot = {}
-    permission_names = set()
-    for user, state in answer.items():
-        if not isinstance(state, Mapping) or set(state) != {"roles", "company_permissions"}:
+    snapshot: dict[str, Any] = {}
+    permission_names: set[str] = set()
+    for user, raw_state in _payload(answer).items():
+        if not isinstance(raw_state, Mapping) or set(_payload(raw_state)) != {
+            "roles",
+            "company_permissions",
+        }:
             raise SiteUnavailable(f"the Site returned malformed state for {user}")
+        state = cast("Mapping[str, Any]", raw_state)
         roles = state.get("roles")
         permissions = state.get("company_permissions")
+        role_names = _rows(roles) if isinstance(roles, list) else None
         if (
-            not isinstance(roles, list)
-            or not all(isinstance(role, str) and role for role in roles)
-            or len(roles) != len(set(roles))
+            role_names is None
+            or not all(isinstance(role, str) and role for role in role_names)
+            or len(role_names) != len(set(role_names))
         ):
             raise SiteUnavailable(f"the Site returned malformed or duplicate roles for {user}")
-        unsupported = sorted(set(roles) - ASSIGNABLE_ROLES)
+        unsupported = sorted(set(cast("list[str]", role_names)) - ASSIGNABLE_ROLES)
         if unsupported:
             raise SiteUnavailable(
                 f"{user} has baseline roles outside the restorable extension allowlist {unsupported}; "
@@ -253,12 +268,13 @@ def _capture_state(operator: SiteOperator, config: StagingConfig) -> dict[str, A
             )
         if not isinstance(permissions, list):
             raise SiteUnavailable(f"the Site returned no complete Company permission rows for {user}")
-        for row in permissions:
-            if not isinstance(row, Mapping) or set(row) != {
+        for raw_row in _rows(permissions):
+            if not isinstance(raw_row, Mapping) or set(_payload(raw_row)) != {
                 "name", "user", "allow", "for_value", "apply_to_all_doctypes",
                 "applicable_for", "is_default", "hide_descendants",
             }:
                 raise SiteUnavailable(f"the Site returned an incomplete Company permission snapshot for {user}")
+            row = cast("Mapping[str, Any]", raw_row)
             if (
                 row.get("user") != user
                 or row.get("allow") != "Company"
@@ -270,7 +286,7 @@ def _capture_state(operator: SiteOperator, config: StagingConfig) -> dict[str, A
                 raise SiteUnavailable(f"the Site returned a foreign or unidentified permission row for {user}")
             if row["name"] in permission_names:
                 raise SiteUnavailable("the Site returned duplicate permission identities across integration users")
-            permission_names.add(row["name"])
+            permission_names.add(str(row["name"]))
             if any(
                 not (_flag_is(row.get(field), 0) or _flag_is(row.get(field), 1))
                 for field in ("apply_to_all_doctypes", "is_default", "hide_descendants")
@@ -279,8 +295,10 @@ def _capture_state(operator: SiteOperator, config: StagingConfig) -> dict[str, A
             if row.get("applicable_for") not in (None, "") and not isinstance(row.get("applicable_for"), str):
                 raise SiteUnavailable(f"the Site returned invalid DocType applicability for {user}")
         snapshot[str(user)] = {
-            "roles": sorted(roles),
-            "company_permissions": [dict(row) for row in permissions],
+            "roles": sorted(cast("list[str]", role_names)),
+            "company_permissions": [
+                dict(cast("Mapping[str, Any]", item)) for item in _rows(permissions)
+            ],
         }
     return snapshot
 
@@ -358,7 +376,7 @@ def _verify_step(
             params={"users": json.dumps(users)},
         )
     except SiteUnavailable as exc:
-        observed = state if isinstance(state, Mapping) else {}
+        observed: Mapping[str, Any] = _payload(state) if isinstance(state, Mapping) else {}
         return False, f"the Site read-back could not be completed: {exc}", True, observed
 
     expected_names = {user.name for user in config.users}
@@ -371,9 +389,14 @@ def _verify_step(
         or not isinstance(isolation.get("per_user"), Mapping)
         or set(isolation["per_user"]) != expected_names
     ):
-        return False, "the Site isolation response is malformed or has missing users", True, state
+        return (
+            False,
+            "the Site isolation response is malformed or has missing users",
+            True,
+            _payload(state),
+        )
 
-    problems = []
+    problems: list[str] = []
     unverifiable = False
     expected_order = [user.name for user in config.users]
     if (
@@ -390,34 +413,43 @@ def _verify_step(
         "applicable_for", "is_default", "hide_descendants",
     }
     for configured in config.users:
-        actual = state[configured.name]
-        if not isinstance(actual, Mapping) or set(actual) != {"roles", "company_permissions"}:
+        raw_actual = _payload(state)[configured.name]
+        if not isinstance(raw_actual, Mapping) or set(_payload(raw_actual)) != {
+            "roles",
+            "company_permissions",
+        }:
             problems.append(f"{configured.name}: malformed user state")
             unverifiable = True
             continue
+        actual = cast("Mapping[str, Any]", raw_actual)
         roles = actual.get("roles")
         permissions = actual.get("company_permissions")
+        role_names = _rows(roles) if isinstance(roles, list) else None
         if (
-            not isinstance(roles, list)
-            or not all(isinstance(role, str) and role for role in roles)
-            or len(roles) != len(set(roles))
+            role_names is None
+            or not all(isinstance(role, str) and role for role in role_names)
+            or len(role_names) != len(set(role_names))
         ):
             problems.append(f"{configured.name}: malformed role read-back")
             unverifiable = True
-        elif set(roles) != set(configured.roles) or len(roles) != len(configured.roles):
+        elif set(cast("list[str]", role_names)) != set(configured.roles) or len(
+            role_names
+        ) != len(configured.roles):
             problems.append(
-                f"{configured.name}: roles expected {sorted(configured.roles)}, found {sorted(roles)}"
+                f"{configured.name}: roles expected {sorted(configured.roles)}, "
+                f"found {sorted(cast('list[str]', role_names))}"
             )
         if not isinstance(permissions, list):
             problems.append(f"{configured.name}: missing Company permission read-back")
             unverifiable = True
             continue
-        companies = []
-        for row in permissions:
-            if not isinstance(row, Mapping) or set(row) != permission_fields:
+        companies: list[str] = []
+        for raw_row in _rows(permissions):
+            if not isinstance(raw_row, Mapping) or set(_payload(raw_row)) != permission_fields:
                 problems.append(f"{configured.name}: incomplete Company permission row")
                 unverifiable = True
                 continue
+            row = cast("Mapping[str, Any]", raw_row)
             if (
                 not isinstance(row.get("name"), str)
                 or not row.get("name")
@@ -446,14 +478,15 @@ def _verify_step(
             problems.append(
                 f"{configured.name}: Companies expected {sorted(expected_companies)}, found {sorted(companies)}"
             )
-        report = isolation["per_user"][configured.name]
+        raw_report = _payload(_payload(isolation)["per_user"])[configured.name]
         required_report = {
             "ok", "expected", "actual", "missing", "unexpected", "duplicates", "invalid"
         }
-        if not isinstance(report, Mapping) or set(report) != required_report:
+        if not isinstance(raw_report, Mapping) or set(_payload(raw_report)) != required_report:
             problems.append(f"{configured.name}: the Site isolation result has an invalid schema")
             unverifiable = True
         else:
+            report = cast("Mapping[str, Any]", raw_report)
             if not isinstance(report.get("ok"), bool):
                 problems.append(f"{configured.name}: the Site isolation result has no boolean status")
             list_fields = ("expected", "actual", "missing", "unexpected", "duplicates", "invalid")
