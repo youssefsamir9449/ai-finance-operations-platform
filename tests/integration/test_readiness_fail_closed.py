@@ -202,11 +202,11 @@ def test_the_capability_provider_probes_only_configured_integrations():
 # -- the DocType probe reads the response, not the status code ----------
 def _client(handler) -> FrappeClient:  # type: ignore[no-untyped-def]
     return FrappeClient(
-        "https://agency.frappe.test",
+        "https://erp.example.test",
         api_key="k",
         api_secret="s",
         client=httpx.Client(
-            base_url="https://agency.frappe.test", transport=httpx.MockTransport(handler)
+            base_url="https://erp.example.test", transport=httpx.MockTransport(handler)
         ),
         sleep=lambda _s: None,
         authorizer=PermissiveAuthorizer(),

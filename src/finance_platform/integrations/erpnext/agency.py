@@ -45,7 +45,6 @@ from finance_platform.domain.idempotency import (
 )
 from finance_platform.integrations.base import PermanentError
 from finance_platform.integrations.frappe.client import (
-    ROUTE_PARAMS,
     FrappeClient,
     ResourceRoute,
     _json,
@@ -99,6 +98,17 @@ class AgencyRequestRefused(PermanentError):
         super().__init__("agency_erpnext", operation, message)
 
 
+#: The query parameters each agency route may carry. It is this client's own policy on purpose: a
+#: parameter added for another boundary must never widen what the agency transport will send.
+AGENCY_ROUTE_PARAMS: dict[str, frozenset[str]] = {
+    "list": frozenset({"filters", "fields", "limit_page_length", "limit_start", "order_by"}),
+    "count": frozenset({"filters"}),
+    "get": frozenset(),
+    "create": frozenset(),
+    "update": frozenset(),
+}
+
+
 #: DocTypes whose records belong to one Company on the agency Site. A write to one of these through
 #: the agency transport must name the agency's own Company, whoever the caller is.
 AGENCY_COMPANY_SCOPED_DOCTYPES: frozenset[str] = frozenset(
@@ -125,7 +135,7 @@ class _AgencySiteClient(FrappeClient):
 
     #: The query parameters each route may carry. Anything else - `or_filters`, a second filter
     #: dialect, a field list on a single read - is refused rather than forwarded to the Site.
-    ALLOWED_PARAMS = ROUTE_PARAMS
+    ALLOWED_PARAMS = AGENCY_ROUTE_PARAMS
 
     @property
     def company(self) -> str:

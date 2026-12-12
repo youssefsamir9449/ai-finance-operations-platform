@@ -71,6 +71,9 @@ reach customer financial data and accounting systems.
 | T43 | A GL count is trusted, so an under- or over-reported set is verified as if complete | The count comes from the v2 route with strict envelope validation, the walk is bounded by it, a probe past the counted range catches an under-report, and the count is re-read afterwards | implemented at unit level (`tests/contracts/test_gl_adapter.py`) |
 | T46 | A direct call to a client's sending method sends a route the authorizer never allowed, because authorization happens only in the typed methods above it | Both agency clients authorize the parsed route's operation inside `request()` itself, so a direct call is decided by the same authority: a deny-all boundary sends nothing, a read grant does not authorize a write and a write grant does not authorize a read | implemented at unit level (`tests/security/test_request_boundary_authorization.py`) |
 | T47 | An update with no `company` in its payload modifies another Company's document, and a response naming another Company is reported as a successful write | Ownership is established through the authorized, Company-checked read before the `PUT`, a document belonging to another Company, naming none or unreadable is refused before it is sent, and the response's Company is validated | implemented at unit level (`tests/security/test_agency_company_scoped_reads.py`); the read-then-write window itself is closed only by Site permissions (A18) and network policy |
+| T49 | The customer ERPNext client sends a route its typed methods never allowed: a submit without submit authority, a GL count or individual GL read with only document-read, or an arbitrary RPC path | `ErpNextClient.request()` parses the path against its own route list, checks parameters against its own policy, refuses the submit route of the other API version and any RPC outside the one precision method, and authorizes the route's operation before the request is built. `GL Entry` list/get/count and completeness probes require GL-read; non-GL reads and metadata probes require document-read. Each boundary declares its own parameter policy, so a parameter added for one is not acceptable at another | implemented at unit level (`tests/security/test_customer_request_boundary.py`, `tests/security/test_route_parameter_policies.py`) |
+| T50 | An invoice, workflow signal or agent output selects another customer, Site or legal Company, or a customer with multiple legal entities crosses Company scope inside one Site | The worker and activity derive a frozen Company binding from the customer registry; the factory result and customer authority must match customer, Site, endpoint, credential reference, legal entity, Company and currency. `Purchase Invoice` and `GL Entry` reads/writes are filtered or ownership-checked against that binding; normal GL rows must carry matching Company attribution | implemented at unit level against mocked transports; real Site permissions and staging isolation remain unverified (Gate A18) |
+| T51 | A malformed or incomplete GL response is mistaken for an empty or verified result, or a foreign Company row reaches posting verification | Malformed envelopes retain `GLResponseMalformed`; unreadable Company attribution is refused and surfaced as `GLResultIncomplete`; count changes, missing pages and additional rows fail closed. Only fully attributed normal GL pages reach expected-effect verification | implemented at unit level (`tests/contracts/test_gl_adapter.py`); no real Site verification |
 | T48 | A CRM DocType with no declared write policy is writable through an inherited generic write, because a missing allowlist entry reads as "no restriction" | The write policy is default-deny per DocType and per operation and is enforced at the request boundary: a DocType with no entry cannot be written, an operation with no entry cannot be used, and `platform_operation_key` is create-only and DocType-specific | implemented at unit level (`tests/security/test_crm_write_policy.py`) |
 | T41 | An unauthenticated correction surface lets anyone rewrite an extracted field | No correction activity exists; the operation requires a verifier-authenticated principal with the correction permission and a document-bound record | fail-closed by construction; Gate A13 |
 | T44 | The agency transport reads or writes beyond the agency's Company: another Company's document, a list with no Company filter, an `or_filters` parameter, or a call that skips the checks entirely | The boundary is one choke point inside the private client's `request()`: route, DocType, Company filter, parameter allowlist, written Company and returned-record Company are all checked there, so reaching the client directly grants nothing. The public facade exposes no `request` at all | implemented at unit level (`tests/security/test_agency_company_scoped_reads.py`) |
@@ -123,6 +126,14 @@ else is refused, and a reference this attempt created is never reported unless t
 The alternative, reporting it, would hand the next replay a document the record does not own while a
 second document sat on the Site. A failure this attempt saw is still raised to its caller, and the
 record stays with whoever settled it first.
+
+**T49, the client without a boundary.** The customer ERPNext client authorized inside its typed methods
+and inherited a sender that authorized nothing, so a caller holding it could submit without the submit
+authority, count GL rows with a plain document read, or call any `/api/method/...` path. It now decides
+at the boundary, on the routes a customer Site actually needs, with the submit route tied to the
+configured API version and the one precision method named explicitly. The parameter policies were one
+shared dictionary, so a parameter added for the agency boundary silently widened the CRM one; each
+boundary now declares its own.
 
 **T48, the policy that only applied when it existed.** An allowlist consulted with `dict.get()` is an
 allowlist only for the entries somebody remembered: every CRM DocType without one - the organizations,
@@ -186,3 +197,43 @@ listed explicitly in the ADR-0013 inventory.
   are the only enforcement today.
 - Customer-facing ERPNext access is decided (ADR-0010) but unconfigured: no Site, no user, no
   permission set, no executed isolation test.
+## Customer ERPNext DocType default-deny boundary
+
+A customer integration route must pass two independent decisions before transport: its canonical
+route shape must be supported, and its DocType-operation pair must be present in the explicit customer
+accounting policy. The second decision is default-deny. A valid resource URL for `Journal Entry`,
+`Payment Entry`, `Sales Invoice` or another unlisted DocType is not permission to access it.
+Likewise, a broad draft-write grant cannot make `GL Entry` writable.
+
+The approved initial set is `Purchase Invoice` and `GL Entry`. Purchase Invoice reads require
+document-read, draft writes require draft-write, and submission requires submit plus a verified
+document-read ownership step. GL Entry list/get/count/probes are read-only and require GL-read.
+Company binding and response attribution remain mandatory for Company-scoped operations. Direct
+requests and typed helpers resolve the same policy; the generic Frappe hook is unchanged for agency
+and CRM clients.
+
+This removes arbitrary DocType reachability at the platform request boundary. It does not configure
+or prove the ERPNext Site's own user roles, User Permissions, API permissions or network restrictions.
+No real customer Site has been validated, so Gate A18 and the other staging-dependent gates remain
+open.
+**Draft lifecycle manipulation through generic writes.** Purchase Invoice create/update must not be
+a second submit mechanism. The customer boundary rejects docstatus recursively in every caller
+payload, including nested child-table rows. It requires create and update responses to establish
+integer docstatus == 0; update additionally reads the existing document and refuses before PUT
+unless its current status is exactly integer Draft. This blocks callers with WRITE, READ+WRITE, or
+all platform grants from selecting a Submitted or Cancelled lifecycle state through generic writes.
+Only the dedicated submit route retains the authority to request submission.
+
+The guard is independent of the target Site's permissions. Frappe REST v1 handlers in version-15
+and version-16 pass create/update data into Document insert/save methods; v15 REST v2 exposes
+document create and update endpoints. Frappe's document lifecycle handles Draft-to-Submitted as a
+Submit transition and checks the Site user's Submit permission. That server-side check is not a
+substitute for the platform's restriction. References are in the [Frappe v15 REST handlers](https://github.com/frappe/frappe/blob/version-15/frappe/api/v1.py#L40-L59),
+[Frappe v16 REST handlers](https://github.com/frappe/frappe/blob/version-16/frappe/api/v1.py#L40-L59),
+and [document lifecycle code](https://github.com/frappe/frappe/blob/version-16/frappe/model/document.py#L1005-L1068).
+
+The post-write response check rejects any result that does not prove Draft, but cannot roll back a
+write that a custom Site hook might already have changed. The pre-update ownership read and PUT are
+not atomic. Real-Site permissions, custom hooks and the TOCTOU window remain staging verification
+items; Gate A18 and the other open gates are not closed by mocked tests.
+

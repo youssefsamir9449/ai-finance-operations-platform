@@ -1,0 +1,15 @@
+[project]
+name = "finance_platform_erpnext"
+version = "1.0.0"
+description = "Purchase Invoice identity reservations and the platform's atomic ensure capability, for a customer Frappe/ERPNext Site"
+requires-python = ">=3.10"
+dependencies = []
+readme = "README.md"
+
+[tool.bench.frappe-dependencies]
+frappe = ">=15.0.0,<17.0.0"
+erpnext = ">=15.0.0,<17.0.0"
+
+[build-system]
+requires = ["flit_core >=3.4,<4"]
+build-backend = "flit_core.buildapi"

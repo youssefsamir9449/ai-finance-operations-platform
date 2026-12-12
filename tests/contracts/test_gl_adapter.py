@@ -20,6 +20,7 @@ from finance_platform.domain.gl import (
 from finance_platform.domain.precision import CurrencyPrecision, PrecisionUnavailable
 from finance_platform.integrations.base import VerificationError
 from finance_platform.integrations.erpnext.client import (
+    ErpNextCompanyBinding,
     GLResponseMalformed,
     GLResultIncomplete,
     PostingUnverifiable,
@@ -41,6 +42,11 @@ def client(site: FakeErpNextSite) -> ErpNextClient:
         api_key="key",
         api_secret="secret",
         authorizer=PermissiveAuthorizer(),
+        company_binding=ErpNextCompanyBinding(
+            customer_id="cust-a", site="acme.frappe.test", site_base_url="https://erp.example.test",
+            secret_path="customers/cust-a/erpnext", legal_entity="ATL",
+            company=COMPANY, currency="USD",
+        ),
         idempotency=InMemoryIdempotencyStore(),
         client=site.client(),
         sleep=lambda _s: None,
@@ -186,6 +192,27 @@ def test_a_row_of_another_company_with_the_same_number_is_excluded():
     assert verification.verified is True, verification.detail
     assert verification.gl_entry_count == 3
 
+
+def test_a_site_ignoring_the_company_filter_cannot_return_foreign_gl_rows():
+    acts, site = build()
+    req, payload, info, draft = submitted(acts, site)
+    original = site.handle
+
+    def ignore_company_filter(request_: httpx.Request) -> httpx.Response:
+        response = original(request_)
+        if is_rows(request_):
+            body = json.loads(response.content)
+            if body.get("data"):
+                foreign = dict(body["data"][0])
+                foreign.update({"name": "gle-foreign-company", "company": "Acme Foods LLC"})
+                body["data"] = [foreign]
+                return httpx.Response(200, json=body)
+        return response
+
+    site.handle = ignore_company_filter  # type: ignore[assignment]
+    with pytest.raises(GLResultIncomplete, match="company"):
+        client(site).gl_entries(draft.document_name, company=COMPANY, voucher_type=VOUCHER_TYPE)
+    assert any(path == "/api/resource/GL Entry" for _method, path in site.requests)
 
 @pytest.mark.parametrize("missing", ["company", "voucher_type", "voucher_no"])
 def test_a_gl_read_without_its_scope_fails_closed(missing):

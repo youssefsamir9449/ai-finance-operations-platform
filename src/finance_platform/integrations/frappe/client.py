@@ -62,17 +62,6 @@ def _json(value: Any) -> str:
     return json.dumps(value)
 
 
-#: The query parameters each route may carry. A parameter a boundary does not understand is a
-#: parameter it cannot reason about, so the transports that enforce one refuse anything outside it.
-ROUTE_PARAMS: dict[str, frozenset[str]] = {
-    "list": frozenset({"filters", "fields", "limit_page_length", "limit_start", "order_by"}),
-    "count": frozenset({"filters"}),
-    "get": frozenset(),
-    "create": frozenset(),
-    "update": frozenset(),
-}
-
-
 @dataclass(frozen=True)
 class ResourceRoute:
     """What a Frappe resource path would do: the operation, the DocType, and the document it names."""
@@ -234,8 +223,28 @@ class FrappeClient(HttpAdapter):
 
     def _authorize(self, operation: str | None) -> None:
         if operation is None:
-            return
+            raise UnsupportedOperation(
+                self.service,
+                "authorize operation",
+                "this client has no operation mapped to the requested route",
+            )
         self._authorizer.authorize(operation)
+
+    def _authorize_typed_operation(self, doctype: str, operation: str) -> None:
+        """Authorize a typed helper; specialized clients may narrow by DocType."""
+        authority_attribute = {
+            "get": "READ_OPERATION",
+            "list": "READ_OPERATION",
+            "count": "GL_READ_OPERATION",
+            "create": "WRITE_OPERATION",
+            "update": "WRITE_OPERATION",
+            "submit": "SUBMIT_OPERATION",
+        }.get(operation)
+        if authority_attribute is None:
+            raise UnsupportedOperation(
+                self.service, operation, f"no typed authorization mapping exists for {operation!r}"
+            )
+        self._authorize(getattr(self, authority_attribute))
 
     def authorize_route(self, route: ResourceRoute) -> None:
         """Authorize the platform operation a parsed route requires.
@@ -250,7 +259,7 @@ class FrappeClient(HttpAdapter):
 
     # -- reads -----------------------------------------------------------
     def get_document(self, doctype: str, name: str) -> dict[str, Any]:
-        self._authorize(self.READ_OPERATION)
+        self._authorize_typed_operation(doctype, "get")
         path = f"/api/resource/{quote(doctype)}/{quote(name, safe='')}"
         response = self.request("GET", path, idempotent=True, operation=f"get {doctype}")
         body = json_body(response, service=self.service, operation="get_document")
@@ -273,7 +282,7 @@ class FrappeClient(HttpAdapter):
         order_by: str | None = None,
     ) -> list[Mapping[str, Any]]:
         """Read rows matching the filters, with the list envelope validated strictly."""
-        self._authorize(self.READ_OPERATION)
+        self._authorize_typed_operation(doctype, "list")
         params: dict[str, Any] = {"filters": _json(filters), "limit_page_length": limit}
         if fields:
             params["fields"] = _json(list(fields))
@@ -294,7 +303,7 @@ class FrappeClient(HttpAdapter):
         The v1 `frappe.client.get_count` RPC is deprecated upstream and is not used, not even as a
         fallback. The v2 handler wraps its return value as `{"data": <count>}`.
         """
-        self._authorize(self.GL_READ_OPERATION)
+        self._authorize_typed_operation(doctype, "count")
         path = f"/api/v2/doctype/{quote(doctype)}/count"
         response = self.request(
             "GET",
@@ -323,7 +332,7 @@ class FrappeClient(HttpAdapter):
 
     # -- writes ----------------------------------------------------------
     def create_document(self, doctype: str, document: Mapping[str, Any]) -> dict[str, Any]:
-        self._authorize(self.WRITE_OPERATION)
+        self._authorize_typed_operation(doctype, "create")
         path = f"/api/resource/{quote(doctype)}"
         response = self.request(
             "POST", path, json=dict(document), operation=f"create {doctype}"
@@ -340,7 +349,7 @@ class FrappeClient(HttpAdapter):
     def update_document(
         self, doctype: str, name: str, document: Mapping[str, Any]
     ) -> dict[str, Any]:
-        self._authorize(self.WRITE_OPERATION)
+        self._authorize_typed_operation(doctype, "update")
         path = f"/api/resource/{quote(doctype)}/{quote(name, safe='')}"
         response = self.request(
             "PUT", path, json=dict(document), operation=f"update {doctype}"
@@ -376,16 +385,15 @@ class FrappeClient(HttpAdapter):
                 f"submit {doctype}",
                 "this client exposes no submit operation; it creates drafts only",
             )
-        self._authorize(self.SUBMIT_OPERATION)
+        self._authorize_typed_operation(doctype, "submit")
         if self._api_version == "v2":
             path = f"/api/v2/document/{quote(doctype)}/{quote(name, safe='')}/method/submit"
             response = self.request("POST", path, json={}, operation=f"submit {doctype}")
         else:
-            document = self.get_document(doctype, name)
             response = self.request(
                 "POST",
                 "/api/method/frappe.client.submit",
-                json={"doc": document},
+                json={"doc": {"doctype": doctype, "name": name}},
                 operation=f"submit {doctype}",
             )
         body = json_body(response, service=self.service, operation="submit_document")
@@ -454,7 +462,13 @@ def _same_authority(left: OperationAuthorizer, right: OperationAuthorizer) -> bo
         getattr(right, "transport_base_url", "") or ""
     ):
         return False
-    for attribute in ("company", "customer_id"):
+    for attribute in (
+        "company",
+        "company_currency",
+        "legal_entity",
+        "customer_id",
+        "credential_ref",
+    ):
         left_value = getattr(left, attribute, None)
         right_value = getattr(right, attribute, None)
         if left_value != right_value:

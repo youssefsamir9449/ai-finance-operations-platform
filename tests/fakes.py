@@ -127,6 +127,8 @@ class FakeErpNextSite:
     skip_gl_entries: bool = False
     lose_response_after_submit: bool = False
     read_fails: bool = False
+    omit_company_on_reads: bool = False
+    query_requests: list[dict[str, str]] = field(default_factory=list)
     submit_calls: int = 0
     #: The Site-side precision method's answer. `precision_overrides` patches the default message;
     #: `precision_response` replaces it entirely, for malformed-response cases.
@@ -136,7 +138,29 @@ class FakeErpNextSite:
     precision_response: dict[str, Any] | None = None
     precision_status: int = 200
     precision_requests: list[dict[str, str]] = field(default_factory=list)
-    #: A server-side cap on how many rows one page may return, like a Site that limits the page.
+    #: The complete-match Site extension is optional and disabled/failing modes are explicit.
+    match_lookup_enabled: bool = True
+    match_lookup_disabled: bool = False
+    match_lookup_status: int = 200
+    match_lookup_response: dict[str, Any] | None = None
+    match_lookup_page_cap: int | None = None
+    match_requests: list[dict[str, str]] = field(default_factory=list)
+    #: The atomic ensure capability. The default Site implements it the way the app does: one
+    #: transaction that creates the invoice or returns the one that already owns the identity.
+    ensure_enabled: bool = True
+    ensure_status: int = 200
+    ensure_response: dict[str, Any] | None = None
+    ensure_requests: list[dict[str, Any]] = field(default_factory=list)
+    capability_enabled: bool = True
+    capability_response: dict[str, Any] | None = None
+    #: A reservation this Site's ensure endpoint already holds, as (name, docstatus), for the case
+    #: where another actor won the identity between the platform's pre-read and its write.
+    ensure_winner: tuple[str, int] | None = None
+    #: Normal List visibility can hide stored invoices through user or custom query permissions.
+    permission_hidden_invoice_names: set[str] = field(default_factory=set)
+    permission_query_hidden_invoice_names: set[str] = field(default_factory=set)
+    #: Optional server-side list page caps, used to model real Sites with smaller limits.
+    purchase_invoice_page_cap: int | None = None
     gl_page_cap: int | None = None
     gl_requests: list[dict[str, Any]] = field(default_factory=list)
     gl_counts: list[int] = field(default_factory=list)
@@ -156,8 +180,108 @@ class FakeErpNextSite:
         path = unquote(request.url.path)
         method = request.method
         self.requests.append((method, path))
+        self.query_requests.append(dict(request.url.params))
         body = json.loads(request.content or b"{}") if request.content else {}
 
+        if path == "/api/method/finance_platform.api.find_purchase_invoice_matches" and method == "GET":
+            params = dict(request.url.params)
+            self.match_requests.append(params)
+            if not self.match_lookup_enabled:
+                return httpx.Response(404, json={"exc_type": "NotFound"})
+            if self.match_lookup_disabled:
+                return httpx.Response(403, json={"exc_type": "PermissionError", "exception": "capability disabled"})
+            if self.match_lookup_status != 200:
+                return httpx.Response(
+                    self.match_lookup_status,
+                    json={"exc_type": "PermissionError" if self.match_lookup_status == 403 else "ServiceUnavailable"},
+                )
+            if self.match_lookup_response is not None:
+                return httpx.Response(200, json=self.match_lookup_response)
+            matches: list[dict[str, Any]] = []
+            for name, stored in self.documents.items():
+                if (
+                    stored.get("bill_no") == params.get("bill_no")
+                    and stored.get("supplier") == params.get("supplier")
+                    and stored.get("company", self.company) == params.get("company")
+                ):
+                    matches.append({
+                        "doctype": stored.get("doctype", "Purchase Invoice"),
+                        "name": stored.get("name", name),
+                        "company": stored.get("company", self.company),
+                        "docstatus": stored.get("docstatus"),
+                    })
+            exact_count = len(matches)
+            row_limit = self.match_lookup_page_cap if self.match_lookup_page_cap is not None else 3
+            matches = matches[:row_limit]
+            overflow = exact_count > 2
+            matches = matches[:2]
+            complete = not overflow and exact_count == len(matches)
+            message = {
+                "contract": "finance-platform.purchase-invoice-match.v2",
+                "authorized": True,
+                "company": params.get("company"),
+                "identity": {"bill_no": params.get("bill_no"), "supplier": params.get("supplier")},
+                "complete": complete,
+                "overflow": overflow,
+                "match_count": None if overflow else exact_count,
+                "match_count_lower_bound": 3 if overflow else None,
+                "matches": matches,
+            }
+            return httpx.Response(200, json={"message": message})
+        if path == "/api/method/finance_platform.api.ensure_purchase_invoice_draft" and method == "POST":
+            self.ensure_requests.append(body)
+            if not self.ensure_enabled:
+                return httpx.Response(404, json={"exc_type": "NotFound"})
+            if self.ensure_status != 200:
+                return httpx.Response(self.ensure_status, json={"exc_type": "ValidationError"})
+            if self.ensure_response is not None:
+                return httpx.Response(200, json=self.ensure_response)
+            company = body.get("company")
+            bill_no = body.get("bill_no")
+            supplier = body.get("supplier")
+            if company != self.company:
+                return httpx.Response(
+                    403, json={"exc_type": "PermissionError", "exception": "Company is not allowlisted"}
+                )
+            if self.ensure_winner is not None:
+                name, docstatus = self.ensure_winner
+                if docstatus != 0:
+                    return httpx.Response(
+                        417,
+                        json={
+                            "exc_type": "ValidationError",
+                            "exception": f"Purchase Invoice {name} owns this identity and is not a Draft",
+                        },
+                    )
+                return httpx.Response(200, json={"message": self._ensure_message("existing", name, docstatus, body)})
+            for name, stored in self.documents.items():
+                if (
+                    stored.get("bill_no") == bill_no
+                    and stored.get("supplier") == supplier
+                    and stored.get("company", self.company) == company
+                ):
+                    if stored.get("docstatus") != 0:
+                        return httpx.Response(
+                            417,
+                            json={
+                                "exc_type": "ValidationError",
+                                "exception": f"Purchase Invoice {name} owns this identity and is not a Draft",
+                            },
+                        )
+                    return httpx.Response(
+                        200, json={"message": self._ensure_message("existing", name, stored.get("docstatus"), body)}
+                    )
+            created = self._create(dict(body.get("document") or {}))
+            document = json.loads(created.content)["data"]
+            return httpx.Response(
+                200, json={"message": self._ensure_message("created", document["name"], 0, body)}
+            )
+        if path == "/api/method/finance_platform.api.purchase_invoice_identity_capability" and method == "GET":
+            if not self.capability_enabled:
+                return httpx.Response(404, json={"exc_type": "NotFound"})
+            if self.capability_response is not None:
+                return httpx.Response(200, json={"message": self.capability_response})
+            return httpx.Response(200, json={"message": self._capability_message()})
         if path == "/api/resource/Purchase Invoice" and method == "POST":
             return self._create(body)
         if path.startswith("/api/resource/Purchase Invoice/"):
@@ -166,14 +290,48 @@ class FakeErpNextSite:
             name = path.rsplit("/", 1)[-1]
             if name not in self.documents:
                 return httpx.Response(404, json={"exc_type": "DoesNotExistError"})
-            return httpx.Response(200, json={"data": self.documents[name]})
+            if method == "PUT":
+                self.documents[name].update(body)
+                document = dict(self.documents[name])
+                document.setdefault("name", name)
+                document.setdefault("doctype", "Purchase Invoice")
+                document.setdefault("company", self.company)
+                return httpx.Response(200, json={"data": document})
+            document = dict(self.documents[name])
+            document.setdefault("name", name)
+            document.setdefault("doctype", "Purchase Invoice")
+            document.setdefault("company", self.company)
+            if self.omit_company_on_reads:
+                document.pop("company", None)
+            return httpx.Response(200, json={"data": document})
         if path == "/api/resource/Purchase Invoice" and method == "GET":
             filters = json.loads(request.url.params.get("filters", "[]"))
-            rows = [
-                {"name": name, "docstatus": doc.get("docstatus", 0), **doc}
-                for name, doc in self.documents.items()
-                if self._matches(doc, filters)
-            ]
+            raw_fields = request.url.params.get("fields")
+            # Frappe get_list defaults to the name column only. Do not make a list result
+            # look like a full document or invent Company/docstatus values for a stored row.
+            fields = json.loads(raw_fields) if raw_fields else ["name"]
+            limit = int(request.url.params.get("limit_page_length", 20))
+            start_at = int(request.url.params.get("limit_start", 0))
+            if self.purchase_invoice_page_cap is not None:
+                limit = min(limit, self.purchase_invoice_page_cap)
+            matching = []
+            for name, stored in self.documents.items():
+                if name in self.permission_hidden_invoice_names or name in self.permission_query_hidden_invoice_names:
+                    continue
+                document = dict(stored)
+                document.setdefault("name", name)
+                if self.omit_company_on_reads:
+                    document.pop("company", None)
+                if self._matches(document, filters):
+                    matching.append(document)
+            page = matching[start_at : start_at + limit]
+            if "*" in fields:
+                rows = page
+            else:
+                rows = [
+                    {field: document[field] for field in fields if field in document}
+                    for document in page
+                ]
             return httpx.Response(200, json={"data": rows})
         if path == "/api/method/finance_platform.api.get_company_gl_precision":
             self.precision_requests.append(dict(request.url.params))
@@ -204,7 +362,8 @@ class FakeErpNextSite:
             return httpx.Response(200, json={"data": count})
         if path == "/api/resource/GL Entry":
             filters = json.loads(request.url.params.get("filters", "[]"))
-            fields = json.loads(request.url.params.get("fields") or "[]")
+            raw_fields = request.url.params.get("fields")
+            fields = json.loads(raw_fields) if raw_fields else ["name"]
             limit = int(request.url.params.get("limit_page_length", 20))
             start_at = int(request.url.params.get("limit_start", 0))
             if self.gl_page_cap is not None:
@@ -213,9 +372,11 @@ class FakeErpNextSite:
                 {"filters": filters, "fields": fields, "limit": limit, "start": start_at}
             )
             page = self._matching_gl_rows(filters)[start_at : start_at + limit]
-            if fields:
-                # A real Site returns exactly the columns that were asked for, and nothing else.
-                page = [{name: row.get(name) for name in fields} for row in page]
+            if "*" in fields:
+                page = [dict(row) for row in page]
+            else:
+                # Match Frappe's projection: only asked-for fields that the stored row actually has.
+                page = [{field: row[field] for field in fields if field in row} for row in page]
             return httpx.Response(200, json={"data": page})
         if path.startswith("/api/v2/document/") and path.endswith("/method/submit"):
             parts = path.split("/")
@@ -259,12 +420,61 @@ class FakeErpNextSite:
             raise httpx.ReadTimeout("response lost", request=None)  # type: ignore[arg-type]
         return httpx.Response(200, json={"message": self.documents[name]})
 
+    def _ensure_message(self, outcome: str, name: str, docstatus: Any, body: Mapping[str, Any]) -> dict[str, Any]:
+        return {
+            "contract": "finance-platform.purchase-invoice-ensure.v1",
+            "outcome": outcome,
+            "authorized": True,
+            "authorized_as": "finplat-integration@example.test",
+            "authorized_role": "Finance Purchase Invoice Creator",
+            "company": body.get("company"),
+            "identity": {"bill_no": body.get("bill_no"), "supplier": body.get("supplier")},
+            "doctype": "Purchase Invoice",
+            "name": name,
+            "docstatus": docstatus,
+        }
+
+    def _capability_message(self) -> dict[str, Any]:
+        return {
+            "contract": "finance-platform.purchase-invoice-identity-capability.v3",
+            "match_contract": "finance-platform.purchase-invoice-match.v2",
+            "ensure_contract": "finance-platform.purchase-invoice-ensure.v1",
+            "identity_doctype": "Finance Platform Purchase Invoice Identity",
+            "uniqueness": "database primary key of the identity DocType",
+            "database": "mariadb",
+            "database_version": "10.11.8-MariaDB",
+            "transaction_isolation": "REPEATABLE-READ",
+            "innodb_snapshot_isolation": "OFF",
+            "frappe_version": "15.130.1",
+            "doctype_installed": True,
+            "schema_columns": [
+                "name", "reservation_key", "identity_tuple", "company",
+                "bill_no", "supplier", "purchase_invoice",
+            ],
+            "identity_primary_key": ["name"],
+            "identity_autoname": "field:reservation_key",
+            "identity_unique_field": "reservation_key",
+            "schema_verified": True,
+            "backfill_patch": "finance_platform_erpnext.patches.v1_0.backfill_purchase_invoice_identities",
+            "backfill_completed": True,
+            "backfill_coverage_verified": True,
+            "backfill_invoice_count": 0,
+            "backfill_reservation_count": 0,
+            "runtime_hook_expected": "finance_platform_erpnext.identity.reserve_on_validate",
+            "runtime_hook_handlers": ["finance_platform_erpnext.identity.reserve_on_validate"],
+            "runtime_hook_registered": True,
+            "readiness_errors": [],
+            "ready": True,
+            "authorized_as": "finplat-integration@example.test",
+        }
+
     def _create(self, body: dict[str, Any]) -> httpx.Response:
         self._counter += 1
         name = f"PI-{self._counter:04d}"
         document = dict(body)
         document["name"] = name
         document["docstatus"] = 0
+        document.setdefault("doctype", "Purchase Invoice")
         document.setdefault("company", self.company)
         document.setdefault("currency", self.currency)
         document["grand_total"] = _total(document)

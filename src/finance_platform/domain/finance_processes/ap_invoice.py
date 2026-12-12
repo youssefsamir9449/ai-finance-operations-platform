@@ -411,6 +411,7 @@ class SiteBindingInfo(BaseModel):
     site: str
     site_base_url: str
     secret_path: str
+    legal_entity: str
     company: str
     company_currency: str
 
