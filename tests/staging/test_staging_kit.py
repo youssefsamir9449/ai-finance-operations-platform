@@ -1202,11 +1202,80 @@ def test_frappe_15_get_versions_metadata_and_single_version_source(monkeypatch):
         sys.modules.pop("finance_platform_staging", None)
 
 
-def test_the_extension_refuses_to_mutate_unrestorable_baseline_roles():
-    source = (EXTENSION / "api.py").read_text(encoding="utf-8")
-    assert "Validate every baseline role set before the first mutation" in source
-    assert "current roles outside the staging allowlist" in source
-    assert "no deployment changes were applied" in source
+def test_extension_refuses_unrestorable_baseline_roles_before_any_mutation(monkeypatch):
+    import importlib
+    import sys
+    import types
+    from types import SimpleNamespace
+
+    events = []
+    integration_user = "finplat-agency@staging.example.test"
+    company = "Acme Trading LLC"
+
+    class Refused(Exception):
+        pass
+
+    class FakeUser:
+        def __init__(self):
+            self.roles = [SimpleNamespace(role="System Manager")]
+
+        def set(self, field, rows):
+            events.append(("user.set", field, rows))
+            self.roles = [SimpleNamespace(role=row["role"]) for row in rows]
+
+        def save(self, **kwargs):
+            events.append(("user.save", kwargs))
+
+    user_doc = FakeUser()
+
+    class FakeDB:
+        def exists(self, doctype, name):
+            return True
+
+    fake_frappe = types.ModuleType("frappe")
+    fake_frappe.PermissionError = Refused
+    fake_frappe.conf = SimpleNamespace(
+        get=lambda key: {
+            "finance_platform_staging_deployment_users": ["staging-deployer@example.test"],
+            "finance_platform_staging_integration_users": [integration_user],
+        }.get(key)
+    )
+    fake_frappe.session = SimpleNamespace(user="staging-deployer@example.test")
+    fake_frappe.db = FakeDB()
+    fake_frappe.whitelist = lambda **kwargs: (lambda function: function)
+    fake_frappe.parse_json = json.loads
+    fake_frappe.throw = lambda message, exception=None: (_ for _ in ()).throw(
+        (exception or Refused)(message)
+    )
+    fake_frappe.get_doc = lambda doctype, name=None: (
+        user_doc if doctype == "User" and name == integration_user
+        else (_ for _ in ()).throw(AssertionError(f"unexpected get_doc: {doctype}, {name}"))
+    )
+    fake_frappe.get_all = lambda *args, **kwargs: (
+        events.append(("permission.read", args, kwargs)) or []
+    )
+    fake_frappe.delete_doc = lambda *args, **kwargs: events.append(("permission.delete", args, kwargs))
+
+    permissions_module = types.ModuleType("frappe.permissions")
+    permissions_module.validate_desk_user = lambda: None
+    monkeypatch.setitem(sys.modules, "frappe", fake_frappe)
+    monkeypatch.setitem(sys.modules, "frappe.permissions", permissions_module)
+    monkeypatch.syspath_prepend(str(EXTENSION.parent))
+    sys.modules.pop("finance_platform_staging.api", None)
+    sys.modules.pop("finance_platform_staging", None)
+    api = importlib.import_module("finance_platform_staging.api")
+
+    request_users = [{
+        "user": integration_user,
+        "roles": ["Accounts User"],
+        "companies": [company],
+    }]
+    with pytest.raises(Refused):
+        api.apply_permissions(users=request_users)
+
+    assert [row.role for row in user_doc.roles] == ["System Manager"]
+    assert events == []
+
 
 
 def test_the_extension_hooks_install_no_fixtures_and_no_scheduler():
@@ -1352,6 +1421,25 @@ def test_c12_rejects_an_empty_gl_entry_set(tmp_path):
     assert "zero GL Entry rows" in result.reason
 
 
+
+@pytest.mark.parametrize(
+    ("field", "value", "expected_reason"),
+    [
+        ("debit", "not-a-number", "malformed debit"),
+        ("credit", float("inf"), "non-finite credit"),
+        ("debit", float("nan"), "non-finite debit"),
+    ],
+)
+def test_c12_rejects_malformed_or_non_finite_gl_amounts(tmp_path, field, value, expected_reason):
+    from tests.unit.test_gl import correct_entries
+
+    rows = correct_entries()
+    rows[0][field] = value
+    result = verify_module.verify("C12", posting_config(tmp_path), operator=gl_site(gl_rows=rows))
+
+    assert result.status == verify_module.BLOCKED
+    assert expected_reason in result.reason
+  
 
 def test_c12_rejects_gl_rows_missing_required_accounting_fields(tmp_path):
     from tests.unit.test_gl import correct_entries
@@ -1521,11 +1609,14 @@ def test_c12_detects_a_count_change_during_pagination(tmp_path):
     assert not stable.ok
 
 
-def test_a_gate_never_closes_on_a_fixture_the_kit_cannot_verify():
-    """C10 has no implementation here, so it must be BLOCKED rather than answered."""
+def test_c10_remains_blocked_without_durable_approval_and_atomic_claim_evidence():
     result = verify_module.verify("C10", config(), operator=gl_site())
+
     assert result.status == verify_module.BLOCKED
-    assert "cannot be taken" in result.reason
+    assert result.status != verify_module.CLOSED
+    assert result.origin == "test-double"
+    assert "durable approval store" in result.reason.lower()
+    assert "atomic posting-claim" in result.reason.lower()
 
 
 def test_a_mutable_operator_field_cannot_forge_authenticated_probe_provenance():
