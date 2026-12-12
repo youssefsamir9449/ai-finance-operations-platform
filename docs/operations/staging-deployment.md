@@ -182,9 +182,11 @@ Configure these two independent Site configuration values (for example in the si
 }
 ```
 
-The authenticated caller must be in the deployment-principal list. Every target must belong to the
-integration-account list, and the lists must be disjoint. The API cannot expand either list through a
-request.
+The authenticated caller must pass Frappe 15's `validate_desk_user()` check and be in the
+deployment-principal list. Every target must belong to the integration-account list, and the lists must
+be disjoint. The API cannot expand either list through a request. The deployment principal is therefore
+an enabled Desk/System User, but does not need the generic `System Manager` role: the extension's narrow
+write path is separately guarded by the two Site-side lists.
 
 The extension's explicit writes bypass Frappe DocType permission checks only after the caller is
 authenticated as a configured deployment principal and the requested target set matches the independent
