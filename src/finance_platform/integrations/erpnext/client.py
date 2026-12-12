@@ -487,8 +487,10 @@ class ErpNextClient(FrappeClient):
     def _check_document_identity(self, document: Mapping[str, Any], *, doctype: str, name: str, operation: str) -> None:
         if document.get("name") != name:
             raise ErpRequestRefused(operation, f"the Site returned a different {doctype} identity")
-        if document.get("doctype") not in (None, doctype):
-            raise ErpRequestRefused(operation, f"the Site returned the wrong DocType for {name!r}")
+        if document.get("doctype") != doctype:
+            raise ErpRequestRefused(
+                operation, f"the Site omitted or returned the wrong DocType for {name!r}"
+            )
         policy = CUSTOMER_DOCTYPE_POLICY.get(doctype)
         if policy is None:
             raise ErpRequestRefused(operation, f"customer ERPNext access is not enabled for DocType {doctype!r}")
