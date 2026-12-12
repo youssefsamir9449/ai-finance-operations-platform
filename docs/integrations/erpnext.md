@@ -122,15 +122,19 @@ the verification step depends on.
 | Update a draft | `PUT /api/resource/{doctype}/{name}` | Correct a draft before approval |
 | Submit (default) | `POST /api/v2/document/<DocType>/<name>/method/submit` | Submit after approval, on a Site that exposes v2 |
 | Submit (v1 compatibility) | `POST /api/method/frappe.client.submit` with `{"doc": {...}}` | Submit on a Site without v2; deprecated upstream, removed in v18 |
-| List with filters | `GET /api/resource/{doctype}?filters=[...]&fields=[...]&limit_start=N&order_by=...` | Duplicate detection, and paged reads of GL entries |
+| List with filters | `GET /api/resource/{doctype}?filters=[...]&fields=[...]&limit_start=N&order_by=...` | Ordinary permission-filtered reads and paged reads of GL entries; **not** proof of complete Purchase Invoice matching |
+| Complete Purchase Invoice matching | `GET /api/method/finance_platform.api.find_purchase_invoice_matches?company=...&bill_no=...&supplier=...` | Establish the complete matching set before adoption or draft creation, through the required Site-side extension |
 | Count with filters | `GET /api/v2/doctype/{doctype}/count?filters=[...]` | Prove a paged GL read returned every row |
 | GL entries for a document | `GET /api/resource/GL Entry?filters=[voucher_no, voucher_type, company]` | Verify the accounting effect, not just the document |
 | Precision configuration | `GET /api/method/finance_platform.api.get_company_gl_precision?company=...&currency=...` | Resolve the Company's monetary precision, from a required Site-side extension |
 
-The precision row is not standard Frappe REST: it comes from a narrowly scoped Site-side method that
-has to be installed on the Site, described in
-[the precision extension contract](erpnext-precision-extension.md). Nothing in this repository
-installs it, and precision verification stays unavailable until it exists.
+The precision row and complete Purchase Invoice matching row are not standard Frappe REST. They are
+separate, narrowly scoped Site-side methods that must be installed on each customer Site. The
+complete-match contract, explicit Site authorization and exact response validation are described in
+[the Purchase Invoice match extension contract](erpnext-purchase-invoice-match-extension.md). The
+method is not implemented or installed by this repository; until a real customer Site proves it,
+`ensure_draft()` refuses to create. The precision method remains a separate requirement described in
+[the precision extension contract](erpnext-precision-extension.md).
 
 ### The customer Site's request boundary
 
@@ -148,6 +152,7 @@ Site legitimately needs:
 | `/api/v2/document/{DocType}/{name}/method/submit` | POST | `erpnext.submit_document` | none, and only on a v2 client |
 | `/api/method/frappe.client.submit` | POST | `erpnext.submit_document` | none, and only on a v1 client |
 | `/api/method/finance_platform.api.get_company_gl_precision` | GET | `erpnext.read_gl` | `company`, `currency`, `field` (debit or credit) |
+| `/api/method/finance_platform.api.find_purchase_invoice_matches` | GET | `erpnext.read_document` | exactly `company`, `bill_no`, `supplier`; Purchase Invoice only |
 | `/api/resource/{DocType}` | GET, metadata probe | `erpnext.read_document` for non-GL types; `erpnext.read_gl` for `GL Entry` | exactly `fields=["name"]` and `limit_page_length=1` |
 
 Everything else is refused before a request is built: an arbitrary `/api/method/...` RPC, the submit
@@ -183,11 +188,37 @@ transaction, but none can select or replace the Company, Site, endpoint, legal e
 The explicitly Company-scoped DocTypes in this workflow are `Purchase Invoice` and `GL Entry`.
 This is an allowlist, not an assumption that every ERPNext DocType carries a `company` field.
 For these two types, the boundary enforces the bound Company on list and count filters; normal list
-reads also fetch and validate Company attribution. A single-document read, create, update and
+reads also fetch and validate Company attribution. This Company filter is an isolation constraint,
+not proof that a permission-filtered result is complete. A single-document read, create, update and
 submit are checked against the same Company. Create requires the Company in the outbound document
 and validates the response. Update reads and validates ownership before `PUT`, refuses a Company
 change, and validates the response. Submit reads and validates the current document before the
 version-specific submit route. Precision reads require the exact bound Company and currency.
+
+### Complete Purchase Invoice matching is a separate capability
+
+Frappe `get_list` and the REST List route apply the integration principal's read permissions and
+Site-side permission-query conditions. An empty result therefore means only that no matching rows
+were visible to that query; it does not prove that no matching invoice exists in the Company. A
+count or another page applies the same visibility filters and cannot repair that omission.
+
+`ensure_draft()` consequently does not use the normal List API for its business-identity pre-read.
+It calls `finance_platform.api.find_purchase_invoice_matches`, a versioned, narrowly scoped Site-side
+extension. The platform passes only the immutable bound Company, supplier invoice number and Supplier
+name. The method must enforce the authenticated integration principal, a dedicated role and a
+Site-configured Company allowlist before its one-purpose complete query; it must return the exact
+versioned contract documented in
+[the extension specification](erpnext-purchase-invoice-match-extension.md). The Site-side app is
+not present in this repository and no customer Site has been verified. Until it is installed and its
+response is proven, missing, denied, incomplete or malformed lookup results refuse before create.
+
+A complete no-match response is the only pre-read result that allows the existing idempotent create
+path. One matching Draft may be adopted only after a fresh document read and strict identity,
+Company and integer Draft checks; multiple matches or any non-Draft/invalid row refuse. Previously
+uncertain idempotency records are not converted into new create attempts. This closes the permission-
+filtered-visibility gap in the platform decision path, but not the remaining race between the
+complete lookup and the subsequent create POST; that TOCTOU limitation needs separate Site-side
+uniqueness/locking and real-Site verification.
 
 Two one-column probes are deliberately different from a normal list. The metadata probe is exactly
 `fields=["name"]` and `limit_page_length=1`, with no caller query parameters beyond those two; the
