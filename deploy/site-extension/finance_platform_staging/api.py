@@ -333,19 +333,82 @@ def non_company_permissions(users=None):
     }
 
 
+def _mariadb_session_isolation():
+    """Discover the current MariaDB session isolation variable without hiding SQL failures."""
+    db_type = getattr(frappe.db, "db_type", None)
+    if db_type != "mariadb":
+        _refuse(
+            f"MariaDB transaction isolation is unavailable on database engine {db_type or 'unknown'}",
+            frappe.ValidationError,
+        )
+
+    probes = (
+        (
+            "transaction_isolation",
+            "SHOW SESSION VARIABLES LIKE 'transaction_isolation'",
+        ),
+        ("tx_isolation", "SHOW SESSION VARIABLES LIKE 'tx_isolation'"),
+    )
+    allowed = {"READ-UNCOMMITTED", "READ-COMMITTED", "REPEATABLE-READ", "SERIALIZABLE"}
+    for variable, query in probes:
+        try:
+            rows = frappe.db.sql(query, as_dict=True)
+        except Exception as exc:
+            _refuse(
+                "MariaDB session transaction isolation discovery failed "
+                f"({type(exc).__name__}); no compatibility fallback was attempted",
+                frappe.ValidationError,
+            )
+        if not isinstance(rows, (list, tuple)):
+            _refuse(
+                f"MariaDB session variable {variable} returned malformed discovery metadata",
+                frappe.ValidationError,
+            )
+        if not rows:
+            continue
+        if len(rows) != 1 or not isinstance(rows[0], Mapping):
+            _refuse(
+                f"MariaDB session variable {variable} returned ambiguous discovery metadata",
+                frappe.ValidationError,
+            )
+
+        values = {str(key).casefold(): value for key, value in rows[0].items()}
+        returned_name = values.get("variable_name")
+        raw_isolation = values.get("value")
+        if (
+            not isinstance(returned_name, str)
+            or returned_name.casefold() != variable
+            or not isinstance(raw_isolation, str)
+            or not raw_isolation.strip()
+        ):
+            _refuse(
+                f"MariaDB session variable {variable} returned missing or malformed metadata",
+                frappe.ValidationError,
+            )
+        isolation = raw_isolation.strip().upper().replace("_", "-").replace(" ", "-")
+        if isolation not in allowed:
+            _refuse(
+                f"MariaDB session variable {variable} returned unsupported isolation "
+                f"{isolation or 'unknown'}",
+                frappe.ValidationError,
+            )
+        return isolation
+
+    _refuse(
+        "MariaDB exposes neither transaction_isolation nor tx_isolation for the current session",
+        frappe.ValidationError,
+    )
+
+
 @frappe.whitelist()
 def mariadb_runtime():
     """Return only the fixed MariaDB facts used by restore_state's locking path."""
     _require_authority()
     db_type = getattr(frappe.db, "db_type", None)
-    if db_type != "mariadb":
-        _refuse(
-            f"MariaDB locking diagnostics are unavailable on database engine {db_type or 'unknown'}",
-            frappe.ValidationError,
-        )
+    isolation = _mariadb_session_isolation()
     try:
         runtime_rows = frappe.db.sql(
-            "SELECT VERSION() AS server_version, @@transaction_isolation AS isolation",
+            "SELECT VERSION() AS server_version",
             as_dict=True,
         )
         engine_rows = frappe.db.sql(
@@ -368,14 +431,8 @@ def mariadb_runtime():
     ):
         _refuse("MariaDB runtime metadata is missing or malformed", frappe.ValidationError)
     server_version = runtime_rows[0].get("server_version")
-    isolation = runtime_rows[0].get("isolation")
-    if (
-        not isinstance(server_version, str)
-        or not server_version.strip()
-        or not isinstance(isolation, str)
-        or not isolation.strip()
-    ):
-        _refuse("MariaDB version or transaction isolation metadata is missing", frappe.ValidationError)
+    if not isinstance(server_version, str) or not server_version.strip():
+        _refuse("MariaDB server version metadata is missing", frappe.ValidationError)
     if not isinstance(engine_rows, (list, tuple)) or not all(
         isinstance(row, Mapping) for row in engine_rows
     ):
@@ -726,15 +783,7 @@ def _lock_restore_targets(users, permission_names):
     db_type = getattr(frappe.db, "db_type", None)
     placeholders = ", ".join(["%s"] * len(users))
     if db_type == "mariadb":
-        isolation_rows = frappe.db.sql(
-            "SELECT @@transaction_isolation AS isolation",
-            as_dict=True,
-        )
-        isolation = (
-            str(isolation_rows[0].get("isolation") or "").upper().replace("_", "-")
-            if isolation_rows
-            else ""
-        )
+        isolation = _mariadb_session_isolation()
         if isolation != "REPEATABLE-READ":
             _refuse(
                 "conflict-safe rollback requires MariaDB InnoDB REPEATABLE READ; "
