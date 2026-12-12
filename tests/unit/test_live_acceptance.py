@@ -8,7 +8,7 @@ import pytest
 
 from finance_platform.staging.acceptance import (
     AcceptanceError, CORE_READ_ONLY, MUTATION, MUTATING_TESTS, build_mutating_user_targets,
-    parse_junit, read_only_test_plan, sanitize, validate_environment,
+    parse_junit, test_plan, sanitize, validate_environment,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -69,7 +69,7 @@ def test_target_builder_fails_without_two_users_or_two_roles() -> None:
 
 
 def test_read_only_plan_excludes_write_based_negative_probes() -> None:
-    selected, not_run = read_only_test_plan(ENV)
+    selected, not_run = test_plan(ENV)
     assert selected[:len(CORE_READ_ONLY)] == list(CORE_READ_ONLY)
     assert not any(x.startswith("test_company_") or "precision" in x or "voucher" in x for x in selected)
     assert len(not_run) == 5
@@ -80,7 +80,7 @@ def test_read_only_plan_excludes_write_based_negative_probes() -> None:
 def test_configured_optional_read_only_evidence_is_selected() -> None:
     configured = dict(ENV, FINPLAT_FRAPPE_COMPANY="Co", FINPLAT_FRAPPE_CURRENCY="USD",
                       FINPLAT_FRAPPE_VOUCHER="SINV-1")
-    selected, _ = read_only_test_plan(configured)
+    selected, _ = test_plan(configured)
     assert "test_company_uses_the_typed_count_and_read_contract" in selected
     assert "test_both_gl_amount_fields_match_the_documented_precision_contract" in selected
     assert "test_submitted_voucher_and_nonempty_gl_set_are_complete_and_company_attributed" in selected
