@@ -4,6 +4,11 @@ Only principals in the Site's deployment-principal list may call administrative 
 Only accounts independently listed in the Site's integration-account list may be targets.
 The request can select neither list. Company User Permissions are captured and restored as
 complete access-relevant rows, not reduced to Company names.
+
+The explicit writes below use ignore_permissions=True only after _require_authority() succeeds and
+the Site-side integration-target allowlist has been matched exactly. They mutate only the named
+allowlisted User role table or Company User Permission rows with fixed fields. No request-supplied
+DocType, field list, document payload, or arbitrary operation is accepted.
 """
 
 import json
