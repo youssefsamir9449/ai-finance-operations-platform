@@ -189,7 +189,7 @@ def test_the_project_lookup_uses_one_complete_read_with_the_company_filter():
     assert ["project_name", "=", "Acme onboarding"] in filters
     assert ["company", "=", AGENCY] in filters
     assert reads[0]["fields"] == ["name", "company"]
-    assert reads[0]["max_rows"] == 500
+    assert set(reads[0]) == {"doctype", "filters", "fields", "company"}
 
 
 def test_a_project_the_site_returns_for_another_company_is_refused():
@@ -207,7 +207,7 @@ def test_a_project_the_site_returns_for_another_company_is_refused():
                 "doctype": PROJECT,
                 "company": AGENCY,
                 "rows": [{"name": "PROJ-OTHER-1", "company": OTHER}],
-                "snapshot": "mariadb-innodb-repeatable-read",
+                "read_consistency": "single-permission-aware-query",
             }
         },
     )
