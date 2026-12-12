@@ -398,6 +398,16 @@ def restore_state(state=None):
             if row["name"] in permission_names:
                 _refuse("the rollback snapshot contains duplicate permission identities")
             permission_names.add(row["name"])
+            existing_identity = frappe.db.get_value(
+                "User Permission", row["name"], ["user", "allow"], as_dict=True
+            )
+            if existing_identity and (
+                existing_identity.user != target or existing_identity.allow != "Company"
+            ):
+                _refuse(
+                    f"the snapshot permission identity {row['name']} belongs to another User Permission; "
+                    "no rollback changes were applied"
+                )
             if not frappe.db.exists("Company", row["for_value"]):
                 _refuse(
                     f"the snapshot for {target} references missing Company {row['for_value']}; "
