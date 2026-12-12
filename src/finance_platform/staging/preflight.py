@@ -147,23 +147,16 @@ def run_preflight(
 
 
 def _users_argument(config: StagingConfig) -> str:
-    """The argument shape every user-scoped read method takes, exactly as the kit sends it."""
+    """Use the deployment module's one structured integration-user contract."""
     import json
 
-    return json.dumps(
-        [
-            {
-                "user": user.name,
-                "roles": list(user.roles),
-                "companies": [company.name for company in config.companies],
-            }
-            for user in config.users
-        ]
-    )
+    from finance_platform.staging.deploy import users_argument
+
+    return json.dumps(users_argument(config), sort_keys=True)
 
 
 def _method_arguments(config: StagingConfig, name: str) -> dict[str, object]:
-    """The arguments each read-only method actually accepts."""
+    """The arguments each read-only extension method actually accepts."""
     if name == "version":
         return {}
     if name == "user_roles":
@@ -171,47 +164,117 @@ def _method_arguments(config: StagingConfig, name: str) -> dict[str, object]:
     return {"users": _users_argument(config)}
 
 
-def _answer_is_usable(name: str, answer: object) -> tuple[bool, str]:
-    """Whether the method answered with the shape its contract says, not merely with a 200."""
+def _answer_is_usable(name: str, answer: object, config: StagingConfig) -> tuple[bool, str]:
+    """Validate endpoint envelopes and exact target sets, never only their truthiness."""
+    from finance_platform.staging.verify import _permission_contract
+
+    expected_users = {user.name for user in config.users}
+    expected_companies = {company.name for company in config.companies}
     if name == "version":
         if not isinstance(answer, Mapping):
             return False, "the version method answered without an object"
         version = answer.get("version")
         if not isinstance(version, str) or not version.strip():
             return False, "the version method answered without a version"
-        return True, f"reported version {version}"
-    if name == "user_roles":
-        if not isinstance(answer, list) or not all(isinstance(role, str) for role in answer):
-            return False, "user_roles answered without a list of roles"
-        return True, f"{len(answer)} role(s)"
+        if answer.get("app") != config.extension.name:
+            return False, "the version method reported an unexpected app name"
+        return True, f"reported {answer['app']} {version}"
     if name == "company_permissions":
-        if not isinstance(answer, Mapping):
-            return False, "company_permissions answered without an object"
-        return True, f"{len(answer)} user(s)"
+        if not isinstance(answer, Mapping) or set(answer) != expected_users:
+            return False, "company_permissions omitted or added integration users"
+        details = []
+        for user in config.users:
+            ok, detail = _permission_contract(
+                user.name, expected_companies, answer[user.name]
+            )
+            if not ok:
+                details.append(f"{user.name}: {detail}")
+        return not details, "; ".join(details) if details else "complete permission rows for every user"
     if name == "user_state":
-        if not isinstance(answer, Mapping):
-            return False, "user_state answered without an object"
-        for user, state in answer.items():
-            if not isinstance(state, Mapping) or "roles" not in state or "companies" not in state:
-                return False, f"the state for {user} is not a roles-and-companies object"
-        return True, f"{len(answer)} user(s)"
+        if not isinstance(answer, Mapping) or set(answer) != expected_users:
+            return False, "user_state omitted or added integration users"
+        details = []
+        for user in config.users:
+            state = answer[user.name]
+            if not isinstance(state, Mapping):
+                details.append(f"{user.name}: state is not an object")
+                continue
+            roles = state.get("roles")
+            if not isinstance(roles, list) or not all(isinstance(role, str) for role in roles):
+                details.append(f"{user.name}: roles are malformed")
+            elif set(roles) != set(user.roles) or len(roles) != len(user.roles):
+                details.append(f"{user.name}: roles do not match configuration")
+            ok, detail = _permission_contract(
+                user.name, expected_companies, state.get("company_permissions")
+            )
+            if not ok:
+                details.append(f"{user.name}: {detail}")
+        return not details, "; ".join(details) if details else "complete roles and permissions for every user"
     if name == "isolation":
-        if not isinstance(answer, Mapping) or "isolated" not in answer:
-            return False, "isolation answered without an isolation result"
-        if not isinstance(answer.get("isolated"), bool):
-            return False, "the isolation result is not a boolean"
-        return True, "isolated" if answer["isolated"] else "not isolated"
-    return False, f"{name} has no contract this preflight knows"
+        if not isinstance(answer, Mapping) or not isinstance(answer.get("isolated"), bool):
+            return False, "isolation did not return a boolean result"
+        per_user = answer.get("per_user")
+        if not isinstance(per_user, Mapping) or set(per_user) != expected_users:
+            return False, "isolation omitted or added per-user results"
+        details = []
+        for user in config.users:
+            item = per_user[user.name]
+            required = {"ok", "expected", "actual", "missing", "unexpected", "duplicates", "invalid"}
+            if not isinstance(item, Mapping) or not required.issubset(item):
+                details.append(f"{user.name}: isolation response is incomplete")
+                continue
+            if not isinstance(item.get("ok"), bool) or any(
+                not isinstance(item.get(field), list)
+                for field in ("expected", "actual", "missing", "unexpected", "duplicates", "invalid")
+            ):
+                details.append(f"{user.name}: isolation response has invalid field types")
+                continue
+            if not all(isinstance(row, Mapping) for row in item["expected"] + item["actual"]):
+                details.append(f"{user.name}: isolation permission rows are malformed")
+                continue
+            if not item["ok"]:
+                details.append(
+                    f"{user.name}: missing {item['missing']}, unexpected {item['unexpected']}, "
+                    f"duplicates {item['duplicates']}, invalid {item['invalid']}"
+                )
+        summary_matches = answer["isolated"] == all(
+            per_user[user.name]["ok"]
+            for user in config.users
+            if isinstance(per_user[user.name], Mapping) and isinstance(per_user[user.name].get("ok"), bool)
+        )
+        if not summary_matches:
+            details.append("the isolation summary contradicts its per-user results")
+        return not details, "; ".join(details) if details else "all configured users are isolated"
+    return False, f"{name} has no response contract this preflight knows"
 
 
 def _probe_method(operator: SiteOperator, config: StagingConfig, method: str) -> Check:
-    """Call one read-only method with the arguments it takes, and read its answer strictly."""
+    """Call the method with its exact arguments and validate the full response."""
     name = method.rsplit(".", 1)[-1]
+    if name == "user_roles":
+        for user in config.users:
+            try:
+                answer = operator.call(method, params={"user": user.name})
+            except SiteUnavailable as exc:
+                return Check(f"method:{method}", False, str(exc))
+            if not isinstance(answer, list) or not all(
+                isinstance(role, str) and role for role in answer
+            ):
+                return Check(f"method:{method}", False, f"user_roles for {user.name} returned a malformed role list")
+            if set(answer) != set(user.roles) or len(answer) != len(user.roles):
+                return Check(
+                    f"method:{method}",
+                    False,
+                    f"roles for {user.name} differ: expected {sorted(user.roles)}, found {sorted(answer)}",
+                )
+            if set(answer) & {"System Manager", "Administrator"}:
+                return Check(f"method:{method}", False, f"{user.name} has a prohibited privileged role")
+        return Check(f"method:{method}", True, "exact roles verified for every integration user")
     try:
         answer = operator.call(method, params=_method_arguments(config, name))
     except SiteUnavailable as exc:
         return Check(f"method:{method}", False, str(exc))
-    usable, detail = _answer_is_usable(name, answer)
+    usable, detail = _answer_is_usable(name, answer, config)
     return Check(f"method:{method}", usable, detail)
 
 
