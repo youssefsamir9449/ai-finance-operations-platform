@@ -449,3 +449,163 @@ def test_the_contention_harness_reports_a_store_that_lets_two_win(store):
     result = run(Permissive(state), state, attempts=3)
     assert result.single_winner is False
     assert len(result.winners) == 3
+
+
+# -- the contention result must be proved by what the store persisted ----
+def _state_with(seed, **overrides):  # type: ignore[no-untyped-def]
+    from finance_platform.domain.approvals import ApprovalState
+
+    values = {"request": seed.request, "status": ApprovalStatus.POSTING_CLAIMED, "version": seed.version}
+    values.update(overrides)
+    return ApprovalState(**values)
+
+
+class _Scripted:
+    """A store with exactly one winner and a chosen state afterwards.
+
+    The winner is real (one compare-and-set succeeds, the rest are refused), so the checks that read
+    the persisted state back are the only thing under test here.
+    """
+
+    durable = True
+
+    def __init__(self, final) -> None:  # type: ignore[no-untyped-def]
+        self._final = final
+        self._accepted = False
+        self._lock = threading.Lock()
+
+    def get(self, approval_id):  # type: ignore[no-untyped-def]
+        if isinstance(self._final, Exception):
+            raise self._final
+        return self._final
+
+    def compare_and_set(self, approval_id, **kw):  # type: ignore[no-untyped-def]
+        with self._lock:
+            if not self._accepted:
+                self._accepted = True
+                return self._final
+        raise ConcurrentModification("another attempt claimed it first")
+
+
+def test_the_contention_result_carries_the_persisted_claim(store):
+    from finance_platform.storage.approval_contention import run
+
+    _svc, state = approved(store)
+    result = run(store, state, attempts=4)
+    winner = result.winners[0]
+    assert result.persisted_operation_id == f"c10:{winner}"
+    assert result.persisted_claimed_by == winner
+    assert result.problems == ()
+
+
+def test_no_successful_claim_is_not_a_single_winner(store):
+    """A store that refuses every attempt is not a single winner, whatever it left behind."""
+    from finance_platform.domain.approvals import ConcurrentModification
+    from finance_platform.storage.approval_contention import run
+
+    class RefusesAll:
+        durable = True
+
+        def __init__(self, seed) -> None:  # type: ignore[no-untyped-def]
+            self._seed = seed
+
+        def get(self, approval_id):  # type: ignore[no-untyped-def]
+            return self._seed
+
+        def compare_and_set(self, approval_id, **kw):  # type: ignore[no-untyped-def]
+            raise ConcurrentModification("never claimed")
+
+    _svc, state = approved(store)
+    result = run(RefusesAll(state), state, attempts=3)
+    assert result.single_winner is False
+    assert result.winners == ()
+
+
+def test_a_missing_final_approval_is_not_a_single_winner(store):
+    from finance_platform.storage.approval_contention import run
+
+    _svc, state = approved(store)
+    result = run(_Scripted(None), state, attempts=3)
+    assert result.single_winner is False
+    assert any("read back" in problem for problem in result.problems)
+
+
+def test_a_final_status_other_than_posting_claimed_is_not_a_single_winner(store):
+    from finance_platform.domain.approvals import ApprovalStatus as Status
+    from finance_platform.storage.approval_contention import run
+
+    _svc, state = approved(store)
+    result = run(_Scripted(_state_with(state, status=Status.APPROVED)), state, attempts=3)
+    assert result.single_winner is False
+    assert any("posting_claimed" in problem for problem in result.problems)
+
+
+def test_a_missing_persisted_claim_is_not_a_single_winner(store):
+    from finance_platform.storage.approval_contention import run
+
+    _svc, state = approved(store)
+    result = run(_Scripted(_state_with(state, claim=None)), state, attempts=3)
+    assert result.single_winner is False
+    assert any("not persisted" in problem for problem in result.problems)
+
+
+def test_a_claim_for_another_operation_is_not_a_single_winner(store):
+    from finance_platform.domain.approvals import PostingClaim
+    from finance_platform.storage.approval_contention import run
+
+    _svc, state = approved(store)
+    claim = PostingClaim(
+        operation_id="c10:attempt-999", document_ref="C10-DOC",
+        claimed_by="attempt-0", claimed_at=state.request.created_at,
+    )
+    result = run(_Scripted(_state_with(state, claim=claim)), state, attempts=3)
+    assert result.single_winner is False
+    assert any("operation" in problem for problem in result.problems)
+
+
+def test_a_claim_by_another_actor_is_not_a_single_winner(store):
+    from finance_platform.domain.approvals import PostingClaim
+    from finance_platform.storage.approval_contention import run
+
+    _svc, state = approved(store)
+    claim = PostingClaim(
+        operation_id="c10:attempt-0", document_ref="C10-DOC",
+        claimed_by="someone-else", claimed_at=state.request.created_at,
+    )
+    result = run(_Scripted(_state_with(state, claim=claim)), state, attempts=3)
+    assert result.single_winner is False
+    assert any("claimed_by" in problem or "was made by" in problem for problem in result.problems)
+
+
+def test_a_storage_failure_while_reading_the_result_propagates(store):
+    """A store that cannot be read is not a contention refusal, and must not read as one."""
+    from finance_platform.domain.approvals import ApprovalStoreUnavailable
+    from finance_platform.storage.approval_contention import run
+
+    _svc, state = approved(store)
+    with pytest.raises(ApprovalStoreUnavailable):
+        run(_Scripted(ApprovalStoreUnavailable("the store went away")), state, attempts=3)
+
+
+# -- a connection that cannot be opened is the storage contract's error ---
+@pytest.mark.parametrize("operation", ["get", "compare_and_set", "create"])
+def test_a_connection_failure_is_a_store_unavailable_error(store, tmp_path, operation):
+    from finance_platform.domain.approvals import ApprovalStoreUnavailable
+
+    _svc, state = approved(store)
+    broken = SqlApprovalStore(store.path)
+    broken.path = str(tmp_path / "no-such-directory" / "approvals.sqlite3")
+    with pytest.raises(ApprovalStoreUnavailable) as raised:
+        if operation == "get":
+            broken.get(state.approval_id)
+        elif operation == "compare_and_set":
+            broken.compare_and_set(
+                state.approval_id,
+                expected_version=state.version,
+                expected=frozenset({ApprovalStatus.APPROVED}),
+                new_status=ApprovalStatus.POSTING_CLAIMED,
+                changes={},
+            )
+        else:
+            broken.create(state)
+    assert isinstance(raised.value.__cause__, sqlite3.Error)

@@ -80,6 +80,7 @@ class CryptographySignatureVerifier:
             from cryptography.exceptions import InvalidSignature
             from cryptography.hazmat.primitives import hashes, serialization
             from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
+            from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
         except ImportError as exc:  # pragma: no cover - depends on the deployment's packages
             raise IdentityConfigurationError(
                 "no signature verification backend is installed (cryptography); an identity provider "
@@ -91,6 +92,7 @@ class CryptographySignatureVerifier:
         self._ec = ec
         self._padding = padding
         self._rsa = rsa
+        self._encode_dss_signature = encode_dss_signature
 
     def verify(self, *, algorithm: str, key: str, signing_input: bytes, signature: bytes) -> bool:
         try:
@@ -104,13 +106,33 @@ class CryptographySignatureVerifier:
                 )
                 return True
             if algorithm == "ES256" and isinstance(public_key, self._ec.EllipticCurvePublicKey):
-                public_key.verify(signature, signing_input, self._ec.ECDSA(self._hashes.SHA256()))
+                der = self._jws_ecdsa_signature(signature)
+                if der is None:
+                    return False
+                public_key.verify(der, signing_input, self._ec.ECDSA(self._hashes.SHA256()))
                 return True
         except self._InvalidSignature:
             return False
         except Exception:  # noqa: BLE001 - any failure to verify is a refusal, never a pass
             return False
         return False
+
+    def _jws_ecdsa_signature(self, signature: bytes) -> bytes | None:
+        """Convert a JWS ECDSA signature to the DER form `cryptography` verifies.
+
+        A JWT/JWS ES256 signature is the fixed-width raw concatenation `R || S`, 32 bytes each for
+        P-256. `cryptography` expects ASN.1 DER, so handing it the raw bytes verifies nothing: every
+        genuine ES256 assertion would be refused. The conversion is the one the JWS spec describes,
+        and anything that is not exactly 64 bytes is not a signature this algorithm produced.
+        """
+        if not isinstance(signature, (bytes, bytearray)) or len(signature) != 64:
+            return None
+        r = int.from_bytes(signature[:32], "big")
+        s = int.from_bytes(signature[32:], "big")
+        if r == 0 or s == 0:
+            # A zero component is not a valid ECDSA signature; refuse it rather than hand it on.
+            return None
+        return self._encode_dss_signature(r, s)
 
 
 @dataclass(frozen=True)
@@ -253,14 +275,22 @@ class OidcIdentityVerifier:
         if not_before is not None and now + self.config.leeway < not_before:
             raise AuthenticationRejected("the assertion is not valid yet")
         issued = self._time(claims, "iat")
-        if issued is not None:
-            if now + self.config.leeway < issued:
-                raise AuthenticationRejected("the assertion was issued in the future")
-            if (
-                self.config.max_assertion_age is not None
-                and now - issued > self.config.max_assertion_age + self.config.leeway
-            ):
-                raise AuthenticationRejected("the assertion is too old to authorize an approval")
+        if issued is None:
+            # An assertion with no issuance time cannot be aged. When the deployment bounds age, that
+            # is not "no limit": it is an assertion whose freshness is unknown, so it is refused
+            # instead of bypassing the bound the configuration asked for.
+            if self.config.max_assertion_age is not None:
+                raise AuthenticationRejected(
+                    "the assertion has no issuance time, so its age cannot be bounded"
+                )
+            return
+        if now + self.config.leeway < issued:
+            raise AuthenticationRejected("the assertion was issued in the future")
+        if (
+            self.config.max_assertion_age is not None
+            and now - issued > self.config.max_assertion_age + self.config.leeway
+        ):
+            raise AuthenticationRejected("the assertion is too old to authorize an approval")
 
     def _check_issuer_and_audience(self, claims: Mapping[str, Any]) -> None:
         if str(claims.get("iss") or "") != self.config.issuer:

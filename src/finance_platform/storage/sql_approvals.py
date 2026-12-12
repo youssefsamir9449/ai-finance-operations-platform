@@ -171,7 +171,19 @@ class SqlApprovalStore:
 
     # -- plumbing --------------------------------------------------------
     def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.path, timeout=self._timeout, isolation_level=None)
+        """Open the store, or raise the storage contract's own error.
+
+        Every operation opens its own connection, so a connection that cannot be established is a
+        failure of every one of them. Normalising it here - rather than in each caller - is what keeps
+        a missing directory, a permission error or a locked file from escaping as a raw `sqlite3`
+        error that callers do not handle. The original exception is chained.
+        """
+        try:
+            connection = sqlite3.connect(self.path, timeout=self._timeout, isolation_level=None)
+        except sqlite3.Error as exc:
+            raise ApprovalStoreUnavailable(
+                f"the approval store could not be opened: {exc}"
+            ) from exc
         connection.row_factory = sqlite3.Row
         return connection
 

@@ -16,6 +16,7 @@ from datetime import timedelta
 import pytest
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
+from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 
 from finance_platform.domain.ids import utcnow
 from finance_platform.security.context import ActorKind, Permission
@@ -83,6 +84,50 @@ def token(
     signed = signature if signature is not None else keys.private.sign(
         signing_input.encode("ascii"), padding.PKCS1v15(), hashes.SHA256()
     )
+    return f"{signing_input}.{_b64(signed)}"
+
+
+def jws_ecdsa_signature(key, signing_input: str) -> bytes:
+    """Sign the way a JWT signer does: DER from `cryptography`, then converted to raw `R || S`.
+
+    The raw form is what an identity provider puts in the third segment. Signing the test token with
+    the DER bytes instead would reproduce the defect the verifier is being fixed for.
+    """
+    der = key.sign(signing_input.encode("ascii"), ec.ECDSA(hashes.SHA256()))
+    r, s = decode_dss_signature(der)
+    return r.to_bytes(32, "big") + s.to_bytes(32, "big")
+
+
+def es256_key():
+    key = ec.generate_private_key(ec.SECP256R1())
+    pem = (
+        key.public_key()
+        .public_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+        .decode()
+    )
+    return key, pem
+
+
+def es256_assertion(*, claims: dict | None = None, key=None, signature: bytes | None = None) -> str:
+    key = key or es256_key()[0]
+    header = {"alg": "ES256", "kid": "ec-1", "typ": "JWT"}
+    now = utcnow()
+    payload = {
+        "iss": ISSUER,
+        "aud": AUDIENCE,
+        "sub": "approver-ec",
+        "iat": int(now.timestamp()),
+        "exp": int((now + timedelta(minutes=5)).timestamp()),
+        "roles": ["finance-approver"],
+        "customer_ids": ["cust-a"],
+        "legal_entities": ["ATL"],
+    }
+    payload.update(claims or {})
+    signing_input = f"{_b64(json.dumps(header).encode())}.{_b64(json.dumps(payload).encode())}"
+    signed = signature if signature is not None else jws_ecdsa_signature(key, signing_input)
     return f"{signing_input}.{_b64(signed)}"
 
 
@@ -196,32 +241,58 @@ def test_a_tampered_payload_is_refused():
 
 
 def test_an_ecdsa_assertion_verifies_when_it_is_allowed():
-    key = ec.generate_private_key(ec.SECP256R1())
-    pem = (
-        key.public_key()
-        .public_bytes(
-            encoding=serialization.Encoding.PEM,
-            format=serialization.PublicFormat.SubjectPublicKeyInfo,
-        )
-        .decode()
-    )
+    key, pem = es256_key()
+    claims = verifier(keys={"ec-1": pem}).verify(es256_assertion(key=key))
+    assert claims.principal_id == "approver-ec"
+
+
+def test_an_ecdsa_signature_in_der_form_is_not_a_jws_signature():
+    """A DER signature is 70-72 bytes, not 64, so it is refused rather than accidentally accepted."""
+    key, pem = es256_key()
     header = {"alg": "ES256", "kid": "ec-1", "typ": "JWT"}
     now = utcnow()
     payload = {
-        "iss": ISSUER,
-        "aud": AUDIENCE,
-        "sub": "approver-ec",
-        "iat": int(now.timestamp()),
-        "exp": int((now + timedelta(minutes=5)).timestamp()),
-        "roles": ["finance-approver"],
-        "customer_ids": ["cust-a"],
-        "legal_entities": ["ATL"],
+        "iss": ISSUER, "aud": AUDIENCE, "sub": "approver-ec",
+        "iat": int(now.timestamp()), "exp": int((now + timedelta(minutes=5)).timestamp()),
+        "roles": ["finance-approver"], "customer_ids": ["cust-a"], "legal_entities": ["ATL"],
     }
     signing_input = f"{_b64(json.dumps(header).encode())}.{_b64(json.dumps(payload).encode())}"
-    signature = key.sign(signing_input.encode(), ec.ECDSA(hashes.SHA256()))
-    assertion = f"{signing_input}.{_b64(signature)}"
-    claims = verifier(keys={"ec-1": pem}).verify(assertion)
-    assert claims.principal_id == "approver-ec"
+    der = key.sign(signing_input.encode("ascii"), ec.ECDSA(hashes.SHA256()))
+    assert len(der) != 64
+    assertion = f"{signing_input}.{_b64(der)}"
+    with pytest.raises(AuthenticationRejected):
+        verifier(keys={"ec-1": pem}).verify(assertion)
+
+
+@pytest.mark.parametrize("length", [0, 63, 65, 72])
+def test_an_ecdsa_signature_of_the_wrong_length_is_refused(length):
+    key, pem = es256_key()
+    with pytest.raises(AuthenticationRejected):
+        verifier(keys={"ec-1": pem}).verify(es256_assertion(key=key, signature=b"\x01" * length))
+
+
+def test_a_tampered_es256_payload_is_refused():
+    key, pem = es256_key()
+    assertion = es256_assertion(key=key)
+    header, payload, signature = assertion.split(".")
+    tampered = json.loads(base64.urlsafe_b64decode(payload + "=="))
+    tampered["sub"] = "someone-else"
+    forged = f"{header}.{_b64(json.dumps(tampered).encode())}.{signature}"
+    with pytest.raises(AuthenticationRejected):
+        verifier(keys={"ec-1": pem}).verify(forged)
+
+
+def test_another_ec_key_does_not_verify_the_signature():
+    _key, pem = es256_key()
+    other, _other_pem = es256_key()
+    with pytest.raises(AuthenticationRejected):
+        verifier(keys={"ec-1": pem}).verify(es256_assertion(key=other))
+
+
+def test_an_rsa_key_is_not_accepted_for_es256():
+    """The algorithm and the key type must agree; an RSA key for ES256 verifies nothing."""
+    with pytest.raises(AuthenticationRejected):
+        verifier(keys={"ec-1": KEYS.pem}).verify(es256_assertion(key=es256_key()[0]))
 
 
 # -- issuer, audience, time --------------------------------------------
@@ -265,6 +336,27 @@ def test_an_assertion_issued_in_the_future_is_refused():
     future = int((utcnow() + timedelta(minutes=10)).timestamp())
     with pytest.raises(AuthenticationRejected):
         verifier().verify(token(claims={"iat": future}))
+
+
+def test_an_assertion_with_no_issuance_time_is_refused_by_default():
+    """The default configuration bounds assertion age, so an unageable assertion cannot pass."""
+    with pytest.raises(AuthenticationRejected):
+        verifier().verify(token(claims={"iat": None}))
+
+
+def test_an_assertion_with_no_issuance_time_is_refused_when_age_is_configured():
+    with pytest.raises(AuthenticationRejected):
+        verifier(max_assertion_age=timedelta(minutes=1)).verify(token(claims={"iat": None}))
+
+
+def test_an_assertion_with_no_issuance_time_is_allowed_only_when_age_is_disabled():
+    claims = verifier(max_assertion_age=None).verify(token(claims={"iat": None}))
+    assert claims.principal_id == "approver-1"
+
+
+def test_an_issuance_time_of_the_wrong_type_is_refused():
+    with pytest.raises(AuthenticationRejected):
+        verifier().verify(token(claims={"iat": "not-a-timestamp"}))
 
 
 def test_an_assertion_that_is_too_old_is_refused():

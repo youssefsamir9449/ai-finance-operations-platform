@@ -35,15 +35,28 @@ from finance_platform.storage.sql_approvals import SqlApprovalStore
 
 @dataclass(frozen=True)
 class ContentionResult:
+    """What the store did under contention, including the state it left behind.
+
+    `single_winner` is not a count of thread outcomes. A store could refuse every loser and still
+    lose the winner's own write, so the result also carries the approval as it was read back
+    afterwards and the claim that was persisted on it. `problems` names every reason the persisted
+    state does not support a single-winner claim, and a non-empty `problems` means the answer is no.
+    """
+
     approval_id: str
     attempts: int
     winners: tuple[str, ...]
     refused: tuple[str, ...]
     final_status: str
+    persisted_operation_id: str | None = None
+    persisted_claimed_by: str | None = None
+    problems: tuple[str, ...] = ()
 
     @property
     def single_winner(self) -> bool:
-        return len(self.winners) == 1 and len(self.refused) == self.attempts - 1
+        if len(self.winners) != 1 or len(self.refused) != self.attempts - 1:
+            return False
+        return not self.problems
 
 
 def run(store: ApprovalStore, state, *, attempts: int = 8) -> ContentionResult:  # type: ignore[no-untyped-def]
@@ -84,14 +97,46 @@ def run(store: ApprovalStore, state, *, attempts: int = 8) -> ContentionResult: 
         thread.start()
     for thread in threads:
         thread.join()
+    # The store is read again after every attempt has finished: this is the state a later reader
+    # would see, not a value the claiming threads reported about themselves.
     final = store.get(state.approval_id)
+    claim = getattr(final, "claim", None)
+    problems = _persisted_problems(final=final, winners=tuple(sorted(winners)))
     return ContentionResult(
         approval_id=state.approval_id,
         attempts=attempts,
         winners=tuple(sorted(winners)),
         refused=tuple(sorted(refused)),
         final_status=final.status.value if final is not None else "missing",
+        persisted_operation_id=getattr(claim, "operation_id", None),
+        persisted_claimed_by=getattr(claim, "claimed_by", None),
+        problems=problems,
     )
+
+
+def _persisted_problems(*, final, winners: tuple[str, ...]) -> tuple[str, ...]:  # type: ignore[no-untyped-def]
+    """Every reason the persisted approval does not prove the winner that was reported."""
+    if len(winners) != 1:
+        return ()
+    winner = winners[0]
+    if final is None:
+        return ("the approval could not be read back after the contention check",)
+    problems: list[str] = []
+    if final.status is not ApprovalStatus.POSTING_CLAIMED:
+        problems.append(f"the approval ended in {final.status.value!r}, not 'posting_claimed'")
+    claim = getattr(final, "claim", None)
+    if claim is None:
+        problems.append("the winning claim was not persisted on the approval")
+        return tuple(problems)
+    if claim.operation_id != f"c10:{winner}":
+        problems.append(
+            f"the persisted claim is for operation {claim.operation_id!r}, not for the winner {winner!r}"
+        )
+    if claim.claimed_by != winner:
+        problems.append(
+            f"the persisted claim was made by {claim.claimed_by!r}, not by the winner {winner!r}"
+        )
+    return tuple(problems)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -107,6 +152,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(f"winners: {', '.join(result.winners) or 'none'}")
     print(f"refused: {', '.join(result.refused) or 'none'}")
     print(f"final status: {result.final_status}")
+    print(f"persisted claim: {result.persisted_operation_id or 'none'} by {result.persisted_claimed_by or 'none'}")
+    for problem in result.problems:
+        print(f"problem: {problem}")
     print("single winner:", "yes" if result.single_winner else "NO")
     return 0 if result.single_winner else 1
 
