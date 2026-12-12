@@ -492,11 +492,12 @@ Only after independently confirming isolation and disposability, set both opt-in
     python -m finance_platform.staging.acceptance --mode mutating
 
 The runner validates required Site URL/credentials, extension pin, exact integration-user
-schema and mutation confirmations without echoing values. It runs pytest with JUnit reporting
-and -rs. Every selected test must execute exactly once and pass; a skip, failure, missing
-result or missing evidence fails acceptance. Skip reasons are printed after redacting Site
-identifiers and credentials. JUnit and the safe evidence JSON are stored temporarily and
-deleted; no artifact is uploaded.
+schema and mutation confirmations without echoing values. It runs pytest with -rs
+and collects each selected test's outcome and skip reason in memory. Every selected test must
+execute exactly once and pass; a skip, failure, missing result or missing evidence fails
+acceptance. Skip reasons are printed after redacting Site identifiers and credentials. Pytest
+output is captured and discarded; no JUnit report, test output file or artifact is created.
+Only the fixed-field safe evidence JSON is written temporarily and deleted when the run ends.
 
 ### Evidence, failures and gates
 
@@ -509,7 +510,7 @@ concurrent winner and HTTP 409 loser, client rollback facts, and cleanup outcome
   evidence was configured.
 - NOT RUN means optional evidence was not configured or a write-based negative probe was
   deliberately excluded. It is not a pass.
-- SKIP for a selected test, FAIL, ERROR, missing JUnit test or missing evidence fails acceptance.
+- SKIP for a selected test, FAIL, ERROR, missing test result or missing evidence fails acceptance.
 - Cleanup refusal is not cleanup success. Stop automatic retries, retain the journal and Site
   state, compare only against the captured original and recorded test outcomes, independently
   inspect Non-Company rows, and reconcile manually with the Site owner. Never guess a new CAS

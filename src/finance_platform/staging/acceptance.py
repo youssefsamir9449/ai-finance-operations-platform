@@ -2,16 +2,18 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import io
 import json
 import os
 import re
-import subprocess
 import sys
 import tempfile
 import urllib.parse
-import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
+
+import pytest
 from typing import Mapping, Sequence
 
 from .config import ASSIGNABLE_ROLES
@@ -70,6 +72,29 @@ class Outcome:
     name: str
     status: str
     reason: str = ""
+
+
+class OutcomeCollector:
+    """Collect test results in memory so reports never serialize Site data."""
+
+    def __init__(self) -> None:
+        self.outcomes: dict[str, Outcome] = {}
+
+    def pytest_runtest_logreport(self, report) -> None:
+        name = report.nodeid.rsplit("::", 1)[-1].split("[", 1)[0]
+        if report.when == "call":
+            status = "PASS" if report.passed else "SKIP" if report.skipped else "FAIL"
+        elif report.skipped:
+            status = "SKIP"
+        elif report.failed:
+            status = "ERROR"
+        else:
+            return
+        reason = ""
+        if status != "PASS":
+            longrepr = getattr(report, "longrepr", None)
+            reason = str(longrepr).splitlines()[0] if longrepr is not None else "no reason supplied"
+        self.outcomes[name] = Outcome(name, status, reason)
 
 
 def parse_users(raw: str) -> list[dict]:
@@ -159,29 +184,6 @@ def build_read_only_test_plan(env: Mapping[str, str]) -> tuple[list[str], list[t
     return selected, not_run
 
 
-def parse_junit(xml_text: str) -> list[Outcome]:
-    try:
-        root = ET.fromstring(xml_text)
-    except ET.ParseError as exc:
-        raise AcceptanceError("Pytest did not produce a valid JUnit report.") from exc
-    results = []
-    for case in root.iter("testcase"):
-        skip, failure, error = case.find("skipped"), case.find("failure"), case.find("error")
-        if skip is not None:
-            item, status = skip, "SKIP"
-        elif failure is not None:
-            item, status = failure, "FAIL"
-        elif error is not None:
-            item, status = error, "ERROR"
-        else:
-            results.append(Outcome(case.attrib.get("name", ""), "PASS"))
-            continue
-        reason = item.attrib.get("message") or "".join(item.itertext()).strip()
-        results.append(Outcome(case.attrib.get("name", ""), status,
-                               reason.splitlines()[0] if reason else "no reason supplied"))
-    return results
-
-
 def sanitize(reason: str, env: Mapping[str, str]) -> str:
     secret_names = (*REQUIRED, "FINPLAT_FRAPPE_COMPANY", "FINPLAT_FRAPPE_CURRENCY",
                     "FINPLAT_FRAPPE_VOUCHER_TYPE", "FINPLAT_FRAPPE_VOUCHER")
@@ -259,35 +261,33 @@ def evidence_summary(data: Mapping, sha: str = "") -> str:
 
 
 def run_suite(label: str, names: Sequence[str], env: Mapping[str, str], evidence_path: Path) -> bool:
-    report = evidence_path.with_name(label.lower().replace(" ", "-") + ".junit.xml")
-    command = [sys.executable, "-m", "pytest", "-o", "addopts=", "-q", "-rs", "--tb=short",
-               f"--junitxml={report}", *(f"{TEST_FILE.as_posix()}::{name}" for name in names)]
+    collector = OutcomeCollector()
+    arguments = [
+        "-o", "addopts=", "-q", "-rs", "--tb=no",
+        *(f"{(ROOT / TEST_FILE).as_posix()}::{name}" for name in names),
+    ]
+    output = io.StringIO()
+    previous_directory = Path.cwd()
     try:
-        result = subprocess.run(command, cwd=ROOT, env=dict(env), capture_output=True, text=True, check=False)
-    except OSError as exc:
+        os.chdir(ROOT)
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            exit_code = pytest.main(arguments, plugins=[collector])
+    except Exception as exc:
         print(f"{label}: pytest could not start ({type(exc).__name__}).")
         return False
-    if not report.is_file():
-        print(f"{label}: no JUnit report; pytest exit={result.returncode}.")
-        return False
-    try:
-        parsed = parse_junit(report.read_text(encoding="utf-8"))
-    except (OSError, AcceptanceError):
-        print(f"{label}: invalid JUnit report.")
-        return False
-    by_name: dict[str, list[Outcome]] = {}
-    for item in parsed:
-        by_name.setdefault(item.name, []).append(item)
-    ok = result.returncode == 0
+    finally:
+        os.chdir(previous_directory)
+
+    by_name = collector.outcomes
+    ok = int(exit_code) == 0
     for name in names:
-        matches = by_name.get(name, [])
-        if len(matches) != 1:
-            print(f"[NOT EXECUTED] {name}: expected one result, found {len(matches)}.")
+        item = by_name.get(name)
+        if item is None:
+            print(f"[NOT EXECUTED] {name}: pytest did not report this selected test.")
             ok = False
-        elif matches[0].status == "PASS":
+        elif item.status == "PASS":
             print(f"[PASS] {name}")
         else:
-            item = matches[0]
             print(f"[{item.status}] {name}: {sanitize(item.reason, env)}")
             ok = False
     for extra in sorted(set(by_name) - set(names)):

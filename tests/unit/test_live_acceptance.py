@@ -8,7 +8,7 @@ import pytest
 
 from finance_platform.staging.acceptance import (
     AcceptanceError, CORE_READ_ONLY, MUTATION, MUTATING_TESTS, build_mutating_user_targets,
-    parse_junit, build_read_only_test_plan, sanitize, validate_environment,
+    OutcomeCollector, build_read_only_test_plan, sanitize, validate_environment,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -86,11 +86,27 @@ def test_configured_optional_read_only_evidence_is_selected() -> None:
     assert "test_submitted_voucher_and_nonempty_gl_set_are_complete_and_company_attributed" in selected
 
 
-def test_junit_skips_keep_the_exact_skip_reason() -> None:
-    xml = '<testsuites><testsuite><testcase name="ok"/><testcase name="skip"><skipped message="no rows"/></testcase><testcase name="bad"><failure message="wrong"/></testcase></testsuite></testsuites>'
-    results = parse_junit(xml)
-    assert [(item.name, item.status) for item in results] == [("ok", "PASS"), ("skip", "SKIP"), ("bad", "FAIL")]
-    assert results[1].reason == "no rows"
+def test_pytest_result_collector_keeps_exact_skip_and_failure_reasons() -> None:
+    from types import SimpleNamespace
+
+    collector = OutcomeCollector()
+    collector.pytest_runtest_logreport(SimpleNamespace(
+        nodeid="tests/integration/test_frappe_site_contract.py::read_check",
+        when="call", passed=True, skipped=False, failed=False, longrepr=None,
+    ))
+    collector.pytest_runtest_logreport(SimpleNamespace(
+        nodeid="tests/integration/test_frappe_site_contract.py::missing_rows",
+        when="setup", passed=False, skipped=True, failed=False,
+        longrepr=("tests/integration/test_frappe_site_contract.py", 99, "Skipped: no non-Company rows"),
+    ))
+    collector.pytest_runtest_logreport(SimpleNamespace(
+        nodeid="tests/integration/test_frappe_site_contract.py::bad_runtime",
+        when="call", passed=False, skipped=False, failed=True, longrepr="wrong session isolation",
+    ))
+    assert [(item.name, item.status) for item in collector.outcomes.values()] == [
+        ("read_check", "PASS"), ("missing_rows", "SKIP"), ("bad_runtime", "FAIL")
+    ]
+    assert collector.outcomes["missing_rows"].reason.startswith("Skipped: no non-Company rows")
 
 
 def test_failure_details_are_redacted() -> None:
