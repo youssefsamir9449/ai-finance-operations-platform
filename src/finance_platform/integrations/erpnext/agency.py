@@ -17,10 +17,10 @@ Three boundaries are enforced here rather than documented and hoped for:
   document, checks its Company, refuses a reassignment and applies an allowlisted change. A Site that
   does not have that method refuses the update: the constraint is reported, not papered over.
 * **Completeness.** A list page is not evidence of a complete set. Every completeness-required
-  pre-read and operation-key reconciliation uses one named Site-side POST operation, which reads all
-  pages in one verified MariaDB Repeatable Read transaction or refuses. There is no client-side
-  count/page fallback. Ordinary pagination remains a separate method (`list_page`) that claims
-  nothing about the rest of the set.
+  pre-read and operation-key reconciliation uses one named Site-side POST operation, which calls
+  permission-aware `frappe.get_list()` once with a fixed 501-row limit and refuses overflow. There is
+  no client-side count/page fallback. Ordinary pagination remains a separate method (`list_page`)
+  that claims nothing about the rest of the set.
 * **Authorization.** Every method authorizes its platform operation (`agency_erpnext.read_document`
   or `agency_erpnext.create_draft`) against an `AgencyAuthorizer` before it builds a request. The
   adapter is constructed with the agency's own Site, Company and internal actor, and binds that
