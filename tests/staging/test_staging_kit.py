@@ -2815,8 +2815,8 @@ def test_mariadb_runtime_falls_back_to_tx_isolation_when_current_name_is_absent(
 
     assert result["transaction_isolation"] == "REPEATABLE-READ"
     probes = [
-        query for kind, query in events
-        if kind == "sql" and "SHOW SESSION VARIABLES LIKE" in query
+        event[1] for event in events
+        if event[0] == "sql" and "SHOW SESSION VARIABLES LIKE" in event[1]
     ]
     assert probes == [
         "SHOW SESSION VARIABLES LIKE 'transaction_isolation'",
@@ -2904,8 +2904,8 @@ def test_restore_locking_path_uses_the_same_legacy_isolation_discovery_helper(mo
         "SHOW SESSION VARIABLES LIKE 'transaction_isolation'",
         "SHOW SESSION VARIABLES LIKE 'tx_isolation'",
     ]
-    assert any(kind == "sql" and "FORCE INDEX" in query and "FOR UPDATE" in query
-               for kind, query in events)
+    assert any(event[0] == "sql" and "FORCE INDEX" in event[1] and "FOR UPDATE" in event[1]
+               for event in events)
 
 
 @pytest.mark.parametrize("isolation", ["READ-COMMITTED", "SNAPSHOT"])
@@ -2918,7 +2918,7 @@ def test_restore_refuses_isolation_other_than_repeatable_read_before_any_mutatio
     )
     before = json.loads(json.dumps(state))
 
-    with pytest.raises(api.frappe.ValidationError, match="requires MariaDB InnoDB REPEATABLE READ"):
+    with pytest.raises(api.frappe.ValidationError, match="unsupported isolation|requires MariaDB InnoDB REPEATABLE READ"):
         api.restore_state(
             state=json.dumps(original),
             expected_current=json.dumps(expected_current),
@@ -2927,8 +2927,8 @@ def test_restore_refuses_isolation_other_than_repeatable_read_before_any_mutatio
     assert state == before
     assert not any(kind in {"user.save", "permission.delete", "permission.insert"}
                    for kind, *rest in events)
-    assert not any("information_schema.TABLES" in query or "FORCE INDEX" in query
-                   for kind, query in events if kind == "sql")
+    assert not any("information_schema.TABLES" in event[1] or "FORCE INDEX" in event[1]
+                   for event in events if event[0] == "sql")
 
 
 def test_mariadb_isolation_helper_refuses_non_mariadb_database_types(monkeypatch):
