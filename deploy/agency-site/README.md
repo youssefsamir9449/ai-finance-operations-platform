@@ -48,63 +48,87 @@ range. Upstream installs Yarn without a version. The Debian base image and the d
 are named without versions. `environment.lock.json` lists each of these under `unresolved` with its
 effect. Do not describe an installation as fully reproducible while those entries are there.
 
-## Create a reproducible Agency Bench
+## Provision the Agency Bench and Site
 
-Use a clean host/virtual machine with Python 3.14 and the database/cache prerequisites required by
-Frappe Bench. These commands prepare the app source and install the three apps on **one Agency Site**.
-They do not provision secrets or configure production credentials.
+The executable entry point is [provision.sh](provision.sh). It reads all application refs and
+commits from the two lock files; it does not vendor, fork, or add CRM as a submodule. Run it on a
+dedicated Linux host with the exact locked prerequisites already installed. It does not install
+OS packages, Docker, Python, Bench, Node, Yarn, MariaDB or Redis for you.
 
-```bash
-bench init --python python3.14 --frappe-branch version-16 agency-bench
-git -C agency-bench/apps/frappe checkout --detach 314dec450f578db4f4cd1987b152563648b32010
-cd agency-bench
-bench get-app --branch version-16 https://github.com/frappe/erpnext.git
-git -C apps/erpnext checkout --detach 316a03a7b660b672b40f23c75c920128a924669e
-bench get-app --branch v16.8.0 https://github.com/frappe/crm.git
-git -C apps/crm checkout --detach b625726a5a02a1610c8e4d79ddc907a5a7220638
-bench setup requirements
-bench build
-bench new-site agency.example.test
-bench --site agency.example.test install-app erpnext
-bench --site agency.example.test install-app crm
-bench --site agency.example.test migrate
-```
+The script checks CPython 3.14.11, Bench 5.31.1, Node 24.24.0, Yarn 1.22.22, the MariaDB client and
+server (11.8.10, `utf8mb4`, `utf8mb4_unicode_ci`, and
+`innodb_snapshot_isolation=OFF`), and the Redis server binary (8.6.10). The Bench is created
+outside this repository, so upstream source never enters the platform tree.
 
-CRM and ERPNext are installed on the same Agency Site because CRM 16.8.0 includes ERPNext hooks
-and DocType events. Do not split them across Sites.
+Provide secrets through the environment or the deployment secret manager. Do not put them in
+`.env`, shell history, command output, or committed files. The Bench CLI receives the database
+root and Administrator passwords as command arguments during first-time Site creation, so run it
+only on a trusted host with process inspection restricted.
 
-Verify the sources with `git -C apps/{frappe,erpnext,crm} rev-parse HEAD`; each must match the
-40-character SHA in the lock. Do not deploy from moving refs alone.
-
-Verify the environment against [environment.lock.json](environment.lock.json) before installing
-anything on top of it:
+Example first-time invocation:
 
 ```bash
-python3 --version                 # CPython 3.14.11
-bench --version                   # 5.31.1
-mariadb --version                 # 11.8.10
-redis-server --version            # 8.6.10
-node --version                    # v24.24.0
-yarn --version                    # 1.22.22
-docker inspect --format '{{index .RepoDigests 0}}' mariadb:11.8.10   # ...@sha256:f9c8e149…fc24
-docker inspect --format '{{index .RepoDigests 0}}' redis:8.6.10-alpine  # ...@sha256:5624857f…6ab22
+export AGENCY_BENCH_PATH=/srv/frappe/agency-bench
+export AGENCY_SITE=agency.example.test
+export FRAPPE_DB_ROOT_USERNAME=root
+export FRAPPE_DB_ROOT_PASSWORD='from-your-secret-manager'
+export FRAPPE_ADMIN_PASSWORD='from-your-secret-manager'
+
+bash deploy/agency-site/provision.sh
 ```
 
-Verify the JavaScript dependency locks are the ones the pins carry, and that they are actually
-enforced:
+The script initializes a new Bench only when the target path does not exist, checks out all three
+exact locked commits, runs the frozen JavaScript lock installs and Bench dependency/build steps,
+creates the Agency Site, installs ERPNext and CRM on that one Site, and migrates it. It never runs
+these operations against an existing Site. Existing Bench checkouts with mismatched commits are
+refused; existing Sites are only inspected unless an explicit settings update is requested.
+
+### ERPNext Company and CRM settings
+
+A new ERPNext Site does not have a Company until its setup wizard is completed. The script does not
+invent a Company name or create business master data. After the first provisioning pass, start the
+Bench, complete ERPNext's setup wizard, and then apply the approved CRM integration settings:
 
 ```bash
-for app in frappe erpnext crm; do
-  git -C agency-bench/apps/$app rev-parse HEAD
-  head -3 agency-bench/apps/$app/yarn.lock    # must say: yarn lockfile v1
-done
-bench setup requirements                      # installs each app's pyproject dependencies with uv
+export AGENCY_ERPNext_COMPANY='the-exact-existing-company-name'
+export AGENCY_APPLY_CRM_SETTINGS=1
+bash deploy/agency-site/provision.sh
 ```
 
-`yarn install --frozen-lockfile` fails on a lockfile that does not match `package.json`, which is the
-point: a drifted JavaScript lock is visible instead of silently resolved. Python dependencies have
-no such lock upstream, which is why the lock records them as unresolved rather than pretending
-otherwise.
+This saves the upstream singleton `ERPNext CRM Settings` through Frappe's normal document lifecycle
+and verifies the selected Company exists first. It sets `enabled=1`,
+`create_customer_on_status_change=0`, and `is_erpnext_in_different_site=0`. It does not modify
+CRM hooks or implement Customer Lifecycle logic. On an existing Site, the settings write requires
+the explicit `AGENCY_APPLY_CRM_SETTINGS=1` opt-in. No database is dropped, overwritten, or
+recreated.
+
+### Real Site validation
+
+Start the Bench web server, then run [validate.sh](validate.sh) with the Site URL and Company:
+
+```bash
+export AGENCY_ERPNext_COMPANY='the-exact-existing-company-name'
+export AGENCY_BASE_URL=http://127.0.0.1:8000
+bash deploy/agency-site/validate.sh
+```
+
+The validator checks the actual app Git SHAs, Bench-installed app list, required CRM DocTypes,
+Python imports, CRM Deal event registration, the `/crm` route rule, the exact approved
+`ERPNext CRM Settings` values, and an HTTP response from the running CRM route. It is read-only.
+It does not create CRM records or mutate customer data.
+
+### What this does not lock
+
+The environment is intentionally reported as `partially_locked`, not fully reproducible. Frappe,
+ERPNext and CRM do not ship a Python dependency lock; Bench resolves declared ranges with a
+floating `uv~=0.13.5`. The upstream container recipe does not pin Yarn, the Debian base image has
+no digest here, and system package versions float with the distribution repositories. The script
+uses the versions recorded in `environment.lock.json` and enforces the JavaScript lockfiles, but
+these remaining gaps prevent a claim of bit-for-bit reproducibility.
+
+No live Bench or Site is provisioned by CI. The structural tests only check the lock-driven
+provisioning and validation contracts. Run the commands above on a disposable Agency host and
+retain the command output before declaring the real-Site acceptance gate complete.
 
 ## Customer Sites stay independent
 
