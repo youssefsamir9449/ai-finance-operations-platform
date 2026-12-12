@@ -45,8 +45,6 @@ def _session_user():
 
 def _configured_names(key):
     configured = frappe.conf.get(key) or ()
-    if isinstance(configured, str):
-        configured = [part.strip() for part in configured.split(",") if part.strip()]
     if not isinstance(configured, (list, tuple, set, frozenset)):
         _refuse(f"{key} must be a Site-side list of usernames")
     if not all(isinstance(value, str) and value.strip() for value in configured):
@@ -354,10 +352,11 @@ def restore_state(state=None):
         _refuse("the rollback targets must exactly match the Site-side integration-account allowlist")
 
     validated = {}
+    permission_names = set()
     for user, snapshot in parsed.items():
         target = _require_integration_target(user)
-        if not isinstance(snapshot, dict):
-            _refuse(f"the snapshot for {target} must be an object")
+        if not isinstance(snapshot, dict) or set(snapshot) != {"roles", "company_permissions"}:
+            _refuse(f"the snapshot for {target} must contain exactly roles and company_permissions")
         roles = snapshot.get("roles")
         permissions = snapshot.get("company_permissions")
         if (
@@ -367,6 +366,9 @@ def restore_state(state=None):
             or set(roles) - ASSIGNABLE_ROLES
         ):
             _refuse(f"the snapshot roles for {target} are incomplete, duplicated or invalid")
+        for role in roles:
+            if not frappe.db.exists("Role", role):
+                _refuse(f"the snapshot for {target} references missing Role {role}")
         if not isinstance(permissions, list):
             _refuse(f"the snapshot for {target} lacks complete Company permission rows")
         permission_names = set()
@@ -379,7 +381,14 @@ def restore_state(state=None):
                 _refuse(f"the snapshot for {target} contains a permission without identity")
             if row["name"] in permission_names:
                 _refuse(f"the snapshot for {target} contains duplicate permission identities")
+            if row["name"] in permission_names:
+                _refuse("the rollback snapshot contains duplicate permission names across users")
             permission_names.add(row["name"])
+            if not frappe.db.exists("Company", row["for_value"]):
+                _refuse(
+                    f"the snapshot for {target} references missing Company {row['for_value']}; "
+                    "no rollback changes were applied"
+                )
             for field in ("apply_to_all_doctypes", "is_default", "hide_descendants"):
                 value = row.get(field)
                 if isinstance(value, bool):
