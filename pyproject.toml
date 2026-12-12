@@ -32,4 +32,7 @@ addopts = "-q"
 markers = [
     "temporal: requires a Temporal test server; skipped unless FINPLAT_TEMPORAL_TEST_SERVER=1",
     "live: requires live external systems; never enabled in CI",
+    "live_readonly: authenticated live Frappe checks that must not call mutating endpoints",
+    "live_mutating: explicitly authorized tests that change a disposable live Site and restore it",
+    "live_authorization_probe: negative authorization probes using write endpoints",
 ]

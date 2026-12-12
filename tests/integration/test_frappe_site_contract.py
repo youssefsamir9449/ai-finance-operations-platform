@@ -39,9 +39,42 @@ from finance_platform.domain.precision import (
 from finance_platform.domain.gl import GL_ENTRY_FIELDS
 from finance_platform.staging import deploy as deploy_module
 from finance_platform.staging.config import extension_api_method
+from finance_platform.staging.acceptance import build_mutating_user_targets
 from finance_platform.staging.site import HttpSiteOperator, SiteFacts, SiteUnavailable, parse_versions
 
 pytestmark = pytest.mark.live
+
+
+def _record_live_acceptance_evidence(key: str, payload: dict, *, append: bool = False) -> None:
+    """Persist only fixed, deliberately constructed, non-secret acceptance facts."""
+    path = os.environ.get("FINPLAT_LIVE_ACCEPTANCE_EVIDENCE_PATH")
+    if not path:
+        return
+    temporary_path = f"{path}.tmp"
+    try:
+        if os.path.isfile(path):
+            with open(path, encoding="utf-8") as handle:
+                evidence = json.load(handle)
+        else:
+            evidence = {}
+        if not isinstance(evidence, dict):
+            raise ValueError("evidence root is not an object")
+        if append:
+            entries = evidence.setdefault(key, [])
+            if not isinstance(entries, list):
+                raise ValueError("evidence history is malformed")
+            entries.append(payload)
+        else:
+            evidence[key] = payload
+        with open(temporary_path, "w", encoding="utf-8") as handle:
+            json.dump(evidence, handle, sort_keys=True)
+        os.replace(temporary_path, path)
+    except Exception as exc:
+        raise SiteUnavailable("safe live acceptance evidence could not be recorded") from exc
+
+
+def _mutating_users_json() -> str:
+    return json.dumps(build_mutating_user_targets(INTEGRATION_USERS), sort_keys=True)
 
 SITE_URL = os.environ.get("FINPLAT_FRAPPE_SITE_URL", "")
 API_KEY = os.environ.get("FINPLAT_FRAPPE_API_KEY", "")
@@ -177,6 +210,7 @@ def _restore_original_from_known_test_states(
         )
 
     if current == original_state:
+        _record_live_acceptance_evidence("cleanup", {"outcome": "original-state-noop", "non_company_baseline_verified": True}, append=True)
         return
 
     if not any(current == allowed for allowed in allowed_states):
@@ -236,6 +270,7 @@ def _restore_original_from_known_test_states(
             "cleanup could not confirm both the original Company state and original "
             "non-Company User Permission records; manual reconciliation is required"
         )
+    _record_live_acceptance_evidence("cleanup", {"outcome": "restored-and-independently-verified", "non_company_baseline_verified": True}, append=True)
 
 
 def _validate_live_baseline(site: HttpSiteOperator, users_json: str) -> dict:
@@ -429,6 +464,7 @@ def _record_confirmed_restore_state(
 
 
 @needs_site
+@pytest.mark.live_readonly
 def test_the_site_is_frappe_15_and_reports_the_installed_extension(site: HttpSiteOperator) -> None:
     facts = site.probe()
     assert isinstance(facts, SiteFacts)
@@ -436,10 +472,12 @@ def test_the_site_is_frappe_15_and_reports_the_installed_extension(site: HttpSit
     assert facts.version_of(EXTENSION) == EXTENSION_VERSION, facts.app_versions
     answer = site.call(extension_api_method(EXTENSION, "version"), params={})
     assert answer == {"app": EXTENSION, "version": EXTENSION_VERSION}
+    _record_live_acceptance_evidence("site_identity", {"frappe_version": facts.frappe_version, "extension_version": facts.version_of(EXTENSION)})
 
 
 @needs_site
 @needs_company
+@pytest.mark.live_readonly
 def test_company_uses_the_typed_count_and_read_contract(site: HttpSiteOperator) -> None:
     filters = [["name", "=", COMPANY]]
     total = site.count("Company", filters=filters)
@@ -453,10 +491,12 @@ def test_company_uses_the_typed_count_and_read_contract(site: HttpSiteOperator) 
         order_by="name asc",
     )
     assert rows == [{"name": COMPANY}]
+    _record_live_acceptance_evidence("company_read", {"matching_records": total})
 
 
 @needs_site
 @needs_precision
+@pytest.mark.live_readonly
 def test_both_gl_amount_fields_match_the_documented_precision_contract(site: HttpSiteOperator) -> None:
     answers = {}
     for field_name in ("debit", "credit"):
@@ -475,10 +515,12 @@ def test_both_gl_amount_fields_match_the_documented_precision_contract(site: Htt
     resolved = resolve_gl_entry_precision(debit, credit)
     assert answers["debit"]["effective_precision"] == resolved.decimals
     assert answers["credit"]["effective_precision"] == resolved.decimals
+    _record_live_acceptance_evidence("gl_precision", {"debit_precision": answers["debit"]["effective_precision"], "credit_precision": answers["credit"]["effective_precision"]})
 
 
 @needs_site
 @needs_voucher
+@pytest.mark.live_readonly
 def test_submitted_voucher_and_nonempty_gl_set_are_complete_and_company_attributed(
     site: HttpSiteOperator,
 ) -> None:
@@ -537,10 +579,12 @@ def test_submitted_voucher_and_nonempty_gl_set_are_complete_and_company_attribut
         and row["voucher_no"] == VOUCHER
         for row in rows
     )
+    _record_live_acceptance_evidence("voucher_gl", {"submitted": True, "gl_entry_count": len(rows), "count_stable": initial == final, "company_attributed": True})
 
 
 @needs_site
 @needs_integration_users
+@pytest.mark.live_readonly
 def test_installed_extension_exposes_exact_authorized_user_state(site: HttpSiteOperator) -> None:
     names = {entry["user"] for entry in INTEGRATION_USERS}
     assert len(names) == len(INTEGRATION_USERS)
@@ -600,19 +644,22 @@ def test_installed_extension_exposes_exact_authorized_user_state(site: HttpSiteO
         assert isolation_row["actual"] == rows
         assert state[user]["roles"] == sorted(entry["roles"])
         assert state[user]["company_permissions"] == rows
+    _record_live_acceptance_evidence("integration_user_state", {"integration_user_count": len(names), "role_count": sum(len(state[user]["roles"]) for user in names), "company_permission_count": sum(len(permissions[user]) for user in names)})
 
 
 @needs_site
 @needs_integration_users
 @needs_live_mutation
+@pytest.mark.live_mutating
 def test_real_apply_and_restore_round_trip_complete_frappe_permission_state(
     site: HttpSiteOperator,
 ) -> None:
     """Opt-in CAS test: successful restore and drift refusal on the allowlisted disposable Site."""
-    users_json = json.dumps(INTEGRATION_USERS)
-    original = _validate_live_baseline(site, users_json)
+    original_users_json = json.dumps(INTEGRATION_USERS)
+    original = _validate_live_baseline(site, original_users_json)
+    users_json = _mutating_users_json()
     expected_names = {entry["user"] for entry in INTEGRATION_USERS}
-    non_company_original = _non_company_rows(site, users_json, expected_names)
+    non_company_original = _non_company_rows(site, original_users_json, expected_names)
     known_test_states = [copy.deepcopy(original)]
 
     mutation_started = False
@@ -626,19 +673,7 @@ def test_real_apply_and_restore_round_trip_complete_frappe_permission_state(
             site, users_json, applied, expected_names,
             non_company_original, known_test_states,
         )
-        if expected_current == original:
-            no_op = site.call(
-                extension_api_method(EXTENSION, "restore_state"),
-                params={
-                    "state": json.dumps(original, sort_keys=True),
-                    "expected_current": json.dumps(expected_current, sort_keys=True),
-                },
-            )
-            _record_confirmed_restore_state(
-                site, users_json, no_op, original, expected_names,
-                non_company_original, known_test_states,
-            )
-            return
+        assert expected_current != original, "temporary role target must create a real Site state transition"
 
         isolation = site.call(
             extension_api_method(EXTENSION, "isolation"),
@@ -670,13 +705,15 @@ def test_real_apply_and_restore_round_trip_complete_frappe_permission_state(
         )
         assert after_conflict == expected_current
         assert _non_company_rows(site, users_json, expected_names) == non_company_original
+        _record_live_acceptance_evidence("apply_restore", {"state_transition": expected_current != original, "stale_cas_conflict_http_status": 409})
     finally:
         if mutation_started:
             _restore_original_from_known_test_states(
-                site, users_json, original, known_test_states, non_company_original
+                site, original_users_json, original, known_test_states, non_company_original
             )
 
 @needs_site
+@pytest.mark.live_readonly
 def test_live_mariadb_runtime_reports_the_facts_used_by_restore_state(
     site: HttpSiteOperator,
 ) -> None:
@@ -700,10 +737,12 @@ def test_live_mariadb_runtime_reports_the_facts_used_by_restore_state(
     assert isinstance(index.get("columns"), list) and index["columns"]
     assert index["columns"][0] == "user"
     assert all(isinstance(column, str) and column for column in index["columns"])
+    _record_live_acceptance_evidence("mariadb_runtime", {"server_version": runtime["server_version"], "transaction_isolation": runtime["transaction_isolation"], "table_engines": runtime["table_engines"], "user_permission_index": {"index_name": index["index_name"], "index_type": index["index_type"], "columns": index["columns"]}})
 
 
 @needs_site
 @needs_integration_users
+@pytest.mark.live_readonly
 def test_live_non_company_user_permissions_are_readable_for_the_exact_allowlist(
     site: HttpSiteOperator,
 ) -> None:
@@ -722,18 +761,21 @@ def test_live_non_company_user_permissions_are_readable_for_the_exact_allowlist(
             "exist for the configured integration accounts"
         )
     assert total_rows > 0
+    _record_live_acceptance_evidence("non_company_permissions", {"row_count": total_rows})
 
 
 @needs_site
 @needs_integration_users
 @needs_live_mutation
+@pytest.mark.live_mutating
 def test_live_apply_and_restore_preserves_non_company_user_permissions(
     site: HttpSiteOperator,
 ) -> None:
-    users_json = json.dumps(INTEGRATION_USERS)
+    original_users_json = json.dumps(INTEGRATION_USERS)
     expected_names = {entry["user"] for entry in INTEGRATION_USERS}
-    original = _validate_live_baseline(site, users_json)
-    non_company_original = _non_company_rows(site, users_json, expected_names)
+    original = _validate_live_baseline(site, original_users_json)
+    users_json = _mutating_users_json()
+    non_company_original = _non_company_rows(site, original_users_json, expected_names)
     total_rows = sum(len(rows) for rows in non_company_original.values())
     if total_rows == 0:
         pytest.skip(
@@ -766,22 +808,25 @@ def test_live_apply_and_restore_preserves_non_company_user_permissions(
             non_company_original, known_test_states,
         )
         assert final == original
+        _record_live_acceptance_evidence("non_company_preservation", {"state_transition": current != original, "restoration_verified": final == original, "preserved": _non_company_rows(site, users_json, expected_names) == non_company_original})
     finally:
         if mutation_started:
             _restore_original_from_known_test_states(
-                site, users_json, original, known_test_states, non_company_original
+                site, original_users_json, original, known_test_states, non_company_original
             )
 
 @needs_site
 @needs_integration_users
 @needs_live_mutation
+@pytest.mark.live_mutating
 def test_live_mariadb_concurrent_restore_requests_are_compare_and_swap_serialized(
     site: HttpSiteOperator,
 ) -> None:
-    users_json = json.dumps(INTEGRATION_USERS)
+    original_users_json = json.dumps(INTEGRATION_USERS)
     expected_names = {entry["user"] for entry in INTEGRATION_USERS}
-    original = _validate_live_baseline(site, users_json)
-    non_company_original = _non_company_rows(site, users_json, expected_names)
+    original = _validate_live_baseline(site, original_users_json)
+    users_json = _mutating_users_json()
+    non_company_original = _non_company_rows(site, original_users_json, expected_names)
     if sum(len(rows) for rows in non_company_original.values()) == 0:
         pytest.skip(
             "concurrent CAS test skipped: at least one real non-Company User Permission row "
@@ -893,22 +938,28 @@ def test_live_mariadb_concurrent_restore_requests_are_compare_and_swap_serialize
             non_company_original, known_test_states,
         )
         assert final == winning_targets[0]
+        winner_index = next(index for index, (status, _) in enumerate(outcomes) if status == "success")
+        loser_index = next(index for index, (status, _) in enumerate(outcomes) if status == "refused")
+        labels = ("target_a", "target_b")
+        _record_live_acceptance_evidence("concurrent_restore", {"winner": labels[winner_index], "loser": labels[loser_index], "loser_http_status": 409, "winner_readback_verified": final == winning_targets[0]})
     finally:
         if mutation_started:
             _restore_original_from_known_test_states(
-                site, users_json, original, known_test_states, non_company_original
+                site, original_users_json, original, known_test_states, non_company_original
             )
 
 @needs_site
 @needs_integration_users
 @needs_live_mutation
+@pytest.mark.live_mutating
 def test_live_client_rollback_uses_confirmed_journal_state_and_reads_back_site(
     site: HttpSiteOperator, tmp_path,
 ) -> None:
-    users_json = json.dumps(INTEGRATION_USERS)
+    original_users_json = json.dumps(INTEGRATION_USERS)
     expected_names = {entry["user"] for entry in INTEGRATION_USERS}
-    original = _validate_live_baseline(site, users_json)
-    non_company_original = _non_company_rows(site, users_json, expected_names)
+    original = _validate_live_baseline(site, original_users_json)
+    users_json = _mutating_users_json()
+    non_company_original = _non_company_rows(site, original_users_json, expected_names)
     known_test_states = [copy.deepcopy(original)]
     mutation_started = False
     journal_path = tmp_path / "confirmed-deployment-journal.json"
@@ -1027,6 +1078,7 @@ def test_live_client_rollback_uses_confirmed_journal_state_and_reads_back_site(
         )
         assert after_client_rollback == original
         assert _non_company_rows(site, users_json, expected_names) == non_company_original
+        _record_live_acceptance_evidence("client_rollback", {"confirmed_journal_restored": after_client_rollback == original, "stale_journal_refused": after_stale == post_apply, "unconfirmed_journals_refused": True, "independent_readback_verified": after_client_rollback == original})
         assert journal_path.is_file()
         assert deploy_module.load_journal(journal_path).to_json() == journal.to_json()
 
@@ -1052,12 +1104,13 @@ def test_live_client_rollback_uses_confirmed_journal_state_and_reads_back_site(
     finally:
         if mutation_started:
             _restore_original_from_known_test_states(
-                site, users_json, original, known_test_states, non_company_original
+                site, original_users_json, original, known_test_states, non_company_original
             )
 
 @needs_site
 @needs_integration_users
 @needs_unregistered
+@pytest.mark.live_authorization_probe
 def test_authorized_deployment_principal_cannot_target_an_unregistered_user(
     site: HttpSiteOperator,
 ) -> None:
@@ -1096,6 +1149,7 @@ def test_authorized_deployment_principal_cannot_target_an_unregistered_user(
 @needs_site
 @needs_integration_users
 @needs_unauthorized_principal
+@pytest.mark.live_authorization_probe
 def test_an_ordinary_authenticated_user_cannot_call_deployment_readbacks() -> None:
     unauthorized = HttpSiteOperator(
         SITE_URL,

@@ -361,3 +361,154 @@ than treating an empty set as demonstrated preservation. Skipped tests are not r
 - A real configured Company, submitted voucher and non-empty GL set for C12.
 - A durable authoritative approval store and an atomic posting claim that C10/C11 can inspect. These
   remain outside this PR; C10 and C11 stay `BLOCKED`.
+
+
+## Manual Live Frappe 15 / MariaDB Acceptance
+
+The dedicated workflow is .github/workflows/staging-live-acceptance.yml. Its only trigger is
+workflow_dispatch; it is not attached to push or pull_request, and the existing offline CI
+workflow is unchanged. The workflow checks out the selected ref, verifies it equals github.sha,
+and prints the full ref and commit. Live runs are serialized and are not cancelled mid-test.
+
+### GitHub Environment and secret names
+
+Create the GitHub Actions Environment named staging-live-acceptance. Configure these
+Environment secrets there:
+
+| Environment secret | Required | Purpose |
+| --- | --- | --- |
+| FINPLAT_FRAPPE_SITE_URL | Yes | HTTPS root URL of the dedicated Site. |
+| FINPLAT_FRAPPE_API_KEY | Yes | API key of the dedicated deployment principal. |
+| FINPLAT_FRAPPE_API_SECRET | Yes | API secret of that same principal. |
+| FINPLAT_STAGING_USERS | Yes | JSON list of exact target users, each with user, roles and companies. |
+| FINPLAT_FRAPPE_COMPANY | Optional | Company evidence and precision context. |
+| FINPLAT_FRAPPE_CURRENCY | Optional | Currency for the GL precision check. |
+| FINPLAT_FRAPPE_VOUCHER | Optional | Existing submitted voucher for complete GL evidence. |
+| FINPLAT_FRAPPE_VOUCHER_TYPE | Optional | Voucher DocType; defaults to Sales Invoice. |
+
+The extension version is pinned to 0.3.0, not a dispatch override. Never put credentials in
+FINPLAT_STAGING_USERS. The API credentials must authenticate an enabled Desk/System User in
+the Site-side finance_platform_staging_deployment_users list. FINPLAT_STAGING_USERS must
+exactly match finance_platform_staging_integration_users on the Site; the two lists must be
+disjoint. Enable Environment protection and required reviewers where available. Keep these
+secret names scoped to this Environment; do not configure duplicate names at repository or
+organization scope. Missing secrets fail by variable name only; values are never printed,
+serialized, included in evidence, or uploaded.
+
+### Manual dispatch
+
+1. Open Actions, select staging-live-acceptance, and choose Run workflow.
+2. Select the exact branch/ref.
+3. Select read-only or mutating.
+4. For read-only, leave both confirmations as NOT_CONFIRMED.
+5. For mutating, explicitly select CONFIRM_MUTATING_TESTS and CONFIRM_DISPOSABLE_SITE.
+6. Review the checked-out full SHA, test statuses, skip reasons, evidence and cleanup outcomes.
+
+The guard job runs before jobs with Environment secrets. It rejects absent/mismatched dispatch
+confirmations. The read_only job does not define either mutation authorization variable. The
+two existing negative-authorization probes call apply_permissions and/or restore_state, so
+they are excluded from the strictly read-only suite and reported NOT RUN.
+
+### Read-only evidence
+
+These existing tests are mandatory and every skip is a failed acceptance result:
+
+- test_the_site_is_frappe_15_and_reports_the_installed_extension: Frappe major 15 and installed
+  extension 0.3.0.
+- test_installed_extension_exposes_exact_authorized_user_state: exact integration-user
+  allowlist, role sets, full Company User Permission rows and isolation result.
+- test_live_mariadb_runtime_reports_the_facts_used_by_restore_state: MariaDB server version,
+  active session isolation, InnoDB engines for tabUser, tabHas Role and tabUser Permission,
+  and the selected BTREE index whose first column is user.
+- test_live_non_company_user_permissions_are_readable_for_the_exact_allowlist: complete
+  unrelated User Permission rows for those same integration users. An empty result is a skip,
+  not evidence of preservation.
+
+Company, GL precision and submitted voucher/GL Entry checks are selected when corresponding
+Environment secrets exist. Missing optional configuration is reported NOT RUN and is not
+treated as evidence or gate verification. When configured, skip/failure fails that check.
+Voucher evidence requires a submitted voucher and a non-empty, complete, stable GL set
+attributed to the exact Company and voucher.
+
+### Mutating acceptance and disposable-Site prerequisites
+
+The mutating job requires both affirmative dispatch confirmations and a successful read-only
+preflight. The mutating runner repeats the read-only checks immediately before mutation.
+Its read-only pytest process removes both mutation environment variables. Only the separate
+mutating pytest process receives:
+
+    FINPLAT_STAGING_ALLOW_MUTATING_LIVE_TESTS=1
+    FINPLAT_STAGING_DISPOSABLE_SITE_CONFIRMED=1
+
+Both variables remain mandatory. Neither is bypassed, defaulted or inferred from hostname or
+authentication. The Site must be isolated and disposable, have extension 0.3.0 installed,
+maintain separate deployment-principal and integration-user allowlists, and use dedicated
+integration accounts safe for temporary role changes.
+
+The runner requires at least two integration users and two distinct roles already assigned
+within that exact allowlist. It creates a temporary role target using only those existing
+allowed roles; only the first two users' role lists change, while user identities and Company
+targets remain unchanged. This makes a real state transition for restore, concurrency and
+client rollback tests without inventing roles or expanding the allowlist. The four mutating
+tests must all execute. A skip for missing Non-Company rows, no state transition, insufficient
+race targets or unavailable data fails acceptance.
+
+The mutating tests are test_real_apply_and_restore_round_trip_complete_frappe_permission_state,
+test_live_apply_and_restore_preserves_non_company_user_permissions,
+test_live_mariadb_concurrent_restore_requests_are_compare_and_swap_serialized (exactly one
+winner and one HTTP 409 loser), and
+test_live_client_rollback_uses_confirmed_journal_state_and_reads_back_site.
+
+Existing known-test-state cleanup is unchanged. It restores only from the original state or a
+complete state observed and recorded by the test, verifies the separate Non-Company baseline,
+uses the exact observed CAS expected_current, and independently checks both state domains
+after restoration. Unknown role/Company drift, Non-Company drift, incomplete/failed reads,
+CAS conflict, or failed independent read-back refuses cleanup and requires manual
+reconciliation. No blind restoration or automatic retry is permitted.
+
+### Equivalent local commands
+
+Install the same existing development test setup as offline CI:
+
+    python -m pip install -e ".[dev]"
+
+Set the required variables from a protected local secret source. Do not put credentials in
+shell history, Git-tracked files or logs. Read-only acceptance:
+
+    python -m finance_platform.staging.acceptance --mode read-only
+
+Only after independently confirming isolation and disposability, set both opt-ins and run:
+
+    export FINPLAT_STAGING_ALLOW_MUTATING_LIVE_TESTS=1
+    export FINPLAT_STAGING_DISPOSABLE_SITE_CONFIRMED=1
+    python -m finance_platform.staging.acceptance --mode mutating
+
+The runner validates required Site URL/credentials, extension pin, exact integration-user
+schema and mutation confirmations without echoing values. It runs pytest with JUnit reporting
+and -rs. Every selected test must execute exactly once and pass; a skip, failure, missing
+result or missing evidence fails acceptance. Skip reasons are printed after redacting Site
+identifiers and credentials. JUnit and the safe evidence JSON are stored temporarily and
+deleted; no artifact is uploaded.
+
+### Evidence, failures and gates
+
+The evidence summary is tied to the exact checked-out SHA. It contains only Site/extension
+versions, user/role/permission counts, MariaDB version/isolation, table engines, chosen BTREE
+index metadata, configured Company/voucher/GL/precision facts, Non-Company row count, actual
+concurrent winner and HTTP 409 loser, client rollback facts, and cleanup outcomes.
+
+- PASS means selected tests executed and passed without skips; it does not mean optional
+  evidence was configured.
+- NOT RUN means optional evidence was not configured or a write-based negative probe was
+  deliberately excluded. It is not a pass.
+- SKIP for a selected test, FAIL, ERROR, missing JUnit test or missing evidence fails acceptance.
+- Cleanup refusal is not cleanup success. Stop automatic retries, retain the journal and Site
+  state, compare only against the captured original and recorded test outcomes, independently
+  inspect Non-Company rows, and reconcile manually with the Site owner. Never guess a new CAS
+  expected state.
+
+Gate semantics are unchanged: A18 remains BLOCKED until authenticated live evidence is
+accepted; C10/C11 remain BLOCKED; C12 remains BLOCKED until real submitted voucher and complete
+stable Company-attributed GL evidence exists; A12/A13/A19 remain IMPLEMENTED_NOT_VERIFIED.
+Workflow creation and read-only acceptance do not prove mutation, concurrency, durable
+approval-store or posting-claim behavior.
