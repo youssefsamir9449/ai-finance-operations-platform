@@ -189,6 +189,21 @@ def a18(config: StagingConfig, operator: SiteOperator) -> list[GateCheck]:
         ):
             raise SiteUnavailable(f"isolation for {user.name} returned malformed actual permission objects")
         expected_values = {company.name for company in config.companies}
+        for row in item["expected"]:
+            if (
+                row.get("user") != user.name
+                or row.get("allow") != "Company"
+                or row.get("apply_to_all_doctypes") not in (1, True)
+                or row.get("applicable_for") not in (None, "")
+                or row.get("is_default") not in (0, False)
+                or row.get("hide_descendants") not in (1, True)
+            ):
+                raise SiteUnavailable(
+                    f"isolation for {user.name} reported an expected permission with unsafe semantics"
+                )
+        for field in ("missing", "unexpected", "duplicates", "invalid"):
+            if not all(isinstance(value, str) for value in item[field]):
+                raise SiteUnavailable(f"isolation for {user.name} returned malformed {field} details")
         reported_expected = {str(row.get("for_value") or "") for row in item["expected"]}
         reported_actual = {str(row.get("for_value") or "") for row in item["actual"]}
         if reported_expected != expected_values or len(item["expected"]) != len(expected_values):
