@@ -93,7 +93,10 @@ class OutcomeCollector:
         reason = ""
         if status != "PASS":
             longrepr = getattr(report, "longrepr", None)
-            reason = str(longrepr).splitlines()[0] if longrepr is not None else "no reason supplied"
+            if status == "SKIP" and isinstance(longrepr, tuple) and len(longrepr) >= 3:
+                reason = str(longrepr[2])
+            else:
+                reason = str(longrepr).splitlines()[0] if longrepr is not None else "no reason supplied"
         self.outcomes[name] = Outcome(name, status, reason)
 
 
