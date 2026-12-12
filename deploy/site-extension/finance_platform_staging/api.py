@@ -358,12 +358,14 @@ def restore_state(state=None):
         permissions = snapshot.get("company_permissions")
         if (
             not isinstance(roles, list)
-            or not all(isinstance(role, str) for role in roles)
+            or not all(isinstance(role, str) and role.strip() for role in roles)
+            or len(roles) != len(set(roles))
             or set(roles) - ASSIGNABLE_ROLES
         ):
-            _refuse(f"the snapshot roles for {target} are incomplete or invalid")
+            _refuse(f"the snapshot roles for {target} are incomplete, duplicated or invalid")
         if not isinstance(permissions, list):
             _refuse(f"the snapshot for {target} lacks complete Company permission rows")
+        permission_names = set()
         for row in permissions:
             if not isinstance(row, dict) or any(
                 field not in row for field in PERMISSION_FIELDS
@@ -371,8 +373,19 @@ def restore_state(state=None):
                 _refuse(f"the snapshot for {target} contains an incomplete permission row")
             if row.get("user") != target or row.get("allow") != "Company":
                 _refuse(f"the snapshot for {target} contains a foreign permission row")
-            if not row.get("name") or not row.get("for_value"):
+            if not isinstance(row.get("name"), str) or not row["name"] or not row.get("for_value"):
                 _refuse(f"the snapshot for {target} contains a permission without identity")
+            if row["name"] in permission_names:
+                _refuse(f"the snapshot for {target} contains duplicate permission identities")
+            permission_names.add(row["name"])
+            for field in ("apply_to_all_doctypes", "is_default", "hide_descendants"):
+                value = row.get(field)
+                if isinstance(value, bool):
+                    continue
+                if value not in (0, 1):
+                    _refuse(f"the snapshot for {target} contains an invalid {field} flag")
+            if row.get("applicable_for") not in (None, "") and not isinstance(row.get("applicable_for"), str):
+                _refuse(f"the snapshot for {target} contains invalid DocType applicability")
         validated[target] = {"roles": roles, "company_permissions": permissions}
 
     restored = {}
