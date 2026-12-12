@@ -1126,6 +1126,9 @@ class ErpNextClient(FrappeClient):
                 f"ensure draft {doctype}",
                 "complete business-identity matching is enabled only for Purchase Invoice",
             )
+        # Preserve the existing authorization-first boundary: an ungranted caller is refused before
+        # inspecting whether this client has a usable Company binding.
+        self._authorize_typed_operation(doctype, "match")
         company = self._require_company(doctype, f"ensure draft {doctype}")
         if not isinstance(document, Mapping):
             raise ErpRequestRefused(f"ensure draft {doctype}", "the draft payload must be a document object")
