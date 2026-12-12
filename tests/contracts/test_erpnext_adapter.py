@@ -830,11 +830,12 @@ def test_complete_match_endpoint_is_bound_to_purchase_invoice_only_and_exact_par
     "read_back",
     [
         {"name": "PI-RECORDED", "doctype": "Sales Invoice", "company": "Acme Trading LLC", "docstatus": 0},
+        {"name": "PI-RECORDED", "company": "Acme Trading LLC", "docstatus": 0},
         {"name": "PI-RECORDED", "doctype": "Purchase Invoice", "docstatus": 0},
         {"name": "PI-RECORDED", "doctype": "Purchase Invoice", "company": "Acme Trading LLC", "docstatus": 1},
         {"name": "PI-RECORDED", "doctype": "Purchase Invoice", "company": "Acme Trading LLC", "docstatus": True},
     ],
-    ids=["wrong-doctype", "missing-company", "submitted", "boolean-status"],
+    ids=["wrong-doctype", "missing-doctype", "missing-company", "submitted", "boolean-status"],
 )
 def test_completed_idempotency_record_requires_fresh_identity_company_and_exact_draft_read(read_back):
     store = InMemoryIdempotencyStore()
