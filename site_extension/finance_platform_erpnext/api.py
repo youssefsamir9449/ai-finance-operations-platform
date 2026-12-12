@@ -20,6 +20,7 @@ ordering, no paging, no SQL, and no lifecycle field from the caller.
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Mapping
 
 import frappe
@@ -27,11 +28,17 @@ import frappe
 from finance_platform_erpnext import guard, identity
 
 #: The read-only contract, unchanged from the documented matching capability.
-MATCH_CONTRACT = "finance-platform.purchase-invoice-match.v1"
+MATCH_CONTRACT = "finance-platform.purchase-invoice-match.v2"
 #: The write contract: one identity, one transaction, an explicit outcome.
 ENSURE_CONTRACT = "finance-platform.purchase-invoice-ensure.v1"
 #: What this app answers about itself.
-CAPABILITY_CONTRACT = "finance-platform.purchase-invoice-identity-capability.v1"
+CAPABILITY_CONTRACT = "finance-platform.purchase-invoice-identity-capability.v2"
+
+SUPPORTED_FRAPPE_MAJOR_VERSIONS = frozenset({15, 16})
+BACKFILL_PATCH = "finance_platform_erpnext.patches.v1_0.backfill_purchase_invoice_identities"
+REQUIRED_IDENTITY_COLUMNS = frozenset(
+    {"name", "reservation_key", "identity_tuple", "company", "bill_no", "supplier", "purchase_invoice"}
+)
 
 #: Fields a caller may never set. A Draft created through this endpoint is created by the platform,
 #: not defined by it: the document's lifecycle, identity and audit fields belong to the Site.
@@ -101,13 +108,16 @@ def find_purchase_invoice_matches(company=None, bill_no=None, supplier=None):
     guard.require_principal(roles=[match_role])
     company, bill_no, supplier = _match_identity(company, bill_no, supplier)
 
+    # Fetch one sentinel row beyond the response bound. Two rows are a complete result;
+    # three prove overflow without an unbounded count or an unbounded response.
     rows = frappe.get_all(
         "Purchase Invoice",
         filters={"company": company, "bill_no": bill_no, "supplier": supplier},
         fields=list(MATCH_FIELDS),
         order_by="name asc",
-        limit_page_length=2,
+        limit_page_length=3,
     )
+    overflow = len(rows) > 2
     matches = [
         {
             "doctype": "Purchase Invoice",
@@ -115,15 +125,18 @@ def find_purchase_invoice_matches(company=None, bill_no=None, supplier=None):
             "company": row.get("company"),
             "docstatus": row.get("docstatus"),
         }
-        for row in rows
+        for row in rows[:2]
     ]
+    exact_count = None if overflow else len(matches)
     return {
         "contract": MATCH_CONTRACT,
         "authorized": True,
         "company": company,
         "identity": {"bill_no": bill_no, "supplier": supplier},
-        "complete": True,
-        "match_count": len(matches),
+        "complete": not overflow,
+        "overflow": overflow,
+        "match_count": exact_count,
+        "match_count_lower_bound": 3 if overflow else len(matches),
         "matches": matches,
     }
 
@@ -282,21 +295,151 @@ def _recover(company: str, bill_no: str, supplier: str, conflict: identity.Ident
     return name, owner
 
 
+def _version_components(value: Any, *, label: str) -> tuple[int, int, int]:
+    if not isinstance(value, str):
+        raise frappe.ValidationError(f"{label} is not an identifiable version")
+    match = re.match(r"^(\\d+)\\.(\\d+)(?:\\.(\\d+))?", value.strip())
+    if match is None:
+        raise frappe.ValidationError(f"{label} is not an identifiable version")
+    return int(match.group(1)), int(match.group(2)), int(match.group(3) or 0)
+
+
+def _reservation_schema() -> tuple[list[str], list[str]]:
+    """Verify DocType metadata and the physical table's actual primary key."""
+    if not frappe.db.exists("DocType", identity.DOCTYPE):
+        raise frappe.ValidationError("the Purchase Invoice identity reservation DocType is not installed")
+
+    meta = frappe.get_meta(identity.DOCTYPE)
+    if getattr(meta, "autoname", None) != "field:reservation_key":
+        raise frappe.ValidationError("the identity DocType does not name records from reservation_key")
+    fields = {getattr(field, "fieldname", None): field for field in getattr(meta, "fields", [])}
+    required_fields = REQUIRED_IDENTITY_COLUMNS - {"name"}
+    if not required_fields.issubset(fields):
+        raise frappe.ValidationError("the identity DocType is missing required reservation fields")
+    key_field = fields["reservation_key"]
+    if (
+        getattr(key_field, "fieldtype", None) != "Data"
+        or getattr(key_field, "unique", 0) not in (1, True)
+        or getattr(key_field, "reqd", 0) not in (1, True)
+        or getattr(key_field, "length", 0) != 64
+    ):
+        raise frappe.ValidationError("reservation_key is not the required unique 64-character field")
+
+    columns = sorted(set(frappe.db.get_table_columns(identity.DOCTYPE)))
+    if not REQUIRED_IDENTITY_COLUMNS.issubset(columns):
+        raise frappe.ValidationError("the physical identity reservation table is missing required columns")
+
+    table_name = "tab" + identity.DOCTYPE
+    if frappe.db.db_type == "mariadb":
+        rows = frappe.db.sql(
+            "SELECT COLUMN_NAME AS column_name "
+            "FROM information_schema.KEY_COLUMN_USAGE "
+            "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %s AND CONSTRAINT_NAME = 'PRIMARY' "
+            "ORDER BY ORDINAL_POSITION",
+            (table_name,),
+            as_dict=True,
+        )
+    elif frappe.db.db_type == "postgres":
+        rows = frappe.db.sql(
+            "SELECT kcu.column_name AS column_name "
+            "FROM information_schema.key_column_usage kcu "
+            "JOIN information_schema.table_constraints tc "
+            "ON tc.constraint_name = kcu.constraint_name "
+            "AND tc.table_schema = kcu.table_schema AND tc.table_name = kcu.table_name "
+            "WHERE tc.table_schema = current_schema() AND tc.table_name = %s "
+            "AND tc.constraint_type = 'PRIMARY KEY' ORDER BY kcu.ordinal_position",
+            (table_name,),
+            as_dict=True,
+        )
+    else:
+        raise frappe.ValidationError("the active database engine is not supported by the identity contract")
+    primary_key = [str(row.get("column_name") or "") for row in rows]
+    if primary_key != ["name"]:
+        raise frappe.ValidationError(
+            "the identity reservation table does not have the required physical PRIMARY KEY on name"
+        )
+    return columns, primary_key
+
+
+def _database_facts(frappe_major: int) -> tuple[str, str, str]:
+    database = str(frappe.db.db_type or "").lower()
+    if database == "mariadb":
+        rows = frappe.db.sql(
+            "SELECT VERSION() AS database_version, @@transaction_isolation AS transaction_isolation",
+            as_dict=True,
+        )
+        minimum = (10, 6, 6) if frappe_major == 15 else (11, 8, 0)
+    elif database == "postgres":
+        rows = frappe.db.sql(
+            "SELECT current_setting('server_version') AS database_version, "
+            "current_setting('transaction_isolation') AS transaction_isolation",
+            as_dict=True,
+        )
+        minimum = (9, 0, 0)
+    else:
+        raise frappe.ValidationError("the active database engine is not supported by the identity contract")
+    if len(rows) != 1:
+        raise frappe.ValidationError("the active database did not report its server version and isolation level")
+    database_version = str(rows[0].get("database_version") or "")
+    isolation = str(rows[0].get("transaction_isolation") or "")
+    version = _version_components(database_version, label="database server")
+    if version < minimum:
+        raise frappe.ValidationError(
+            f"database server {database_version!r} is below the supported minimum for Frappe {frappe_major}"
+        )
+    normalized_isolation = isolation.strip().replace("-", " ").lower()
+    if normalized_isolation not in {
+        "read uncommitted", "read committed", "repeatable read", "serializable"
+    }:
+        raise frappe.ValidationError("the active database did not report a recognized transaction isolation level")
+    return database, database_version, isolation
+
+
 @frappe.whitelist(methods=["GET"])
 def purchase_invoice_identity_capability():
-    """What this Site implements, and how the identity guarantee is enforced.
+    """Return readiness only after verifying the installed Site, physical schema and backfill.
 
-    Read-only, and answered only to the configured principal: a capability probe that anyone could
-    call would be a directory of the Site's integration surface.
+    This is read-only. It never runs a migration or repairs an incomplete installation.
     """
-    match_role, ensure_role = guard.authorized_roles()
+    match_role, _ensure_role = guard.authorized_roles()
     principal = guard.require_principal(roles=[match_role])
+
+    frappe_version = str(getattr(frappe, "__version__", "") or "")
+    frappe_major, _minor, _patch = _version_components(frappe_version, label="Frappe")
+    if frappe_major not in SUPPORTED_FRAPPE_MAJOR_VERSIONS:
+        raise frappe.ValidationError(f"Frappe {frappe_version!r} is not a supported version")
+
+    database, database_version, isolation = _database_facts(frappe_major)
+    columns, primary_key = _reservation_schema()
+
+    if not frappe.db.exists("DocType", "Patch Log"):
+        raise frappe.ValidationError("Frappe Patch Log is unavailable; backfill readiness cannot be verified")
+    applied_patch = frappe.db.get_value(
+        "Patch Log", {"patch": BACKFILL_PATCH, "skipped": 0}, "patch", cache=False
+    )
+    if applied_patch != BACKFILL_PATCH:
+        raise frappe.ValidationError(
+            "the Purchase Invoice identity backfill patch has not completed successfully on this Site"
+        )
+
     return {
         "contract": CAPABILITY_CONTRACT,
         "match_contract": MATCH_CONTRACT,
         "ensure_contract": ENSURE_CONTRACT,
         "identity_doctype": identity.DOCTYPE,
         "uniqueness": "database primary key of the identity DocType",
-        "database": str(frappe.db.db_type or ""),
+        "database": database,
+        "database_version": database_version,
+        "transaction_isolation": isolation,
+        "frappe_version": frappe_version,
+        "doctype_installed": True,
+        "schema_columns": sorted(REQUIRED_IDENTITY_COLUMNS),
+        "identity_primary_key": primary_key,
+        "identity_autoname": "field:reservation_key",
+        "identity_unique_field": "reservation_key",
+        "schema_verified": True,
+        "backfill_patch": BACKFILL_PATCH,
+        "backfill_completed": True,
+        "ready": True,
         "authorized_as": principal,
     }
