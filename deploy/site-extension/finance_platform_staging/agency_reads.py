@@ -1,13 +1,13 @@
-"""Permission-aware, snapshot-consistent complete reads for the agency Site.
+"""One bounded, permission-aware complete read for the agency Site.
 
-This is deliberately one named POST operation. It never accepts a DocType or a query language outside
-its allowlists, and it never exposes a generic RPC or raw SQL document reader. The rows themselves are
-read through frappe.get_list(), so Frappe's document permissions, User Permissions, shares and
-permission-query conditions remain in force.
+This named POST operation evaluates the effective Frappe list permissions once by calling
+frappe.get_list() exactly once, with a fixed 501-row limit. It returns the complete visible result up
+to 500 rows or refuses an overflow. It never paginates, counts separately, or reads business rows
+through raw SQL.
 
-The result is complete only while every page observes the same InnoDB REPEATABLE READ snapshot in the
-same active Frappe request transaction. If the session or any participating table cannot establish
-that contract, the method refuses before returning rows.
+Frappe's role permissions, User Permissions, sharing, ownership and permission-query hooks remain
+governed by the normal get_list() implementation. A single call prevents page-to-page re-evaluation;
+it does not make Redis caches or arbitrary hook state part of a MariaDB transaction snapshot.
 """
 
 from collections.abc import Mapping
@@ -30,7 +30,6 @@ COMPANY_SCOPED_DOCTYPES = frozenset(
 )
 ALLOWED_FILTER_OPERATORS = frozenset({"=", "like"})
 MAX_ROWS = 500
-MAX_PAGE_SIZE = 100
 AGENCY_COMPANY_CONFIG_KEY = "finance_platform_staging_agency_company"
 
 # get_list's row query is permission-aware. These are the InnoDB tables whose data participates in
@@ -85,7 +84,7 @@ def _session_isolation():
 
 
 def _require_snapshot_transaction(doctype):
-    """Require one active, non-autocommit MariaDB REPEATABLE READ transaction."""
+    """Require the configured MariaDB request transaction prerequisites for complete reads."""
     if getattr(frappe.db, "db_type", None) != "mariadb":
         _refuse("complete agency reads require MariaDB; the current database type is not verified")
 
@@ -131,7 +130,7 @@ def _require_snapshot_transaction(doctype):
     if str(status["variable_name"]).casefold() != "in_transaction":
         _refuse("MariaDB returned an unexpected transaction-status variable")
     if str(status["value"]).strip().upper() not in {"1", "ON"}:
-        _refuse("the Frappe request has no active MariaDB transaction to provide a snapshot")
+        _refuse("the Frappe request has no active MariaDB transaction")
 
     tables = (f"tab{doctype}", *PERMISSION_TABLES)
     placeholders = ", ".join(["%s"] * len(tables))
@@ -237,69 +236,53 @@ def _validated_fields(doctype, raw_fields, meta):
 
 
 @frappe.whitelist(methods=["POST"])
-def complete_read(doctype=None, filters=None, fields=None, company=None, max_rows=None, page_size=None):
-    """Return a complete permission-aware result from one verified transaction snapshot."""
+def complete_read(doctype=None, filters=None, fields=None, company=None):
+    """Return the complete permission-visible set from one bounded Frappe list evaluation."""
     if not isinstance(doctype, str) or doctype not in ALLOWED_DOCTYPES:
         _refuse(f"{doctype!r} is not an agency DocType this endpoint may read")
-    if isinstance(max_rows, bool) or max_rows != MAX_ROWS:
-        _refuse(f"complete agency reads use the fixed maximum of {MAX_ROWS} rows")
-    if isinstance(page_size, bool) or not isinstance(page_size, int):
-        _refuse("page_size must be an integer")
-    if page_size < 1 or page_size > MAX_PAGE_SIZE:
-        _refuse(f"page_size must be between 1 and {MAX_PAGE_SIZE}")
 
-    # Check the request/session contract before the first document query. Every following page uses
-    # frappe.get_list in this same request and the same already-active REPEATABLE READ transaction.
+    # Keep the existing Site-side database and Company prerequisites. They do not snapshot Redis or
+    # arbitrary permission-hook state; the single get_list() call below ensures those conditions are
+    # evaluated once for this result rather than once per OFFSET page.
     _require_snapshot_transaction(doctype)
     meta = frappe.get_meta(doctype)
     validated_fields = _validated_fields(doctype, fields, meta)
     validated_filters = _validated_filters(doctype, filters, meta, company)
 
-    rows = []
+    rows = frappe.get_list(
+        doctype,
+        filters=validated_filters,
+        fields=validated_fields,
+        order_by="name asc",
+        start=0,
+        page_length=MAX_ROWS + 1,
+    )
+    if not isinstance(rows, (list, tuple)):
+        _refuse("Frappe returned a malformed complete-read result")
+    if len(rows) > MAX_ROWS:
+        _refuse(f"the result exceeds the {MAX_ROWS}-row completeness maximum")
+
+    accepted = []
     seen = set()
-    offset = 0
-    while True:
-        requested = min(page_size, MAX_ROWS + 1 - len(rows))
-        page = frappe.get_list(
-            doctype,
-            filters=validated_filters,
-            fields=validated_fields,
-            order_by="name asc",
-            start=offset,
-            page_length=requested,
-        )
-        if not isinstance(page, (list, tuple)):
-            _refuse("Frappe returned a malformed list page")
-        if not page:
-            break
-        if len(page) > requested:
-            _refuse("Frappe returned more rows than the requested page length")
-
-        for index, row in enumerate(page):
-            if not isinstance(row, Mapping):
-                _refuse(f"Frappe row {index} is not an object")
-            name = row.get("name")
-            if not isinstance(name, str) or not name.strip():
-                _refuse("Frappe returned a row without a valid document identity")
-            missing = [field for field in validated_fields if field not in row]
-            if missing:
-                _refuse(
-                    f"Frappe row is missing requested fields: {', '.join(missing)}"
-                )
-            if name in seen:
-                _refuse(f"Frappe returned duplicate document identity {name!r}")
-            if doctype in COMPANY_SCOPED_DOCTYPES and row.get("company") != company:
-                _refuse("Frappe returned a row outside the agency Company", frappe.PermissionError)
-            seen.add(name)
-            rows.append(dict(row))
-            if len(rows) > MAX_ROWS:
-                _refuse(f"the result exceeds the {MAX_ROWS}-row completeness maximum")
-
-        offset += len(page)
+    for index, row in enumerate(rows):
+        if not isinstance(row, Mapping):
+            _refuse(f"Frappe row {index} is not an object")
+        name = row.get("name")
+        if not isinstance(name, str) or not name.strip():
+            _refuse("Frappe returned a row without a valid document identity")
+        missing = [field for field in validated_fields if field not in row]
+        if missing:
+            _refuse(f"Frappe row is missing requested fields: {', '.join(missing)}")
+        if name in seen:
+            _refuse(f"Frappe returned duplicate document identity {name!r}")
+        if doctype in COMPANY_SCOPED_DOCTYPES and row.get("company") != company:
+            _refuse("Frappe returned a row outside the agency Company", frappe.PermissionError)
+        seen.add(name)
+        accepted.append(dict(row))
 
     return {
         "doctype": doctype,
         "company": company if doctype in COMPANY_SCOPED_DOCTYPES else None,
-        "rows": rows,
-        "snapshot": "mariadb-innodb-repeatable-read",
+        "rows": accepted,
+        "read_consistency": "single-permission-aware-query",
     }
