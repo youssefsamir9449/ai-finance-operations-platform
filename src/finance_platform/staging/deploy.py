@@ -126,6 +126,10 @@ class Journal:
         )
 
 
+def _flag_is(value: Any, expected: int) -> bool:
+    return isinstance(value, (int, bool)) and value in (0, 1) and value == expected
+
+
 def users_argument(config: StagingConfig) -> list[dict[str, Any]]:
     """The users the extension converges, in the shape its methods take."""
     return [
@@ -389,10 +393,10 @@ def _verify_step(
             if (
                 row.get("user") != configured.name
                 or row.get("allow") != "Company"
-                or row.get("apply_to_all_doctypes") not in (1, True)
+                or not _flag_is(row.get("apply_to_all_doctypes"), 1)
                 or row.get("applicable_for") not in (None, "")
-                or row.get("is_default") not in (0, False)
-                or row.get("hide_descendants") not in (1, True)
+                or not _flag_is(row.get("is_default"), 0)
+                or not _flag_is(row.get("hide_descendants"), 1)
                 or not row.get("name")
             ):
                 problems.append(f"{configured.name}: Company permission for {company} is not canonical")
