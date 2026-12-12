@@ -104,6 +104,54 @@ def _require_transactional_storage(doctype):
             frappe.ValidationError,
         )
 
+    # InnoDB row locks are transaction-scoped. A FOR UPDATE statement under autocommit would
+    # release its lock at statement end, before the POST request has completed.
+    try:
+        autocommit_rows = frappe.db.sql(
+            "SELECT @@session.autocommit AS autocommit",
+            as_dict=True,
+        )
+        transaction_rows = frappe.db.sql(
+            "SHOW SESSION STATUS LIKE 'In_transaction'",
+            as_dict=True,
+        )
+    except Exception as exc:
+        frappe.throw(
+            "the active MariaDB request transaction could not be established "
+            f"({type(exc).__name__}); the conditional update cannot retain its row lock",
+            frappe.ValidationError,
+        )
+    if (
+        not isinstance(autocommit_rows, (list, tuple))
+        or len(autocommit_rows) != 1
+        or not isinstance(autocommit_rows[0], dict)
+    ):
+        frappe.throw("MariaDB returned malformed autocommit metadata", frappe.ValidationError)
+    if str(autocommit_rows[0].get("autocommit")).strip() not in {"0", "0.0"}:
+        frappe.throw(
+            "the conditional update requires autocommit to be disabled so its row lock remains held",
+            frappe.ValidationError,
+        )
+    if (
+        not isinstance(transaction_rows, (list, tuple))
+        or len(transaction_rows) != 1
+        or not isinstance(transaction_rows[0], dict)
+    ):
+        frappe.throw(
+            "MariaDB did not prove that the Frappe POST request transaction is active",
+            frappe.ValidationError,
+        )
+    status = {str(key).casefold(): value for key, value in transaction_rows[0].items()}
+    if (
+        set(status) != {"variable_name", "value"}
+        or str(status["variable_name"]).casefold() != "in_transaction"
+        or str(status["value"]).strip().upper() not in {"1", "ON"}
+    ):
+        frappe.throw(
+            "the Frappe POST request has no verified active MariaDB transaction for the row lock",
+            frappe.ValidationError,
+        )
+
 
 @frappe.whitelist(methods=["POST"])
 def conditional_update(doctype=None, name=None, values=None, company=None):
