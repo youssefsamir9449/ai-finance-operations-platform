@@ -87,7 +87,7 @@ def _permission_contract(user: str, expected_companies: set[str], answer: object
     actual_companies: list[str] = []
     invalid: list[str] = []
     for index, row in enumerate(answer):
-        if not isinstance(row, Mapping) or any(field not in row for field in _PERMISSION_FIELDS):
+        if not isinstance(row, Mapping) or set(row) != set(_PERMISSION_FIELDS):
             raise SiteUnavailable(
                 f"company_permissions for {user} returned an incomplete permission row at index {index}"
             )
@@ -172,7 +172,7 @@ def a18(config: StagingConfig, operator: SiteOperator) -> list[GateCheck]:
         if not isinstance(item, Mapping):
             raise SiteUnavailable(f"isolation for {user.name} is not an object")
         required = {"ok", "expected", "actual", "missing", "unexpected", "duplicates", "invalid"}
-        if not required.issubset(item) or not isinstance(item.get("ok"), bool):
+        if set(item) != required or not isinstance(item.get("ok"), bool):
             raise SiteUnavailable(f"isolation for {user.name} has an invalid response schema")
         for field in ("expected", "actual", "missing", "unexpected", "duplicates", "invalid"):
             if not isinstance(item.get(field), list):
@@ -182,12 +182,12 @@ def a18(config: StagingConfig, operator: SiteOperator) -> list[GateCheck]:
             "applicable_for", "is_default", "hide_descendants",
         }
         if not all(
-            isinstance(row, Mapping) and expected_fields.issubset(row)
+            isinstance(row, Mapping) and set(row) == expected_fields
             for row in item["expected"]
         ):
             raise SiteUnavailable(f"isolation for {user.name} returned malformed expected permission objects")
         if not all(
-            isinstance(row, Mapping) and set(_PERMISSION_FIELDS).issubset(row)
+            isinstance(row, Mapping) and set(row) == set(_PERMISSION_FIELDS)
             for row in item["actual"]
         ):
             raise SiteUnavailable(f"isolation for {user.name} returned malformed actual permission objects")
@@ -241,8 +241,8 @@ def a18(config: StagingConfig, operator: SiteOperator) -> list[GateCheck]:
         raise SiteUnavailable("user_state returned missing or unexpected integration users")
     for user in config.users:
         item = state[user.name]
-        if not isinstance(item, Mapping):
-            raise SiteUnavailable(f"user_state for {user.name} is not an object")
+        if not isinstance(item, Mapping) or set(item) != {"roles", "company_permissions"}:
+            raise SiteUnavailable(f"user_state for {user.name} has an invalid response schema")
         roles = _roles_answer(item.get("roles"), user=user.name)
         role_ok = set(roles) == set(user.roles)
         state_permissions_ok, state_permissions_detail = _permission_contract(
