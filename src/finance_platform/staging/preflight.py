@@ -8,6 +8,7 @@ a green line for a Site it never reached.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import re
 from typing import Mapping
 
 from finance_platform.staging.config import (
@@ -160,8 +161,10 @@ def _method_arguments(config: StagingConfig, name: str) -> dict[str, object]:
     """The arguments each read-only extension method actually accepts."""
     if name == "version":
         return {}
-    if name == "user_roles":
+    if name in {"user_roles"}:
         return {"user": config.users[0].name}
+    if name == "mariadb_runtime":
+        return {}
     return {"users": _users_argument(config)}
 
 
@@ -191,6 +194,100 @@ def _answer_is_usable(name: str, answer: object, config: StagingConfig) -> tuple
             if not ok:
                 details.append(f"{user.name}: {detail}")
         return not details, "; ".join(details) if details else "complete permission rows for every user"
+    if name == "non_company_permissions":
+        if not isinstance(answer, Mapping) or set(answer) != expected_users:
+            return False, "non_company_permissions omitted or added integration users"
+        fields = {
+            "name", "user", "allow", "for_value", "apply_to_all_doctypes",
+            "applicable_for", "is_default", "hide_descendants",
+        }
+        details = []
+        total_rows = 0
+        seen_names = set()
+        for user in config.users:
+            rows = answer[user.name]
+            if not isinstance(rows, list):
+                details.append(f"{user.name}: non-Company permission rows are not a list")
+                continue
+            names = []
+            for row in rows:
+                if not isinstance(row, Mapping) or set(row) != fields:
+                    details.append(f"{user.name}: a non-Company permission row is incomplete")
+                    continue
+                row_name = row.get("name")
+                if (
+                    not isinstance(row_name, str) or not row_name
+                    or row.get("user") != user.name
+                    or not isinstance(row.get("allow"), str)
+                    or not row["allow"] or row["allow"] == "Company"
+                    or not isinstance(row.get("for_value"), str)
+                    or not isinstance(row.get("apply_to_all_doctypes"), (int, bool))
+                    or row["apply_to_all_doctypes"] not in (0, 1)
+                    or not isinstance(row.get("is_default"), (int, bool))
+                    or row["is_default"] not in (0, 1)
+                    or not isinstance(row.get("hide_descendants"), (int, bool))
+                    or row["hide_descendants"] not in (0, 1)
+                    or row.get("applicable_for") not in (None, "")
+                       and not isinstance(row.get("applicable_for"), str)
+                ):
+                    details.append(f"{user.name}: a non-Company permission row is malformed")
+                    continue
+                if row_name in seen_names:
+                    details.append("non-Company permission row identities are not unique")
+                seen_names.add(row_name)
+                names.append(row_name)
+                total_rows += 1
+            if names != sorted(names):
+                details.append(f"{user.name}: non-Company permission rows are not canonically ordered")
+        return (
+            not details,
+            "; ".join(details)
+            if details
+            else f"complete non-Company permission rows for every user ({total_rows} row(s))",
+        )
+    if name == "mariadb_runtime":
+        required = {
+            "db_type", "server_version", "transaction_isolation",
+            "table_engines", "user_permission_index",
+        }
+        if not isinstance(answer, Mapping) or set(answer) != required:
+            return False, "mariadb_runtime did not return the exact runtime metadata object"
+        if answer.get("db_type") != "mariadb":
+            return False, "the Site database is not MariaDB"
+        version = answer.get("server_version")
+        if not isinstance(version, str) or not version.strip():
+            return False, "MariaDB server version is missing"
+        isolation = answer.get("transaction_isolation")
+        if (
+            not isinstance(isolation, str)
+            or isolation.upper().replace("_", "-") != "REPEATABLE-READ"
+        ):
+            return False, f"MariaDB session isolation is not REPEATABLE-READ: {isolation!r}"
+        engines = answer.get("table_engines")
+        expected_tables = {"tabUser", "tabHas Role", "tabUser Permission"}
+        if (
+            not isinstance(engines, Mapping)
+            or set(engines) != expected_tables
+            or any(value != "INNODB" for value in engines.values())
+        ):
+            return False, "the required User, Has Role and User Permission tables are not all InnoDB"
+        index = answer.get("user_permission_index")
+        if (
+            not isinstance(index, Mapping)
+            or set(index) != {"index_name", "index_type", "columns"}
+            or not isinstance(index.get("index_name"), str)
+            or not re.fullmatch(r"[A-Za-z0-9_]{1,64}", index["index_name"])
+            or index.get("index_type") != "BTREE"
+            or not isinstance(index.get("columns"), list)
+            or not index["columns"]
+            or not all(isinstance(column, str) and column for column in index["columns"])
+            or index["columns"][0] != "user"
+        ):
+            return False, "the selected User Permission index is not a safe BTREE index led by user"
+        return True, (
+            f"MariaDB {version.strip()}, REPEATABLE-READ, required tables InnoDB, "
+            f"selected index {index['index_name']}({', '.join(index['columns'])})"
+        )
     if name == "user_state":
         if not isinstance(answer, Mapping) or set(answer) != expected_users:
             return False, "user_state omitted or added integration users"
