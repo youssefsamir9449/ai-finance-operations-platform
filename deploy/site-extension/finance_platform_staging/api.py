@@ -307,11 +307,25 @@ def apply_permissions(users=None):
     entries = _integration_users(users)
     if any(not entry["companies"] for entry in entries):
         _refuse("every integration account must be assigned at least one Company")
+
+    # Validate every baseline role set before the first mutation. The snapshot must be restorable
+    # through this same narrow API; never remove a role this extension would later refuse to restore.
+    baselines = {}
+    for entry in entries:
+        user_doc = frappe.get_doc("User", entry["user"])
+        current = sorted(str(row.role) for row in user_doc.roles)
+        outside = sorted(set(current) - ASSIGNABLE_ROLES)
+        if outside:
+            _refuse(
+                f"{entry['user']} currently has roles outside the staging allowlist {outside}; "
+                "no deployment changes were applied"
+            )
+        baselines[entry["user"]] = (user_doc, current)
+
     applied = []
     for entry in entries:
         roles = sorted(entry["roles"])
-        user = frappe.get_doc("User", entry["user"])
-        current = sorted(str(row.role) for row in user.roles)
+        user, current = baselines[entry["user"]]
         if current != roles:
             user.set("roles", [{"role": role} for role in roles])
             user.save(ignore_permissions=False)
