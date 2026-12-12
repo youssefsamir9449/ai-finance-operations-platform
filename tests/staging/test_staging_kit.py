@@ -268,7 +268,10 @@ class FakeSite:
                 )
                 self.state[entry["user"]] = {"roles": roles, "companies": companies}
             self.apply_called = True
-            return {"applied": [entry["user"] for entry in entries]}
+            return {
+                "applied": [entry["user"] for entry in entries],
+                "state": {entry["user"]: self._user_state(entry["user"]) for entry in entries},
+            }
         if name == "restore_state":
             for user, snapshot in json.loads(params.get("state") or "{}").items():
                 permissions = [dict(row) for row in snapshot.get("company_permissions") or []]
@@ -277,7 +280,11 @@ class FakeSite:
                     "company_permissions": permissions,
                     "companies": sorted({row["for_value"] for row in permissions}),
                 }
-            return {"restored": list(json.loads(params["state"]))}
+            restored = {
+                user: self._user_state(user)
+                for user in json.loads(params["state"])
+            }
+            return {"restored": restored}
         return {"ok": True}
 
 
