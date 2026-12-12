@@ -54,6 +54,7 @@ except ValueError:
 UNREGISTERED_USER = os.environ.get("FINPLAT_FRAPPE_UNREGISTERED_USER", "")
 UNAUTHORIZED_KEY = os.environ.get("FINPLAT_FRAPPE_UNAUTHORIZED_API_KEY", "")
 UNAUTHORIZED_SECRET = os.environ.get("FINPLAT_FRAPPE_UNAUTHORIZED_API_SECRET", "")
+ALLOW_MUTATING_LIVE_TESTS = os.environ.get("FINPLAT_STAGING_ALLOW_MUTATING_LIVE_TESTS") == "1"
 
 needs_site = pytest.mark.skipif(
     not (SITE_URL and API_KEY and API_SECRET),
@@ -84,6 +85,13 @@ needs_integration_users = pytest.mark.skipif(
         )
     ),
     reason="live extension tests skipped: FINPLAT_STAGING_USERS must contain the exact configured integration users",
+)
+needs_live_mutation = pytest.mark.skipif(
+    not ALLOW_MUTATING_LIVE_TESTS,
+    reason=(
+        "mutating Frappe integration test skipped: set FINPLAT_STAGING_ALLOW_MUTATING_LIVE_TESTS=1 "
+        "only on a disposable staging Site with dedicated integration accounts"
+    ),
 )
 needs_unregistered = pytest.mark.skipif(
     not UNREGISTERED_USER,
@@ -265,6 +273,76 @@ def test_installed_extension_exposes_exact_authorized_user_state(site: HttpSiteO
         assert isolation["per_user"][user]["ok"] is True
         assert state[user]["roles"] == sorted(entry["roles"])
         assert state[user]["company_permissions"] == rows
+
+
+@needs_site
+@needs_integration_users
+@needs_live_mutation
+def test_real_apply_and_restore_round_trip_complete_frappe_permission_state(
+    site: HttpSiteOperator,
+) -> None:
+    """Opt-in: mutate only the Site's explicit integration allowlist, then restore its exact baseline."""
+    users_json = json.dumps(INTEGRATION_USERS)
+    original = site.call(extension_api_method(EXTENSION, "user_state"), params={"users": users_json})
+    expected_names = {entry["user"] for entry in INTEGRATION_USERS}
+    assert isinstance(original, dict) and set(original) == expected_names
+
+    allowed_roles = {
+        "Accounts User",
+        "Accounts Manager",
+        "Sales User",
+        "Purchase User",
+        "Stock User",
+        "Report Manager",
+    }
+    permission_fields = {
+        "name", "user", "allow", "for_value", "apply_to_all_doctypes",
+        "applicable_for", "is_default", "hide_descendants",
+    }
+    for user, state in original.items():
+        assert isinstance(state, dict) and set(state) == {"roles", "company_permissions"}
+        if set(state["roles"]) - allowed_roles:
+            pytest.skip(
+                f"live mutation test skipped: {user} has baseline roles outside the extension allowlist"
+            )
+        assert isinstance(state["company_permissions"], list)
+        if any(
+            not isinstance(row, dict) or set(row) != permission_fields
+            for row in state["company_permissions"]
+        ):
+            pytest.skip(f"live mutation test skipped: {user} has an incomplete Company permission row")
+        for row in state["company_permissions"]:
+            assert site.read(
+                "Company",
+                filters=[["name", "=", row["for_value"]]],
+                fields=["name"],
+                limit=1,
+            ), f"baseline Company {row['for_value']} no longer exists"
+
+    try:
+        applied = site.call(
+            extension_api_method(EXTENSION, "apply_permissions"),
+            params={"users": users_json},
+        )
+        assert isinstance(applied, dict) and set(applied) == {"applied", "state"}
+        assert applied["applied"] == [entry["user"] for entry in INTEGRATION_USERS]
+        readback = site.call(extension_api_method(EXTENSION, "user_state"), params={"users": users_json})
+        assert applied["state"] == readback
+        isolation = site.call(extension_api_method(EXTENSION, "isolation"), params={"users": users_json})
+        assert isolation["isolated"] is True
+        assert set(isolation["per_user"]) == expected_names
+        assert all(item["ok"] is True for item in isolation["per_user"].values())
+    finally:
+        restored = site.call(
+            extension_api_method(EXTENSION, "restore_state"),
+            params={"state": json.dumps(original)},
+        )
+        after_restore = site.call(
+            extension_api_method(EXTENSION, "user_state"),
+            params={"users": users_json},
+        )
+        assert restored == {"restored": after_restore}
+        assert after_restore == original
 
 
 @needs_site
