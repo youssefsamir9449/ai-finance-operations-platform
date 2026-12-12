@@ -75,13 +75,21 @@ def is_complete(document: Mapping[str, Any]) -> bool:
     )
 
 
-def reservation_row(key: str) -> dict[str, Any] | None:
-    """The stored reservation, or None. Never trusts the key alone: the tuple comes back too."""
+def reservation_row(key: str, *, for_update: bool = False) -> dict[str, Any] | None:
+    """Read a reservation, optionally as a database current/locking read.
+
+    The normal preflight lookup remains a consistent read. Duplicate-key recovery must instead use
+    for_update=True: MariaDB/InnoDB REPEATABLE READ can otherwise keep this transaction on the
+    snapshot established by an earlier read, even though the unique insert has waited for and lost
+    to a committed row. Frappe v15 and v16 expose this option on both supported database adapters.
+    """
     row = frappe.db.get_value(
         DOCTYPE,
         key,
         ["name", "company", "bill_no", "supplier", "identity_tuple", "purchase_invoice"],
         as_dict=True,
+        cache=False,
+        for_update=for_update,
     )
     return dict(row) if row else None
 
@@ -89,6 +97,10 @@ def reservation_row(key: str) -> dict[str, Any] | None:
 def _verified(row: Mapping[str, Any], *, company: str, bill_no: str, supplier: str) -> str:
     """The owning Purchase Invoice of a reservation, after proving it names this exact identity."""
     expected = canonical_identity(company, bill_no, supplier)
+    if row.get("name") != identity_key(company, bill_no, supplier):
+        raise ReservationCorrupt(
+            f"reservation {row.get('name')!r} is not stored under the expected identity key"
+        )
     stored = row.get("identity_tuple")
     if stored != expected:
         # The key is a hash; a row whose stored tuple does not reproduce it is not this identity,
@@ -149,7 +161,10 @@ def claim(
     except frappe.DuplicateEntryError:
         # The database rejected the second insert. Recover the transaction, then read the winner.
         frappe.db.rollback(save_point=marker)
-        winner = reservation_row(key)
+        # Roll back before this locking read: PostgreSQL rejects further statements after a
+        # unique violation until the transaction is rolled back to a savepoint. On MariaDB it also
+        # bypasses an older REPEATABLE READ snapshot.
+        winner = reservation_row(key, for_update=True)
         if winner is None:
             raise ReservationCorrupt(
                 "the identity reservation was taken and then disappeared; refusing to continue"
