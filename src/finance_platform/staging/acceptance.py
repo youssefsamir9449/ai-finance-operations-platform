@@ -170,7 +170,8 @@ def validate_environment(mode: str, env: Mapping[str, str]) -> list[dict]:
 
 
 def build_read_only_test_plan(env: Mapping[str, str]) -> tuple[list[str], list[tuple[str, str]]]:
-    selected, not_run = list(CORE_READ_ONLY), []
+    selected: list[str] = list(CORE_READ_ONLY)
+    not_run: list[tuple[str, str]] = []
     for name, required in OPTIONAL:
         missing = [key for key in required if not str(env.get(key, "")).strip()]
         if missing:
