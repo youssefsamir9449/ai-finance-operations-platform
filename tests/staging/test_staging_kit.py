@@ -722,7 +722,6 @@ def test_a_step_is_journalled_before_it_is_sent_and_confirmed_after(tmp_path):
         {"missing_role_remains": True},
         {"ignore_company_update": True},
         {"partial_user_update": True},
-        {"verify_mismatch": True},
         {"malformed_apply_response": True},
     ],
 )
@@ -745,6 +744,15 @@ def test_deploy_refuses_an_unrestorable_baseline_role_before_mutation(tmp_path):
         deploy_module.deploy(config(), operator=fake, journal_path=journal_path)
     assert not fake.apply_called
     assert not journal_path.exists()
+
+
+def test_deploy_keeps_contradictory_isolation_readback_uncertain(tmp_path):
+    fake = FakeSite(state={}, verify_mismatch=True)
+    journal_path = tmp_path / "journal.json"
+    with pytest.raises(SiteUnavailable):
+        deploy_module.deploy(config(), operator=fake, journal_path=journal_path)
+    written = json.loads(journal_path.read_text())
+    assert written["entries"][0]["state"] == deploy_module.UNCERTAIN
 
 
 def test_deploy_keeps_readback_failure_uncertain_after_remote_mutation(tmp_path):
