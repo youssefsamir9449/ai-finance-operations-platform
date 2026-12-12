@@ -315,6 +315,92 @@ def user_state(users=None):
     }
 
 
+@frappe.whitelist()
+def non_company_permissions(users=None):
+    """Read complete non-Company User Permission rows for the exact integration allowlist."""
+    _require_authority()
+    return {
+        entry["user"]: [
+            dict(row)
+            for row in frappe.get_all(
+                "User Permission",
+                filters={"user": entry["user"], "allow": ["!=", "Company"]},
+                fields=list(PERMISSION_FIELDS),
+                order_by="name asc",
+            )
+        ]
+        for entry in _integration_users(users)
+    }
+
+
+@frappe.whitelist()
+def mariadb_runtime():
+    """Return only the fixed MariaDB facts used by restore_state's locking path."""
+    _require_authority()
+    db_type = getattr(frappe.db, "db_type", None)
+    if db_type != "mariadb":
+        _refuse(
+            f"MariaDB locking diagnostics are unavailable on database engine {db_type or 'unknown'}",
+            frappe.ValidationError,
+        )
+    try:
+        runtime_rows = frappe.db.sql(
+            "SELECT VERSION() AS server_version, @@transaction_isolation AS isolation",
+            as_dict=True,
+        )
+        engine_rows = frappe.db.sql(
+            "SELECT TABLE_NAME AS table_name, ENGINE AS engine "
+            "FROM information_schema.TABLES "
+            "WHERE TABLE_SCHEMA = DATABASE() "
+            "AND TABLE_NAME IN ('tabUser', 'tabHas Role', 'tabUser Permission')",
+            as_dict=True,
+        )
+    except Exception as exc:
+        _refuse(
+            "MariaDB locking diagnostics could not read the required runtime metadata "
+            f"({type(exc).__name__})",
+            frappe.ValidationError,
+        )
+    if (
+        not isinstance(runtime_rows, (list, tuple))
+        or len(runtime_rows) != 1
+        or not isinstance(runtime_rows[0], Mapping)
+    ):
+        _refuse("MariaDB runtime metadata is missing or malformed", frappe.ValidationError)
+    server_version = runtime_rows[0].get("server_version")
+    isolation = runtime_rows[0].get("isolation")
+    if (
+        not isinstance(server_version, str)
+        or not server_version.strip()
+        or not isinstance(isolation, str)
+        or not isolation.strip()
+    ):
+        _refuse("MariaDB version or transaction isolation metadata is missing", frappe.ValidationError)
+    if not isinstance(engine_rows, (list, tuple)) or not all(
+        isinstance(row, Mapping) for row in engine_rows
+    ):
+        _refuse("MariaDB locking table metadata is missing or malformed", frappe.ValidationError)
+    required_tables = ("tabUser", "tabHas Role", "tabUser Permission")
+    engines = {table: None for table in required_tables}
+    for row in engine_rows:
+        table = row.get("table_name")
+        engine = row.get("engine")
+        if table in engines:
+            engines[table] = str(engine).strip().upper() if isinstance(engine, str) and engine.strip() else None
+
+    # Use the exact metadata validation and deterministic selection used immediately before the
+    # MariaDB FORCE INDEX locking reads in restore_state. The returned facts are diagnostic only;
+    # a successful restore_state call is still required to prove that those reads execute.
+    index = _discover_user_permission_user_index(include_metadata=True)
+    return {
+        "db_type": db_type,
+        "server_version": server_version.strip(),
+        "transaction_isolation": isolation.strip(),
+        "table_engines": engines,
+        "user_permission_index": index,
+    }
+
+
 @frappe.whitelist(methods=["POST"])
 def apply_permissions(users=None):
     _require_authority()
@@ -437,7 +523,7 @@ def _validated_restore_state(raw, label, allowlist):
 
 
 
-def _discover_user_permission_user_index():
+def _discover_user_permission_user_index(*, include_metadata=False):
     """Find a verified BTREE index whose leading column is user in this Site's schema."""
     try:
         rows = frappe.db.sql(
@@ -537,7 +623,14 @@ def _discover_user_permission_user_index():
             "no Site state was modified",
             frappe.ValidationError,
         )
-    return sorted(candidates, key=lambda name: (name.casefold(), name))[0]
+    selected = sorted(candidates, key=lambda name: (name.casefold(), name))[0]
+    if include_metadata:
+        return {
+            "index_name": selected,
+            "index_type": index_types[selected],
+            "columns": [indexes[selected][sequence] for sequence in sorted(indexes[selected])],
+        }
+    return selected
 
 
 def _read_locked_restore_state(users, *, user_permission_index=None):
