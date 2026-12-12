@@ -1559,9 +1559,9 @@ def _load_site_extension_api(monkeypatch, initial_state, *, db_type="mariadb", i
             return args[0]
         return lambda function: function
 
-    def fake_throw(message, exception=None):
+    def fake_throw(message, exc=None, **kwargs):
         fake_frappe.message_log.append({"message": str(message)})
-        raise (exception or FakePermissionError)(message)
+        raise (exc or FakePermissionError)(message)
 
     def fake_get_doc(doctype_or_values, name=None):
         if isinstance(doctype_or_values, dict):
