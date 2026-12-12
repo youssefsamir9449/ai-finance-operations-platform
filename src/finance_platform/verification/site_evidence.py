@@ -138,6 +138,21 @@ def _count(source: Mapping[str, Any], key: str) -> int:
     return value
 
 
+def _is_cancelled(value: Any) -> bool:
+    """Read an explicit Frappe Check value without treating unknown data as false."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return value == 1
+    if isinstance(value, str):
+        normalized = value.strip().casefold()
+        if normalized in {"0", "no", "false", "n"}:
+            return False
+        if normalized in {"1", "yes", "true", "y"}:
+            return True
+    raise EvidenceError("is_cancelled is missing or is not a recognized Frappe Check value")
+
+
 def bundle_from_mapping(raw: Any) -> EvidenceBundle:
     """Read a bundle strictly. A missing field is a refusal, never a default."""
     if not isinstance(raw, Mapping):
@@ -379,13 +394,28 @@ def verify_c12(
                 else f"{len(wrong_voucher)} row(s) belong to a different voucher type or number",
             )
         )
-        cancelled = [
-            row for row in capture.gl_entries
-            if (
-                row.get("is_cancelled") is True
-                or str(row.get("is_cancelled") or "").strip().lower() in {"1", "yes", "true", "y"}
+        cancelled: list[int] = []
+        invalid_cancellation: list[int] = []
+        for row_index, row in enumerate(capture.gl_entries):
+            if "is_cancelled" not in row:
+                invalid_cancellation.append(row_index)
+                continue
+            try:
+                row_cancelled = _is_cancelled(row["is_cancelled"])
+            except EvidenceError:
+                invalid_cancellation.append(row_index)
+            else:
+                if row_cancelled:
+                    cancelled.append(row_index)
+        checks.append(
+            Check(
+                prefix + "gl:cancellation_flags_valid",
+                not invalid_cancellation,
+                "every GL row carries a recognized is_cancelled value"
+                if not invalid_cancellation
+                else f"{len(invalid_cancellation)} row(s) have missing or invalid is_cancelled values",
             )
-        ]
+        )
         checks.append(
             Check(
                 prefix + "gl:no_cancelled_entries",
@@ -435,13 +465,18 @@ def verify_c12(
     return outcome
 
 
-def verify(bundle: EvidenceBundle, *, gates: tuple[str, ...] = ("C11", "C12")) -> tuple[GateOutcome, ...]:
+def verify(
+    bundle: EvidenceBundle,
+    *,
+    gates: tuple[str, ...] = ("C11", "C12"),
+    additional_bundles: tuple[EvidenceBundle, ...] = (),
+) -> tuple[GateOutcome, ...]:
     outcomes: list[GateOutcome] = []
     for gate in gates:
         if gate == "C11":
             outcomes.append(verify_c11(bundle))
         elif gate == "C12":
-            outcomes.append(verify_c12(bundle))
+            outcomes.append(verify_c12(bundle, additional_bundles=additional_bundles))
         else:
             outcomes.append(
                 GateOutcome(gate, IMPLEMENTED_NOT_VERIFIED, (), f"{gate} is not a Site GL verification")

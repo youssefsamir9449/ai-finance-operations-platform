@@ -60,6 +60,63 @@ def live(**overrides) -> dict:
     return bundle(origin="live", **overrides)
 
 
+def _zero_and_three_decimal_live_captures():
+    zero_company = "Zero Decimal Company"
+    three_company = "Three Decimal Company"
+    zero_currency = "JPY"
+    three_currency = "KWD"
+
+    def precision_for(company: str, currency: str, field: str, number_format: str, decimals: int):
+        return precision_message(
+            company,
+            currency,
+            field,
+            currency_number_format=number_format,
+            effective_precision=decimals,
+            effective_number_format=number_format,
+            smallest_currency_fraction_value="1" if decimals == 0 else "0.001",
+        )
+
+    zero_precision = {
+        "debit": precision_for(zero_company, zero_currency, "debit", "#.###", 0),
+        "credit": precision_for(zero_company, zero_currency, "credit", "#.###", 0),
+    }
+    three_precision = {
+        "debit": precision_for(three_company, three_currency, "debit", "#,###.###", 3),
+        "credit": precision_for(three_company, three_currency, "credit", "#,###.###", 3),
+    }
+    zero = live(
+        company=zero_company,
+        currency=zero_currency,
+        precision=zero_precision,
+        gl_entries=[{**row, "company": zero_company} for row in correct_entries()],
+    )
+    three = live(
+        company=three_company,
+        currency=three_currency,
+        precision=three_precision,
+        gl_entries=[{**row, "company": three_company} for row in correct_entries()],
+    )
+    return bundle_from_mapping(zero), bundle_from_mapping(three)
+
+
+def _verify_two_captures(captures):
+    (outcome,) = verify(
+        captures[0],
+        gates=("C12",),
+        additional_bundles=(captures[1],),
+    )
+    return outcome
+
+
+def _update_capture(captures, index, update):
+    changed = list(captures)
+    raw = changed[index].as_dict()
+    update(raw)
+    changed[index] = bundle_from_mapping(raw)
+    return tuple(changed)
+
+
 # -- the verifier works, and still refuses to close a gate on a fixture ----
 def test_a_complete_fixture_bundle_verifies_but_does_not_close_a_gate():
     outcome = verify_c11(bundle_from_mapping(bundle()))
@@ -226,49 +283,142 @@ def test_c12_rejects_cancelled_gl_entries():
     assert "gl:no_cancelled_entries" in outcome.reason
 
 
-def test_a_complete_live_bundle_closes_c12():
-    zero_company = "Zero Decimal Company"
-    three_company = "Three Decimal Company"
-    zero_currency = "JPY"
-    three_currency = "KWD"
-
-    def precision_for(company: str, currency: str, field: str, number_format: str, decimals: int):
-        return precision_message(
-            company,
-            currency,
-            field,
-            currency_number_format=number_format,
-            effective_precision=decimals,
-            effective_number_format=number_format,
-            smallest_currency_fraction_value="1" if decimals == 0 else "0.001",
-        )
-
-    zero_precision = {
-        "debit": precision_for(zero_company, zero_currency, "debit", "#.###", 0),
-        "credit": precision_for(zero_company, zero_currency, "credit", "#.###", 0),
-    }
-    three_precision = {
-        "debit": precision_for(three_company, three_currency, "debit", "#,###.###", 3),
-        "credit": precision_for(three_company, three_currency, "credit", "#,###.###", 3),
-    }
-    zero = live(
-        company=zero_company,
-        currency=zero_currency,
-        precision=zero_precision,
-        gl_entries=[{**row, "company": zero_company} for row in correct_entries()],
-    )
-    three = live(
-        company=three_company,
-        currency=three_currency,
-        precision=three_precision,
-        gl_entries=[{**row, "company": three_company} for row in correct_entries()],
-    )
-    outcome = verify_c12(
-        bundle_from_mapping(zero),
-        additional_bundles=(bundle_from_mapping(three),),
-    )
+def test_a_complete_live_bundle_closes_c12_through_public_verify():
+    captures = _zero_and_three_decimal_live_captures()
+    outcome = _verify_two_captures(captures)
     assert outcome.status == CLOSED
     assert "precision:zero_and_three_decimal_companies" not in outcome.reason
+
+
+@pytest.mark.parametrize("value", [False, 0, "0", "No", "false", "N"])
+def test_c12_accepts_recognized_not_cancelled_values(value):
+    raw = live()
+    raw["gl_entries"][0]["is_cancelled"] = value
+    outcome = verify_c12(bundle_from_mapping(raw))
+    checks = {check.name: check.ok for check in outcome.checks}
+    assert checks["capture[0]:gl:cancellation_flags_valid"] is True
+    assert checks["capture[0]:gl:no_cancelled_entries"] is True
+
+
+@pytest.mark.parametrize("value", [True, 1, "1", "Yes", "true", "Y"])
+def test_c12_rejects_recognized_cancelled_values(value):
+    raw = live()
+    raw["gl_entries"][0]["is_cancelled"] = value
+    outcome = verify_c12(bundle_from_mapping(raw))
+    checks = {check.name: check.ok for check in outcome.checks}
+    assert checks["capture[0]:gl:cancellation_flags_valid"] is True
+    assert checks["capture[0]:gl:no_cancelled_entries"] is False
+    assert outcome.status == OPEN
+
+
+def test_c12_rejects_a_row_missing_is_cancelled():
+    raw = live()
+    del raw["gl_entries"][0]["is_cancelled"]
+    outcome = verify_c12(bundle_from_mapping(raw))
+    assert outcome.status == OPEN
+    checks = {check.name: check.ok for check in outcome.checks}
+    assert checks["capture[0]:gl:cancellation_flags_valid"] is False
+
+
+@pytest.mark.parametrize("value", [None, "", "not-a-check", 2, 0.0, {}])
+def test_c12_rejects_missing_or_unrecognized_is_cancelled_values(value):
+    raw = live()
+    raw["gl_entries"][0]["is_cancelled"] = value
+    outcome = verify_c12(bundle_from_mapping(raw))
+    assert outcome.status == OPEN
+    checks = {check.name: check.ok for check in outcome.checks}
+    assert checks["capture[0]:gl:cancellation_flags_valid"] is False
+
+
+def test_public_verify_does_not_close_c12_with_one_live_company():
+    (outcome,) = verify(bundle_from_mapping(live()), gates=("C12",))
+    assert outcome.status == OPEN
+    assert "precision:zero_and_three_decimal_companies" in outcome.reason
+
+
+def test_public_verify_requires_additional_c12_captures_from_the_same_site():
+    captures = _zero_and_three_decimal_live_captures()
+    other_site = _update_capture(
+        captures,
+        1,
+        lambda raw: raw.update(site_url="https://another-staging.erp.example.test"),
+    )
+    outcome = _verify_two_captures(other_site)
+    assert outcome.status == OPEN
+    assert "site:consistent" in outcome.reason
+
+
+@pytest.mark.parametrize("capture_index", [0, 1])
+def test_public_verify_rejects_a_cancelled_row_in_either_capture(capture_index):
+    captures = _zero_and_three_decimal_live_captures()
+    changed = _update_capture(
+        captures,
+        capture_index,
+        lambda raw: raw["gl_entries"][0].update(is_cancelled="Yes"),
+    )
+    outcome = _verify_two_captures(changed)
+    assert outcome.status == OPEN
+    assert f"capture[{capture_index}]:gl:no_cancelled_entries" in outcome.reason
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("voucher_type", "Journal Entry"), ("voucher_no", "JV-OTHER")],
+)
+@pytest.mark.parametrize("capture_index", [0, 1])
+def test_public_verify_rejects_wrong_voucher_identity_in_either_capture(capture_index, field, value):
+    captures = _zero_and_three_decimal_live_captures()
+    changed = _update_capture(
+        captures,
+        capture_index,
+        lambda raw: raw["gl_entries"][0].update({field: value}),
+    )
+    outcome = _verify_two_captures(changed)
+    assert outcome.status == OPEN
+    assert f"capture[{capture_index}]:voucher:every_row_attributed" in outcome.reason
+
+
+@pytest.mark.parametrize("capture_index", [0, 1])
+def test_public_verify_rejects_a_missing_cancellation_flag_in_either_capture(capture_index):
+    captures = _zero_and_three_decimal_live_captures()
+
+    def remove_flag(raw):
+        del raw["gl_entries"][0]["is_cancelled"]
+
+    changed = _update_capture(captures, capture_index, remove_flag)
+    outcome = _verify_two_captures(changed)
+    assert outcome.status == OPEN
+    assert f"capture[{capture_index}]:gl:cancellation_flags_valid" in outcome.reason
+
+
+@pytest.mark.parametrize("capture_index", [0, 1])
+@pytest.mark.parametrize("value", [None, "", "unrecognized"])
+def test_public_verify_rejects_invalid_cancellation_values_in_either_capture(capture_index, value):
+    captures = _zero_and_three_decimal_live_captures()
+    changed = _update_capture(
+        captures,
+        capture_index,
+        lambda raw: raw["gl_entries"][0].update(is_cancelled=value),
+    )
+    outcome = _verify_two_captures(changed)
+    assert outcome.status == OPEN
+    assert f"capture[{capture_index}]:gl:cancellation_flags_valid" in outcome.reason
+
+
+def test_public_verify_keeps_c11_scoped_to_the_original_bundle():
+    primary = bundle_from_mapping(live())
+    invalid_additional = bundle_from_mapping(
+        live(gl_entries=[
+            {**row, "debit": 999.00} if index == 0 else row
+            for index, row in enumerate(correct_entries())
+        ])
+    )
+    (outcome,) = verify(
+        primary,
+        gates=("C11",),
+        additional_bundles=(invalid_additional,),
+    )
+    assert outcome.status == CLOSED
 
 
 # -- reading a bundle from disk ----------------------------------------
