@@ -189,31 +189,55 @@ are in the transport rather than in the adapter above it:
   no naming convention changes that. The boundary that holds outside the process is the agency Site
   credential's own role permissions (Gate A18) and the network policy in front of it; neither is
   optional, and neither has been verified against a real Site.
-* **The filters.** `find_documents` and `count_documents` add the agency Company themselves. A caller
-  that supplies a Company filter is checked: a different Company, or an operator that would loosen the
-  result (`!=`, `like`, `in`, `>`), is refused rather than merged.
-* **The answer.** Every returned Company-scoped record is checked against the agency's Company, because
-  a filter is a request and the Site's answer is what a caller actually gets. A row naming another
-  Company, or naming none, is refused. When the caller did not ask for the `company` field, it is
-  fetched for the check and removed again.
+* **Ordinary pages.** `find_documents` and `count_documents` add the agency Company
+  themselves for Company-scoped DocTypes. A caller-supplied Company filter is checked rather than
+  trusted, and each returned Company-scoped row is validated. `list_page` remains ordinary
+  pagination and makes no completeness claim.
+* **Complete sets.** `list_complete`, all `ensure_customer` / `ensure_project` / `ensure_task`
+  pre-reads, and operation-key reconciliation use only
+  `finance_platform_staging.agency_reads.complete_read`, one explicitly named POST endpoint. The old
+  count-plus-page path is not reachable as a fallback. The Site calls permission-aware
+  `frappe.get_list()` exactly once with `start=0`, `page_length=501` and `name asc` ordering. The
+  fixed acceptance maximum is 500; 501 or more visible rows are refused. The existing MariaDB,
+  `REPEATABLE READ`, autocommit-off, active-transaction and InnoDB prerequisites remain enforced.
+  Frappe's normal role/User Permission, owner/share, permission-query and field-level checks run in
+  that single list evaluation, so there are no page-to-page permission re-evaluations. This does not
+  snapshot Redis caches or arbitrary permission-hook state. Duplicate/missing identities, missing
+  requested fields, foreign Company rows and unverifiable prerequisites refuse the operation.
+* **Site authority is independent.** Company-scoped complete reads require the Site setting
+  `finance_platform_staging_agency_company` to match the transport's bound Company. Frappe's
+  `frappe.get_list()` still applies the caller's document permissions, User Permissions, shares and
+  permission-query conditions; the Company setting does not replace them.
 
-The tests are `tests/security/test_agency_company_scoped_reads.py`. They are unit tests against a fake
-Site: no real Site has been read, so nothing here establishes what a Site's own permissions do.
+The tests `tests/security/test_agency_company_scoped_reads.py` and
+`tests/security/test_agency_list_completeness.py` validate the transport contract and execute the
+deployed endpoint against an instrumented fake Frappe API. They prove one `get_list()` invocation,
+the 501-row query arguments and refusal boundaries; they do not execute Frappe's real permission
+engine, Redis cache, MariaDB or Site hooks. No live Site has been tested, so actual permission
+enforcement and the transaction prerequisites remain unverified and Gate A18 stays `BLOCKED`.
 
 ### Updates, and the ownership they require
 
 An update payload that omits `company` says nothing about which Company the document on the Site
-belongs to: the field is simply not changed. So a Company-scoped update first establishes ownership
-through the same authorized, Company-checked read path, and refuses a document that belongs to another
-Company, names none, or cannot be read at all - all before the `PUT` is sent. The response is checked
-again, so an update whose answer names another Company, or names none, is refused rather than reported
-as a successful, verified write. An update therefore needs read authority as well as write authority.
+belongs to: the field is simply not changed. A read followed by a `PUT` cannot close that either: the
+read proves something that may no longer be true when the write lands, and Frappe's REST resource
+routes offer no conditional update on a field value.
 
-This is a precondition check, not a lock. Frappe's REST surface offers no conditional update on a field
-value, so a Company change between that read and the `PUT` is not prevented here. Closing that residual
-needs controls outside this process: the Site's own role permissions (Gate A18, never inspected on a
-real Site) and the network policy in front of it. It is stated here rather than presented as atomicity
-the platform does not have.
+So a Company-scoped document is not written through the resource routes at all. The transport refuses
+that path and sends one named Site-side method instead
+(`finance_platform_staging.company_update.conditional_update`). On Frappe 15 it first verifies
+transactional InnoDB storage, then loads the target with `frappe.get_doc(doctype, name,
+for_update=True)`. It checks Company and document-level write permission against that same locked
+Document object, applies only the existing allowlisted fields and calls normal `save()`. A locking
+current read verifies the saved Company before the row lock is released. It performs no permission
+check by name before locking, no ordinary stale reload and no permission bypass. The client refuses a
+payload outside the allowlist, a response that does not name the transport's Company, or a response
+that does not confirm the change.
+
+What this does not establish: that the Site-side method behaves as documented. It has never run on a
+Site, so the platform treats it as absent until a Site reports it installed and refuses a
+Company-scoped update rather than falling back to the unlocked path. That evidence is Gate A18, and it
+is `BLOCKED`; `docs/security/a18-site-permissions.md` states what would close it.
 
 ### Call sites reviewed, and the ones that stay outside this boundary
 

@@ -59,13 +59,19 @@ For customer `GL Entry`, this includes individual resource GETs as well as list,
 one-name completeness probe: each is a GL read at the request boundary. Non-GL document reads and
 the non-GL metadata probe require document-read. A GL-read grant never substitutes for submit.
 
-**2b. An update must establish ownership, and the limit of that is stated.** A Company-scoped update
-reads the target document through the authorized, Company-checked path before the `PUT` and refuses a
-document belonging to another Company, naming none, or unreadable; the response's Company is validated
-afterwards. This is a precondition, not a lock: Frappe's REST surface has no conditional update on a
-field value, so a change between the read and the write is closed only by the Site's own role
-permissions (Gate A18, never inspected) and the network policy. The platform does not claim atomicity
-it does not have, and an update needs read authority as well as write authority.
+**2b. An update establishes ownership inside the write, not before it.** The first version of this
+decision read the target document before the `PUT` and stated the residual: a read is a precondition,
+not a lock, and a Company change in between was closed only by the Site's role permissions. That is
+true and it is not good enough, so the path changed. A Company-scoped document is no longer written
+through the resource routes: the transport refuses that route and sends one named Site-side method,
+which loads it first with Frappe 15's `frappe.get_doc(doctype, name, for_update=True)`,
+checks Company and document-level write permission against that same locked object, applies only the
+existing allowlisted fields and saves normally. It verifies the saved Company with a locking/current
+read while the row lock is still held. It does not check permission by name before locking, load a
+second ordinary document, bypass permissions or commit manually. The client validates the Company in
+the answer. A Site without the method refuses the update - fail closed - rather than falling back.
+The implementation verifies MariaDB and InnoDB; whether the Site actually provides the lock is Gate
+A18, which needs a real Site and is `BLOCKED`.
 
 **2c. The customer Company is derived from the registry, not the invoice.** The activity resolves
 the requested customer and legal-entity code through `ClientRegistry` to a `SiteBindingInfo` with
@@ -86,6 +92,28 @@ request and validate Company attribution. Malformed response shapes remain `GLRe
 a readable row with missing or foreign Company attribution is an isolation refusal surfaced as
 `GLResultIncomplete`; count/page disagreement and extra rows are also incomplete results. No
 malformed or unreadable response is converted to an empty set.
+
+**2e. A complete agency pre-read is one bounded Frappe permission evaluation, not a page walk.**
+The agency `list_complete`, its identity pre-reads and operation-key reconciliation call only the named
+POST operation `finance_platform_staging.agency_reads.complete_read`. The Site validates its
+DocType, filters and fields, then calls permission-aware `frappe.get_list()` exactly once with
+`start=0`, `page_length=501` and deterministic `name asc` ordering. It accepts 0–500 visible rows
+and refuses immediately when the 501st row is returned. There is no OFFSET loop, page accumulation,
+second COUNT or overflow query.
+
+Frappe 15's `DatabaseQuery.execute()` checks read permission, builds role/User Permission,
+ownership/share and permission-query conditions, applies field-level read permissions and executes
+the list query within this single call. This prevents those effective conditions from being rebuilt
+between pages. It does not make Redis cache values, invalidations or arbitrary hook state part of the
+MariaDB transaction snapshot. The existing MariaDB, autocommit-off, active request transaction,
+session `REPEATABLE READ` and InnoDB prerequisites remain enforced, but they do not snapshot Redis.
+
+Company-scoped reads also require the Site-side
+`finance_platform_staging_agency_company` setting to match the transport Company. Missing or
+duplicate identities, missing requested fields, foreign Company rows, malformed output, or an
+unverifiable prerequisite refuse the whole operation. These are enforced code requirements, not live
+evidence: A18 remains `BLOCKED` until the endpoint's actual Frappe permissions and result boundaries
+are exercised on a real Frappe 15 / MariaDB Site.
 
 Submit routes are bound to the client's configured API version. V2 uses only the v2 document submit
 route and accepts no caller-supplied document body. V1 uses only `frappe.client.submit` with a
