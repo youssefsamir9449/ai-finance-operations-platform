@@ -518,9 +518,156 @@ def test_a_native_create_racing_the_endpoint_still_commits_one_invoice(bench):
         _cleanup(bill_no)
 
 
-# -- C. different identities stay independent --------------------------
+# -- C. identity dimensions remain independent -------------------------
+def _create_temporary_supplier() -> str:
+    """Create one disposable Supplier using the configured Supplier's valid setup values."""
+    _init()
+    import frappe
+
+    try:
+        configured = frappe.db.get_value(
+            "Supplier", SUPPLIER, ["supplier_group", "country"], as_dict=True
+        )
+        if not configured or not configured.get("supplier_group"):
+            pytest.fail("the configured Supplier does not provide a valid Supplier Group fixture")
+        frappe.set_user("Administrator")
+        supplier = frappe.get_doc(
+            {
+                "doctype": "Supplier",
+                "supplier_name": f"Finance Platform Concurrency {uuid.uuid4().hex[:12]}",
+                "supplier_group": configured["supplier_group"],
+                "supplier_type": "Company",
+                "country": configured.get("country"),
+            }
+        )
+        supplier.insert(ignore_permissions=True)
+        frappe.db.commit()
+        return supplier.name
+    except Exception:
+        frappe.db.rollback()
+        raise
+    finally:
+        _destroy()
+
+
+def _delete_temporary_supplier(supplier_name: str) -> None:
+    """Delete only the disposable Supplier created by this test."""
+    _init()
+    import frappe
+
+    try:
+        frappe.set_user("Administrator")
+        if frappe.db.exists("Supplier", supplier_name):
+            frappe.delete_doc("Supplier", supplier_name, force=True, ignore_permissions=True)
+        frappe.db.commit()
+    except Exception:
+        frappe.db.rollback()
+        raise
+    finally:
+        _destroy()
+
+
 @needs_bench
-def test_a_different_supplier_or_company_is_a_different_identity(bench):
+def test_same_company_invoice_number_with_different_suppliers_has_distinct_identities(bench):
+    bill_no = _fresh_bill_no()
+    temporary_supplier = None
+    try:
+        temporary_supplier = _create_temporary_supplier()
+        _init()
+        import frappe
+
+        from finance_platform_erpnext import api
+
+        try:
+            frappe.set_user(INTEGRATION_USER)
+            first = api.ensure_purchase_invoice_draft(
+                company=COMPANY, bill_no=bill_no, supplier=SUPPLIER, document=_document(bill_no)
+            )
+            second = api.ensure_purchase_invoice_draft(
+                company=COMPANY,
+                bill_no=bill_no,
+                supplier=temporary_supplier,
+                document=_document(bill_no, supplier=temporary_supplier),
+            )
+            assert first["outcome"] == "created"
+            assert second["outcome"] == "created"
+            assert second["name"] != first["name"]
+            frappe.db.commit()
+        finally:
+            frappe.db.rollback()
+            _destroy()
+
+        invoices, reservations = _committed(bill_no)
+        assert len(invoices) == 2, invoices
+        assert len(reservations) == 2, reservations
+    finally:
+        _cleanup(bill_no)
+        if temporary_supplier:
+            _delete_temporary_supplier(temporary_supplier)
+
+
+@needs_bench
+def test_same_supplier_invoice_number_in_different_allowlisted_companies_has_distinct_identities(bench):
+    bill_no = _fresh_bill_no()
+    second_company = os.environ.get("FINPLAT_FRAPPE_SECOND_COMPANY", "").strip()
+    if not second_company:
+        pytest.fail("FINPLAT_FRAPPE_SECOND_COMPANY is required for Company-scoped identity verification")
+    if second_company == COMPANY:
+        pytest.fail("FINPLAT_FRAPPE_SECOND_COMPANY must differ from FINPLAT_FRAPPE_COMPANY")
+    _init()
+    import frappe
+
+    from finance_platform_erpnext import api
+
+    try:
+        config = frappe.conf.get("finance_platform_purchase_invoice") or {}
+        allowlist = config.get("companies")
+        if not isinstance(allowlist, (list, tuple)) or second_company not in allowlist:
+            pytest.fail("the integration principal is not configured with the second test Company allowlisted")
+        if not frappe.db.exists("Company", second_company):
+            pytest.fail(f"the configured second test Company {second_company!r} does not exist")
+        frappe.set_user(INTEGRATION_USER)
+        first = api.ensure_purchase_invoice_draft(
+            company=COMPANY, bill_no=bill_no, supplier=SUPPLIER, document=_document(bill_no)
+        )
+        second = api.ensure_purchase_invoice_draft(
+            company=second_company,
+            bill_no=bill_no,
+            supplier=SUPPLIER,
+            document=_document(bill_no, company=second_company),
+        )
+        assert first["outcome"] == "created"
+        assert second["outcome"] == "created"
+        assert first["name"] != second["name"]
+        frappe.db.commit()
+    finally:
+        frappe.db.rollback()
+        _destroy()
+
+    try:
+        invoices, reservations = _committed(bill_no)
+        assert len(invoices) == 2, invoices
+        assert len(reservations) == 2, reservations
+        _init()
+        import frappe
+        rows = frappe.get_all(
+            "Purchase Invoice",
+            filters={"bill_no": bill_no},
+            fields=["name", "company", "supplier"],
+        )
+        assert {row["company"] for row in rows} == {COMPANY, second_company}
+        assert {row["supplier"] for row in rows} == {SUPPLIER}
+    finally:
+        try:
+            frappe.db.rollback()
+        except Exception:
+            pass
+        _destroy()
+        _cleanup(bill_no)
+
+
+@needs_bench
+def test_exact_duplicate_identity_returns_the_single_existing_draft_owner(bench):
     bill_no = _fresh_bill_no()
     try:
         _init()
@@ -528,27 +675,24 @@ def test_a_different_supplier_or_company_is_a_different_identity(bench):
 
         from finance_platform_erpnext import api
 
-        frappe.set_user(INTEGRATION_USER)
-        first = api.ensure_purchase_invoice_draft(
-            company=COMPANY, bill_no=bill_no, supplier=SUPPLIER, document=_document(bill_no)
-        )
-        # Same number, another supplier: allowed.
-        other_supplier = frappe.get_all(
-            "Supplier", filters={"name": ("!=", SUPPLIER)}, pluck="name", limit_page_length=1
-        )
-        if not other_supplier:
+        try:
+            frappe.set_user(INTEGRATION_USER)
+            first = api.ensure_purchase_invoice_draft(
+                company=COMPANY, bill_no=bill_no, supplier=SUPPLIER, document=_document(bill_no)
+            )
+            second = api.ensure_purchase_invoice_draft(
+                company=COMPANY, bill_no=bill_no, supplier=SUPPLIER, document=_document(bill_no)
+            )
+            assert first["outcome"] == "created"
+            assert second["outcome"] == "existing"
+            assert second["name"] == first["name"]
+            frappe.db.commit()
+        finally:
             frappe.db.rollback()
-            pytest.skip("the Site has no second Supplier to prove supplier-scoped identity")
-        second = api.ensure_purchase_invoice_draft(
-            company=COMPANY,
-            bill_no=bill_no,
-            supplier=other_supplier[0],
-            document=_document(bill_no, supplier=other_supplier[0]),
-        )
-        assert second["outcome"] == "created"
-        assert second["name"] != first["name"]
-        frappe.db.commit()
-        _destroy()
+            _destroy()
+        invoices, reservations = _committed(bill_no)
+        assert invoices == [first["name"]]
+        assert len(reservations) == 1
     finally:
         _cleanup(bill_no)
 
