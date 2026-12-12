@@ -46,19 +46,33 @@ PostgreSQL for these supported ERPNext releases rather than advertising an unver
 ready. Revisit PostgreSQL only after ERPNext officially supports it on a released branch and this
 project adds that release to its tested version matrix.
 
-The MariaDB v15/v16 minimums above follow the current Frappe installation prerequisites. MariaDB's
-default `REPEATABLE READ` is the case the winner-recovery locking read is intended to handle.
+The MariaDB v15/v16 minimums above follow the current Frappe installation prerequisites. Isolation
+detection is version-aware: MariaDB releases before 11.1 are queried through `tx_isolation`, while
+11.1 and later are queried through `transaction_isolation`. The selected value is read from the
+active session; an unknown version, missing value or database error fails readiness.
+
+Winner recovery uses current locking reads for both the reservation and its owning Purchase Invoice.
+MariaDB's `innodb_snapshot_isolation` changes that behavior: when the variable is ON, a locking
+read for a row outside the transaction's earlier read view can raise `ER_CHECKREAD` and roll back
+the transaction. The implementation does not change a server setting automatically. Where the
+variable exists, the deployment must explicitly configure `innodb_snapshot_isolation=OFF` and
+Capability verifies the actual session value. Releases before the variable's introduction report
+`not_available` only when that release is known not to contain it. MariaDB 11.8 defaults this
+setting to ON, so an unconfigured 11.8 Site is not ready for this capability.
 
 The read-only `purchase_invoice_identity_capability` endpoint verifies the real framework version,
-database engine/version/isolation, installed DocType metadata, physical table columns and primary
-key, and the successful backfill Patch Log entry. It then scans current Purchase Invoices and
-reservations to prove every current complete identity has the reservation naming that invoice.
-That coverage scan is important after an uninstall/reinstall: the Patch Log may remain even though
-Frappe drops the app's DocType table. Historical reservations are allowed to remain after an invoice
-identity changes or the invoice is deleted; they continue to lock the old identity.
+database engine/version/isolation/snapshot-isolation state, installed DocType metadata, physical
+table columns and primary key, runtime-merged Purchase Invoice validate hook, and successful
+backfill Patch Log entry. The hook check reads Frappe's merged runtime
+`get_hooks("doc_events", {})` registry and resolves the exact handler; it does not treat the
+presence of `hooks.py` as proof the running Site loaded it. The endpoint then scans current
+Purchase Invoices and reservations to prove every current complete identity has the reservation
+naming that invoice. Historical reservations are allowed to remain after an invoice identity
+changes or the invoice is deleted; they continue to lock the old identity.
 
-Capability contract v2 returns `ready=true` only after these checks. The endpoint does not run or
-repair a migration. Call it with the configured integration principal through
+Capability contract v3 returns `ready=true` only after these checks, including
+`innodb_snapshot_isolation=OFF` where that variable exists. The endpoint does not run or repair a
+migration. Call it with the configured integration principal through
 `GET /api/method/finance_platform_erpnext.api.purchase_invoice_identity_capability`. The Platform
 also checks every required field and fails closed if any fact is absent, inconsistent or unsupported.
 
@@ -192,7 +206,17 @@ reservation protocol, the patch's duplicate refusal - is covered by tests that r
 `tests/unit/test_site_extension_identity.py`.
 
 The property that actually matters - two independent transactions cannot commit two Purchase
-Invoices with the same identity - can only be shown against a real Frappe bench with the supported MariaDB configuration. PostgreSQL
-is explicitly rejected for ERPNext v15/v16 and is not a release target. Those tests are in `tests/integration/test_purchase_invoice_identity_concurrency.py` and
-skip unless a bench is configured. **Until they have run against the target Frappe version and
-database engine, the race is not proven closed, and release gate C14 stays open.**
+Invoices with the same identity - can only be shown against a real Frappe Bench with the supported
+MariaDB configuration and `innodb_snapshot_isolation=OFF` where that variable exists. PostgreSQL
+is explicitly rejected for ERPNext v15/v16 and is not a release target. The live harness uses
+version-aware isolation inspection shared with Capability, records the actual snapshot setting,
+runtime hook state, worker connection IDs, persisted counts, workflow run ID and commit SHA, and
+requires five scenarios exactly once. The hosted structure job does not run this job; the
+concurrency job is manual-dispatch-only on the configured self-hosted Bench runner and fails on
+skips or missing/invalid evidence.
+
+The live harness currently invokes the Site Python API directly and races it against native
+`Document.insert()`; it does not prove the real Platform HTTP boundary, Frappe REST
+authentication, Desk/REST routing, customer-Site installation or a customer Backfill. No real
+Bench evidence has been obtained in this review. **The race is not yet proven closed and release
+gates C13 and C14 stay open.**
