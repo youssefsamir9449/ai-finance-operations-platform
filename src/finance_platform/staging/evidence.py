@@ -66,11 +66,9 @@ def build(
             raise ValueError(
                 f"{result.gate} cannot be reported CLOSED without authenticated live Site evidence"
             )
-        if result.origin == "site" and origin != "site":
-            raise ValueError("gate provenance claims a Site but the evidence source is not authenticated")
-        if origin == "site" and result.origin not in ("site", "not-applicable"):
+        if result.origin != origin and result.origin != "not-applicable":
             raise ValueError(
-                f"{result.gate} provenance ({result.origin}) contradicts the authenticated Site report"
+                f"{result.gate} provenance ({result.origin}) contradicts evidence source ({origin})"
             )
 
     stamp = (now or datetime.now(tz=timezone.utc)).isoformat()
