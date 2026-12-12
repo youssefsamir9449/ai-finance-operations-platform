@@ -257,6 +257,133 @@ def test_the_shipped_migration_creates_the_same_schema(tmp_path):
     } <= tables
 
 
+# -- one snapshot per read --------------------------------------------
+def _original_binding() -> CustomerRecord:
+    return CustomerRecord(
+        customer_id="cust-a",
+        site=ErpNextSiteBinding(
+            site_name="acme",
+            base_url="https://acme.erp.example.test",
+            secret_path="secret/finplat/customers/acme",
+            legal_entities=(
+                LegalEntity(
+                    code="ATL",
+                    name="Acme Trading LLC",
+                    country="US",
+                    currency="USD",
+                    payable_account="Creditors - ATL",
+                    default_tax_account="Tax - ATL",
+                    default_expense_account="Expenses - ATL",
+                    default_cost_center="Main - ATL",
+                    default_project="PROJ-ATL",
+                ),
+            ),
+            company_currency="USD",
+        ),
+        euron=EuronBinding(project_id="euron-project-a", agent_ids=("agent-1", "agent-2")),
+        agency=AgencyReferences(
+            crm_organization="Acme Org",
+            crm_contact="Acme Contact",
+            crm_deal="Acme Deal",
+            erpnext_customer="CUST-0001",
+            agency_project="PROJ-0001",
+        ),
+    )
+
+
+def _replacement_binding() -> CustomerRecord:
+    return CustomerRecord(
+        customer_id="cust-a",
+        site=ErpNextSiteBinding(
+            site_name="beta",
+            base_url="https://beta.erp.example.test",
+            secret_path="secret/finplat/customers/beta",
+            legal_entities=(
+                LegalEntity(
+                    code="BTL",
+                    name="Beta Logistics LLC",
+                    country="DE",
+                    currency="EUR",
+                    payable_account="Creditors - BTL",
+                    default_tax_account="Tax - BTL",
+                    default_expense_account="Expenses - BTL",
+                    default_cost_center="Main - BTL",
+                    default_project="PROJ-BTL",
+                ),
+            ),
+            company_currency="EUR",
+        ),
+        euron=EuronBinding(project_id="euron-project-beta", agent_ids=("agent-beta",)),
+        agency=AgencyReferences(
+            crm_organization="Beta Org",
+            crm_contact="Beta Contact",
+            crm_deal="Beta Deal",
+            erpnext_customer="CUST-0002",
+            agency_project="PROJ-0002",
+        ),
+    )
+
+
+def test_a_binding_is_read_from_one_snapshot_while_a_replacement_commits(tmp_path):
+    """A replacement that commits between the SELECTs cannot yield a half-old, half-new record.
+
+    WAL mode is what makes the race reachable: a writer may commit while a reader holds its
+    snapshot. The reader here replaces the whole binding after it has read the customer row and
+    before it reads the Site, the legal entities and the agents. If the four reads were separate
+    transactions the record would mix the two bindings; inside one read transaction it is the
+    original binding, whole.
+    """
+    path = tmp_path / "registry.sqlite3"
+    original = _original_binding()
+    SqlClientRegistry(path).add(original)
+    setup = sqlite3.connect(path)
+    try:
+        assert setup.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+    finally:
+        setup.close()
+
+    writer = SqlClientRegistry(path)
+    replaced: list[str] = []
+
+    class InterleavedReader(SqlClientRegistry):
+        """A reader whose competing replacement runs after the customer row has been read."""
+
+        def _connect(self) -> sqlite3.Connection:
+            connection = super()._connect()
+            connection.set_trace_callback(self._before_the_site_read)
+            return connection
+
+        def _before_the_site_read(self, statement: str) -> None:
+            if replaced or "FROM registry_sites" not in statement:
+                return
+            replaced.append(statement)
+            writer.add(_replacement_binding())
+
+    restored = InterleavedReader(path).get("cust-a")
+
+    assert replaced, "the replacement never committed, so the interleaving was not exercised"
+    assert restored.site.site_name == "acme"
+    assert restored.site.base_url == "https://acme.erp.example.test"
+    assert restored.site.secret_path == "secret/finplat/customers/acme"
+    assert [entity.code for entity in restored.site.legal_entities] == ["ATL"]
+    entity = restored.site.legal_entities[0]
+    assert entity.payable_account == "Creditors - ATL"
+    assert entity.default_tax_account == "Tax - ATL"
+    assert entity.default_expense_account == "Expenses - ATL"
+    assert entity.default_cost_center == "Main - ATL"
+    assert entity.default_project == "PROJ-ATL"
+    assert restored.euron.project_id == "euron-project-a"
+    assert restored.euron.agent_ids == ("agent-1", "agent-2")
+    assert restored.agency.crm_organization == "Acme Org"
+    assert restored.agency.crm_contact == "Acme Contact"
+    assert restored.agency.crm_deal == "Acme Deal"
+    assert restored.agency.erpnext_customer == "CUST-0001"
+    assert restored.agency.agency_project == "PROJ-0001"
+    assert restored == original
+    # The writer really committed, so a later read sees the replacement.
+    assert SqlClientRegistry(path).get("cust-a") == _replacement_binding()
+
+
 # -- composition ------------------------------------------------------
 def test_staging_without_a_registry_refuses_to_compose():
     with pytest.raises(Exception):

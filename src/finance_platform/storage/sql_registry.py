@@ -115,6 +115,11 @@ class SqlClientRegistry:
     def get(self, customer_id: str) -> CustomerRecord:
         connection = self._connect()
         try:
+            # One explicit read transaction, so all four queries below observe the same database
+            # snapshot. In autocommit mode each SELECT is its own implicit transaction, and a
+            # concurrent `add()` that commits a replacement between them would let this method
+            # return a binding that is half the old one and half the new one.
+            connection.execute("BEGIN")
             row = connection.execute(
                 "SELECT * FROM registry_customers WHERE customer_id = ?", (customer_id,)
             ).fetchone()
@@ -132,9 +137,12 @@ class SqlClientRegistry:
                 "ORDER BY position, agent_id",
                 (customer_id,),
             ).fetchall()
+            connection.execute("COMMIT")
         except UnknownCustomer:
+            _rollback(connection)
             raise
         except sqlite3.Error as exc:
+            _rollback(connection)
             raise RegistryUnavailable(
                 f"the binding for customer {customer_id} could not be read: {exc}"
             ) from exc
@@ -285,6 +293,16 @@ class SqlClientRegistry:
         finally:
             connection.close()
         return cursor.rowcount > 0
+
+
+def _rollback(connection: sqlite3.Connection) -> None:
+    """End a read transaction without masking the reason for leaving it."""
+    if not connection.in_transaction:
+        return
+    try:
+        connection.execute("ROLLBACK")
+    except sqlite3.Error:  # pragma: no cover - a dead connection has nothing left to undo
+        pass
 
 
 def _entity(row: sqlite3.Row) -> LegalEntity:
