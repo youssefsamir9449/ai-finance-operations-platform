@@ -282,7 +282,7 @@ def _probe_method(operator: SiteOperator, config: StagingConfig, method: str) ->
 def _extension_reported_version(operator: SiteOperator, config: StagingConfig) -> Check:
     """What the app itself says its version is, beside what the Bench reports for it."""
     try:
-        answer = operator.call(f"{config.extension.name}.api.version")
+        answer = operator.call(extension_api_method(config.extension.name, "version"), params={})
     except SiteUnavailable as exc:
         return Check("extension:reported_version", False, str(exc))
     reported = answer.get("version") if isinstance(answer, Mapping) else None
