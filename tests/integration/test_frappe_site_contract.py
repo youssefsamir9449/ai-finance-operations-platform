@@ -22,8 +22,11 @@ Optional negative authorization probes:
 
 from __future__ import annotations
 
+import copy
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 
 import pytest
 
@@ -33,6 +36,7 @@ from finance_platform.domain.precision import (
     resolve_gl_entry_precision,
 )
 from finance_platform.domain.gl import GL_ENTRY_FIELDS
+from finance_platform.staging import deploy as deploy_module
 from finance_platform.staging.config import extension_api_method
 from finance_platform.staging.site import HttpSiteOperator, SiteFacts, SiteUnavailable, parse_versions
 
@@ -54,7 +58,10 @@ except ValueError:
 UNREGISTERED_USER = os.environ.get("FINPLAT_FRAPPE_UNREGISTERED_USER", "")
 UNAUTHORIZED_KEY = os.environ.get("FINPLAT_FRAPPE_UNAUTHORIZED_API_KEY", "")
 UNAUTHORIZED_SECRET = os.environ.get("FINPLAT_FRAPPE_UNAUTHORIZED_API_SECRET", "")
-ALLOW_MUTATING_LIVE_TESTS = os.environ.get("FINPLAT_STAGING_ALLOW_MUTATING_LIVE_TESTS") == "1"
+ALLOW_MUTATING_LIVE_TESTS = (
+    os.environ.get("FINPLAT_STAGING_ALLOW_MUTATING_LIVE_TESTS") == "1"
+    and os.environ.get("FINPLAT_STAGING_DISPOSABLE_SITE_CONFIRMED") == "1"
+)
 
 needs_site = pytest.mark.skipif(
     not (SITE_URL and API_KEY and API_SECRET),
@@ -89,8 +96,8 @@ needs_integration_users = pytest.mark.skipif(
 needs_live_mutation = pytest.mark.skipif(
     not ALLOW_MUTATING_LIVE_TESTS,
     reason=(
-        "mutating Frappe integration test skipped: set FINPLAT_STAGING_ALLOW_MUTATING_LIVE_TESTS=1 "
-        "only on a disposable staging Site with dedicated integration accounts"
+        "mutating Frappe integration test skipped: both FINPLAT_STAGING_ALLOW_MUTATING_LIVE_TESTS=1 "
+        "and FINPLAT_STAGING_DISPOSABLE_SITE_CONFIRMED=1 are required after explicit operator confirmation"
     ),
 )
 needs_unregistered = pytest.mark.skipif(
@@ -111,6 +118,96 @@ def site() -> HttpSiteOperator:
     # The default transport is intentional. Injected httpx clients are test transports and cannot
     # establish a production Site attestation.
     return HttpSiteOperator(SITE_URL, api_key=API_KEY, api_secret=API_SECRET)
+
+
+def _restore_original_from_actual_state(
+    site: HttpSiteOperator, users_json: str, original: dict
+) -> None:
+    """Restore only from a fresh, successful Site read-back; never guess a CAS precondition."""
+    method = extension_api_method(EXTENSION, "user_state")
+    current = site.call(method, params={"users": users_json})
+    if not isinstance(current, dict) or set(current) != set(original):
+        raise SiteUnavailable(
+            "cleanup refused: the current integration-user state could not be established; "
+            "manual reconciliation is required"
+        )
+    if current != original:
+        site.call(
+            extension_api_method(EXTENSION, "restore_state"),
+            params={
+                "state": json.dumps(original, sort_keys=True),
+                "expected_current": json.dumps(current, sort_keys=True),
+            },
+        )
+    final = site.call(method, params={"users": users_json})
+    if final != original:
+        raise SiteUnavailable(
+            "cleanup could not confirm the original Site state; manual reconciliation is required"
+        )
+
+
+def _validate_live_baseline(site: HttpSiteOperator, users_json: str) -> dict:
+    """Capture a complete restorable state before the first mutating request."""
+    original = site.call(
+        extension_api_method(EXTENSION, "user_state"), params={"users": users_json}
+    )
+    expected_names = {entry["user"] for entry in INTEGRATION_USERS}
+    if not isinstance(original, dict) or set(original) != expected_names:
+        pytest.skip("live mutation test skipped: user_state did not return the exact integration-user set")
+    permission_fields = {
+        "name", "user", "allow", "for_value", "apply_to_all_doctypes",
+        "applicable_for", "is_default", "hide_descendants",
+    }
+    allowed_roles = {
+        "Accounts User", "Accounts Manager", "Sales User",
+        "Purchase User", "Stock User", "Report Manager",
+    }
+    for user, state in original.items():
+        if not isinstance(state, dict) or set(state) != {"roles", "company_permissions"}:
+            pytest.skip(f"live mutation test skipped: {user} has incomplete baseline state")
+        if (
+            not isinstance(state["roles"], list)
+            or set(state["roles"]) - allowed_roles
+            or not isinstance(state["company_permissions"], list)
+            or any(not isinstance(row, dict) or set(row) != permission_fields
+                   for row in state["company_permissions"])
+        ):
+            pytest.skip(f"live mutation test skipped: {user} has non-restorable baseline permissions or roles")
+        for row in state["company_permissions"]:
+            if row.get("user") != user or row.get("allow") != "Company":
+                pytest.skip(f"live mutation test skipped: {user} has a foreign Company permission row")
+            if not site.read(
+                "Company",
+                filters=[["name", "=", row["for_value"]]],
+                fields=["name"],
+                limit=1,
+            ):
+                pytest.skip(
+                    f"live mutation test skipped: baseline Company {row['for_value']} does not exist"
+                )
+    return original
+
+
+def _non_company_rows(site: HttpSiteOperator, users_json: str, expected_names: set[str]) -> dict:
+    rows = site.call(
+        extension_api_method(EXTENSION, "non_company_permissions"),
+        params={"users": users_json},
+    )
+    assert isinstance(rows, dict) and set(rows) == expected_names
+    for user, user_rows in rows.items():
+        assert isinstance(user_rows, list)
+        assert all(
+            isinstance(row, dict)
+            and set(row) == {
+                "name", "user", "allow", "for_value", "apply_to_all_doctypes",
+                "applicable_for", "is_default", "hide_descendants",
+            }
+            and row["user"] == user
+            and row["allow"] != "Company"
+            for row in user_rows
+        )
+        assert [row["name"] for row in user_rows] == sorted(row["name"] for row in user_rows)
+    return rows
 
 
 @needs_site
@@ -331,8 +428,9 @@ def test_real_apply_and_restore_round_trip_complete_frappe_permission_state(
                 limit=1,
             ), f"baseline Company {row['for_value']} no longer exists"
 
-    expected_current = None
+    mutation_started = False
     try:
+        mutation_started = True
         applied = site.call(
             extension_api_method(EXTENSION, "apply_permissions"),
             params={"users": users_json},
@@ -340,13 +438,15 @@ def test_real_apply_and_restore_round_trip_complete_frappe_permission_state(
         assert isinstance(applied, dict) and set(applied) == {"applied", "state"}
         assert applied["applied"] == [entry["user"] for entry in INTEGRATION_USERS]
 
-        # Use an independent Site read-back as the compare-and-swap precondition.
+        # Use a separate authenticated request as the exact compare-and-swap precondition.
         expected_current = site.call(
             extension_api_method(EXTENSION, "user_state"),
             params={"users": users_json},
         )
         assert isinstance(expected_current, dict) and set(expected_current) == expected_names
         assert applied["state"] == expected_current
+        if expected_current == original:
+            pytest.skip("live CAS transition skipped: apply_permissions produced no state change")
 
         isolation = site.call(
             extension_api_method(EXTENSION, "isolation"),
@@ -356,17 +456,16 @@ def test_real_apply_and_restore_round_trip_complete_frappe_permission_state(
         assert set(isolation["per_user"]) == expected_names
         assert all(item["ok"] is True for item in isolation["per_user"].values())
 
-        # A stale but structurally valid expected state must conflict, and must not change the Site.
-        stale_expected = json.loads(json.dumps(expected_current))
+        # A stale but structurally valid expected state must conflict without partial mutation.
+        stale_expected = copy.deepcopy(expected_current)
         first_user = INTEGRATION_USERS[0]["user"]
-        first_row = stale_expected[first_user]["company_permissions"][0]
-        first_row["hide_descendants"] = 0 if first_row["hide_descendants"] == 1 else 1
+        stale_expected[first_user]["roles"] = []
         with pytest.raises(SiteUnavailable, match=r"answered 409.*rollback conflict"):
             site.call(
                 extension_api_method(EXTENSION, "restore_state"),
                 params={
-                    "state": json.dumps(original),
-                    "expected_current": json.dumps(stale_expected),
+                    "state": json.dumps(original, sort_keys=True),
+                    "expected_current": json.dumps(stale_expected, sort_keys=True),
                 },
             )
         after_conflict = site.call(
@@ -375,22 +474,314 @@ def test_real_apply_and_restore_round_trip_complete_frappe_permission_state(
         )
         assert after_conflict == expected_current
     finally:
-        # Never guess a post-deployment state if the independent read-back was not obtained.
-        # In that case the disposable Site requires operator reconciliation.
-        if expected_current is not None:
-            restored = site.call(
-                extension_api_method(EXTENSION, "restore_state"),
-                params={
-                    "state": json.dumps(original),
-                    "expected_current": json.dumps(expected_current),
-                },
+        if mutation_started:
+            _restore_original_from_actual_state(site, users_json, original)
+
+
+@needs_site
+def test_live_mariadb_runtime_reports_the_facts_used_by_restore_state(
+    site: HttpSiteOperator,
+) -> None:
+    facts = site.probe()
+    assert facts.frappe_version.split(".")[0] == "15", facts.frappe_version
+    assert facts.version_of(EXTENSION) == EXTENSION_VERSION, facts.app_versions
+    runtime = site.call(extension_api_method(EXTENSION, "mariadb_runtime"), params={})
+    assert isinstance(runtime, dict)
+    assert runtime.get("db_type") == "mariadb"
+    assert isinstance(runtime.get("server_version"), str) and runtime["server_version"].strip()
+    assert str(runtime.get("transaction_isolation", "")).upper().replace("_", "-") == "REPEATABLE-READ"
+    assert runtime.get("table_engines") == {
+        "tabUser": "INNODB",
+        "tabHas Role": "INNODB",
+        "tabUser Permission": "INNODB",
+    }
+    index = runtime.get("user_permission_index")
+    assert isinstance(index, dict)
+    assert isinstance(index.get("index_name"), str) and index["index_name"]
+    assert index.get("index_type") == "BTREE"
+    assert isinstance(index.get("columns"), list) and index["columns"]
+    assert index["columns"][0] == "user"
+    assert all(isinstance(column, str) and column for column in index["columns"])
+
+
+@needs_site
+@needs_integration_users
+def test_live_non_company_user_permissions_are_readable_for_the_exact_allowlist(
+    site: HttpSiteOperator,
+) -> None:
+    users_json = json.dumps(INTEGRATION_USERS)
+    expected_names = {entry["user"] for entry in INTEGRATION_USERS}
+    before = _non_company_rows(site, users_json, expected_names)
+    assert isinstance(before, dict) and set(before) == expected_names
+    # This is read-only evidence. An empty set is not preservation evidence.
+    total_rows = sum(len(rows) for rows in before.values())
+    assert total_rows >= 0
+
+
+@needs_site
+@needs_integration_users
+@needs_live_mutation
+def test_live_apply_and_restore_preserves_non_company_user_permissions(
+    site: HttpSiteOperator,
+) -> None:
+    users_json = json.dumps(INTEGRATION_USERS)
+    expected_names = {entry["user"] for entry in INTEGRATION_USERS}
+    original = _validate_live_baseline(site, users_json)
+    unrelated_before = _non_company_rows(site, users_json, expected_names)
+    total_rows = sum(len(rows) for rows in unrelated_before.values())
+    if total_rows == 0:
+        pytest.skip(
+            "non-Company preservation test skipped: the disposable Site has no non-Company "
+            "User Permission records for the configured integration accounts"
+        )
+
+    mutation_started = False
+    try:
+        mutation_started = True
+        applied = site.call(
+            extension_api_method(EXTENSION, "apply_permissions"),
+            params={"users": users_json},
+        )
+        assert isinstance(applied, dict) and set(applied) == {"applied", "state"}
+        current = site.call(
+            extension_api_method(EXTENSION, "user_state"), params={"users": users_json}
+        )
+        assert applied["state"] == current
+        assert _non_company_rows(site, users_json, expected_names) == unrelated_before
+
+        site.call(
+            extension_api_method(EXTENSION, "restore_state"),
+            params={
+                "state": json.dumps(original, sort_keys=True),
+                "expected_current": json.dumps(current, sort_keys=True),
+            },
+        )
+        final = site.call(
+            extension_api_method(EXTENSION, "user_state"), params={"users": users_json}
+        )
+        assert final == original
+        unrelated_after_restore = _non_company_rows(site, users_json, expected_names)
+        assert unrelated_after_restore == unrelated_before
+    finally:
+        if mutation_started:
+            _restore_original_from_actual_state(site, users_json, original)
+
+
+@needs_site
+@needs_integration_users
+@needs_live_mutation
+def test_live_mariadb_concurrent_restore_requests_are_compare_and_swap_serialized(
+    site: HttpSiteOperator,
+) -> None:
+    users_json = json.dumps(INTEGRATION_USERS)
+    expected_names = {entry["user"] for entry in INTEGRATION_USERS}
+    original = _validate_live_baseline(site, users_json)
+    non_company_before = _non_company_rows(site, users_json, expected_names)
+    if sum(len(rows) for rows in non_company_before.values()) == 0:
+        pytest.skip(
+            "concurrent CAS test skipped: at least one real non-Company User Permission row "
+            "is required to verify that concurrent restores leave unrelated records untouched"
+        )
+    if len(INTEGRATION_USERS) < 2:
+        pytest.skip(
+            "concurrent CAS test skipped: at least two dedicated integration users are required "
+            "to construct two distinct full target states without inventing role assignments"
+        )
+
+    mutation_started = False
+    try:
+        mutation_started = True
+        applied = site.call(
+            extension_api_method(EXTENSION, "apply_permissions"),
+            params={"users": users_json},
+        )
+        assert isinstance(applied, dict) and set(applied) == {"applied", "state"}
+        expected_current = site.call(
+            extension_api_method(EXTENSION, "user_state"), params={"users": users_json}
+        )
+        assert applied["state"] == expected_current
+        if expected_current == original:
+            pytest.skip(
+                "concurrent CAS test skipped: apply_permissions produced no state transition, "
+                "so there is no changed state against which to race"
             )
-            after_restore = site.call(
-                extension_api_method(EXTENSION, "user_state"),
-                params={"users": users_json},
+
+        first_user, second_user = INTEGRATION_USERS[0]["user"], INTEGRATION_USERS[1]["user"]
+        target_a = copy.deepcopy(expected_current)
+        target_b = copy.deepcopy(expected_current)
+        target_a[first_user]["roles"] = []
+        target_b[second_user]["roles"] = []
+        assert target_a != target_b
+        assert target_a != expected_current and target_b != expected_current
+        for candidate in (target_a, target_b):
+            assert set(candidate) == expected_names
+            for user, state in candidate.items():
+                assert set(state) == {"roles", "company_permissions"}
+                assert isinstance(state["roles"], list)
+                assert set(state["roles"]).issubset({
+                    "Accounts User", "Accounts Manager", "Sales User",
+                    "Purchase User", "Stock User", "Report Manager",
+                })
+                assert state["company_permissions"] == expected_current[user]["company_permissions"]
+
+        barrier = Barrier(3)
+
+        def restore_competing_target(target: dict) -> tuple[str, object]:
+            independent_operator = HttpSiteOperator(
+                SITE_URL, api_key=API_KEY, api_secret=API_SECRET
             )
-            assert restored == {"restored": after_restore}
-            assert after_restore == original
+            barrier.wait(timeout=20)
+            try:
+                answer = independent_operator.call(
+                    extension_api_method(EXTENSION, "restore_state"),
+                    params={
+                        "state": json.dumps(target, sort_keys=True),
+                        "expected_current": json.dumps(expected_current, sort_keys=True),
+                    },
+                )
+                return ("success", answer)
+            except SiteUnavailable as exc:
+                return ("refused", str(exc))
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            futures = [
+                executor.submit(restore_competing_target, candidate)
+                for candidate in (target_a, target_b)
+            ]
+            barrier.wait(timeout=20)
+            outcomes = [future.result(timeout=60) for future in futures]
+
+        successes = [answer for status, answer in outcomes if status == "success"]
+        refusals = [answer for status, answer in outcomes if status == "refused"]
+        assert len(successes) == 1, outcomes
+        assert len(refusals) == 1, outcomes
+        assert "answered 409" in refusals[0] and "rollback conflict" in refusals[0]
+        winning_targets = [
+            target for target in (target_a, target_b)
+            if successes[0] == {"restored": target}
+        ]
+        assert len(winning_targets) == 1
+
+        final = site.call(
+            extension_api_method(EXTENSION, "user_state"), params={"users": users_json}
+        )
+        assert final == winning_targets[0]
+        assert _non_company_rows(site, users_json, expected_names) == non_company_before
+    finally:
+        if mutation_started:
+            _restore_original_from_actual_state(site, users_json, original)
+
+
+@needs_site
+@needs_integration_users
+@needs_live_mutation
+def test_live_client_rollback_uses_confirmed_journal_state_and_reads_back_site(
+    site: HttpSiteOperator, tmp_path,
+) -> None:
+    users_json = json.dumps(INTEGRATION_USERS)
+    expected_names = {entry["user"] for entry in INTEGRATION_USERS}
+    original = _validate_live_baseline(site, users_json)
+    mutation_started = False
+    journal_path = tmp_path / "confirmed-deployment-journal.json"
+    try:
+        mutation_started = True
+        applied = site.call(
+            extension_api_method(EXTENSION, "apply_permissions"),
+            params={"users": users_json},
+        )
+        assert isinstance(applied, dict) and set(applied) == {"applied", "state"}
+        post_apply = site.call(
+            extension_api_method(EXTENSION, "user_state"), params={"users": users_json}
+        )
+        assert set(post_apply) == expected_names
+        assert applied["state"] == post_apply
+        if post_apply == original:
+            pytest.skip(
+                "client rollback test skipped: apply_permissions produced no state transition, "
+                "so a confirmed rollback precondition cannot be distinguished from the snapshot"
+            )
+
+        confirmed_entry = deploy_module.JournalEntry(
+            step=deploy_module.APPLY_PERMISSIONS,
+            method=extension_api_method(EXTENSION, "apply_permissions"),
+            params={"users": users_json},
+            state=deploy_module.CONFIRMED,
+            detail="live apply independently confirmed",
+            verified_by="separate authenticated user_state read-back",
+            readback=copy.deepcopy(post_apply),
+        )
+        journal = deploy_module.Journal(
+            site=SITE_URL.rstrip("/"),
+            extension=EXTENSION,
+            extension_version=EXTENSION_VERSION,
+            entries=(confirmed_entry,),
+            snapshot=copy.deepcopy(original),
+            snapshot_version=2,
+        )
+        journal_path.write_text(json.dumps(journal.to_json(), sort_keys=True), encoding="utf-8")
+        persisted_journal = deploy_module.load_journal(journal_path)
+        assert persisted_journal.to_json() == journal.to_json()
+
+        stale_readback = copy.deepcopy(post_apply)
+        stale_readback[INTEGRATION_USERS[0]["user"]]["roles"] = []
+        stale_journal = deploy_module.Journal(
+            site=journal.site,
+            extension=journal.extension,
+            extension_version=journal.extension_version,
+            entries=(deploy_module.JournalEntry(
+                step=deploy_module.APPLY_PERMISSIONS,
+                method=confirmed_entry.method,
+                params=confirmed_entry.params,
+                state=deploy_module.CONFIRMED,
+                verified_by=confirmed_entry.verified_by,
+                readback=stale_readback,
+            ),),
+            snapshot=journal.snapshot,
+            snapshot_version=journal.snapshot_version,
+        )
+        journal_bytes = journal_path.read_bytes()
+        with pytest.raises(SiteUnavailable, match=r"answered 409.*rollback conflict"):
+            deploy_module.rollback(stale_journal, operator=site)
+        after_stale = site.call(
+            extension_api_method(EXTENSION, "user_state"), params={"users": users_json}
+        )
+        assert after_stale == post_apply
+        assert journal_path.read_bytes() == journal_bytes
+
+        attempted_journal = deploy_module.Journal(
+            site=journal.site,
+            extension=journal.extension,
+            extension_version=journal.extension_version,
+            entries=(deploy_module.JournalEntry(
+                step=deploy_module.APPLY_PERMISSIONS,
+                method=confirmed_entry.method,
+                params=confirmed_entry.params,
+                state=deploy_module.ATTEMPTED,
+            ),),
+            snapshot=journal.snapshot,
+            snapshot_version=journal.snapshot_version,
+        )
+        with pytest.raises(SiteUnavailable, match="no confirmed post-deployment read-back"):
+            deploy_module.rollback(attempted_journal, operator=site)
+        after_attempted = site.call(
+            extension_api_method(EXTENSION, "user_state"), params={"users": users_json}
+        )
+        assert after_attempted == post_apply
+
+        result = deploy_module.rollback(persisted_journal, operator=site)
+        assert result == [
+            f"{deploy_module.APPLY_PERMISSIONS} -> {deploy_module.RESTORE_STATE}: "
+            f"restored {len(original)} user(s)"
+        ]
+        after_client_rollback = site.call(
+            extension_api_method(EXTENSION, "user_state"), params={"users": users_json}
+        )
+        assert after_client_rollback == original
+        assert journal_path.is_file()
+        assert deploy_module.load_journal(journal_path).to_json() == journal.to_json()
+    finally:
+        if mutation_started:
+            _restore_original_from_actual_state(site, users_json, original)
 
 
 @needs_site
@@ -437,7 +828,10 @@ def test_an_ordinary_authenticated_user_cannot_call_deployment_readbacks() -> No
         api_key=UNAUTHORIZED_KEY,
         api_secret=UNAUTHORIZED_SECRET,
     )
-    for method in ("user_roles", "company_permissions", "isolation", "user_state"):
+    for method in (
+        "user_roles", "company_permissions", "isolation", "user_state",
+        "non_company_permissions",
+    ):
         with pytest.raises(SiteUnavailable, match=r"answered (401|403)"):
             unauthorized.call(
                 extension_api_method(EXTENSION, method),
@@ -447,6 +841,8 @@ def test_an_ordinary_authenticated_user_cannot_call_deployment_readbacks() -> No
                     else {"users": json.dumps(INTEGRATION_USERS)}
                 ),
             )
+    with pytest.raises(SiteUnavailable, match=r"answered (401|403)"):
+        unauthorized.call(extension_api_method(EXTENSION, "mariadb_runtime"), params={})
     with pytest.raises(SiteUnavailable, match=r"answered (401|403)"):
         unauthorized.call(
             extension_api_method(EXTENSION, "apply_permissions"),
