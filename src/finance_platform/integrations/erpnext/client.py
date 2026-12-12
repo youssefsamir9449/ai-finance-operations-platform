@@ -882,7 +882,7 @@ class ErpNextClient(FrappeClient):
         def version_tuple(value: Any, label: str) -> tuple[int, int, int]:
             if not isinstance(value, str):
                 raise ErpRequestRefused(operation, f"the Site did not report a valid {label}")
-            match = re.match(r"^(\\d+)\\.(\\d+)(?:\\.(\\d+))?", value.strip())
+            match = re.fullmatch(r"(\\d+)\\.(\\d+)(?:\\.(\\d+))?(?:[-+].+)?", value.strip())
             if match is None:
                 raise ErpRequestRefused(operation, f"the Site did not report a valid {label}")
             return int(match.group(1)), int(match.group(2)), int(match.group(3) or 0)
