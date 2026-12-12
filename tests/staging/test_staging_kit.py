@@ -2662,3 +2662,19 @@ def test_new_live_read_endpoints_require_the_deployment_principal(monkeypatch, e
             ]))
 
     assert not any(event[0] in {"user.save", "permission.delete", "permission.insert"} for event in events)
+
+def test_site_extension_non_company_permission_read_refuses_users_outside_the_allowlist(monkeypatch):
+    _, expected_current = _cas_fixture_states()
+    api, _, _ = _load_site_extension_api(monkeypatch, expected_current)
+    calls = []
+    api.frappe.get_all = lambda *args, **kwargs: calls.append((args, kwargs))
+    users = [
+        {"user": "finplat-agency@staging.example.test", "roles": ["Accounts User"], "companies": ["Acme Trading LLC"]},
+        {"user": "finplat-customer@staging.example.test", "roles": ["Sales User"], "companies": ["Beta Logistics LLC"]},
+        {"user": "unregistered@example.test", "roles": ["Accounts User"], "companies": ["Acme Trading LLC"]},
+    ]
+
+    with pytest.raises(api.frappe.ValidationError, match="not a Site-authorized integration account"):
+        api.non_company_permissions(users=json.dumps(users))
+
+    assert calls == []
