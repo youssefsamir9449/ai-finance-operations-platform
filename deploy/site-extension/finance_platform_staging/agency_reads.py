@@ -278,14 +278,14 @@ def complete_read(doctype=None, filters=None, fields=None, company=None, max_row
         for index, row in enumerate(page):
             if not isinstance(row, Mapping):
                 _refuse(f"Frappe row {index} is not an object")
+            name = row.get("name")
+            if not isinstance(name, str) or not name.strip():
+                _refuse("Frappe returned a row without a valid document identity")
             missing = [field for field in validated_fields if field not in row]
             if missing:
                 _refuse(
                     f"Frappe row is missing requested fields: {', '.join(missing)}"
                 )
-            name = row.get("name")
-            if not isinstance(name, str) or not name.strip():
-                _refuse("Frappe returned a row without a valid document identity")
             if name in seen:
                 _refuse(f"Frappe returned duplicate document identity {name!r}")
             if doctype in COMPANY_SCOPED_DOCTYPES and row.get("company") != company:
