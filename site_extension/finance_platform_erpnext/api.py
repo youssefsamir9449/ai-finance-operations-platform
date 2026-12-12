@@ -170,10 +170,16 @@ def _response(*, outcome: str, document: Mapping[str, Any], company: str, bill_n
     }
 
 
-def _existing_owner(company: str, bill_no: str, supplier: str) -> tuple[str, Mapping[str, Any]] | None:
-    """The invoice that owns this identity, if a reservation already names one."""
+def _existing_owner(
+    company: str, bill_no: str, supplier: str, *, current_read: bool = False
+) -> tuple[str, Mapping[str, Any]] | None:
+    """The invoice that owns this identity, if a reservation already names one.
+
+    Winner recovery passes current_read=True after rolling back its savepoint. The initial
+    preflight remains a normal read; recovery must not reuse its older transaction snapshot.
+    """
     key = identity.identity_key(company, bill_no, supplier)
-    row = identity.reservation_row(key)
+    row = identity.reservation_row(key, for_update=current_read)
     if row is None:
         return None
     owner = identity._verified(row, company=company, bill_no=bill_no, supplier=supplier)
@@ -260,7 +266,7 @@ def ensure_purchase_invoice_draft(company=None, bill_no=None, supplier=None, doc
 
 def _recover(company: str, bill_no: str, supplier: str, conflict: identity.IdentityConflict):
     """Read the winner of a reservation race and prove it is the invoice this identity names."""
-    recovered = _existing_owner(company, bill_no, supplier)
+    recovered = _existing_owner(company, bill_no, supplier, current_read=True)
     if recovered is None:
         # The winner's transaction has not committed its invoice yet, or its reservation is gone.
         # Neither is a state this endpoint may paper over by creating a second invoice.
