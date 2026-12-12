@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12"]
+        python-version: ["3.10", "3.11", "3.12"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -33,7 +33,7 @@ jobs:
         run: python -m compileall -q src tests
       - name: Focused boundary and adapter regressions
         run: |
-          python -m pytest -o addopts='' -q \
+          python -m pytest -o addopts='' --strict-config --strict-markers -q \
             tests/security/test_customer_request_boundary.py \
             tests/security/test_customer_company_boundary.py \
             tests/contracts/test_erpnext_adapter.py \
@@ -52,7 +52,22 @@ jobs:
             tests/unit/test_readiness.py \
             tests/integration/test_readiness_fail_closed.py
       - name: Complete test suite
-        run: python -m pytest -o addopts='' -q
+        run: python -m pytest -o addopts='' --strict-config --strict-markers -q
+
+  typecheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+      - name: Pyright
+        run: pyright
 
   secrets:
     runs-on: ubuntu-latest
