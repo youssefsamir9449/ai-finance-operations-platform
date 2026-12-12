@@ -112,7 +112,7 @@ def run(store: ApprovalStore, state, *, attempts: int = 8) -> ContentionResult: 
     # The store is read again after every attempt has finished: this is the state a later reader
     # would see, not a value the claiming threads reported about themselves.
     final = store.get(state.approval_id)
-    claim = getattr(final, "claim", None)
+    persisted_claim = getattr(final, "claim", None)
     problems = _persisted_problems(final=final, winners=tuple(sorted(winners)))
     return ContentionResult(
         approval_id=state.approval_id,
@@ -120,8 +120,8 @@ def run(store: ApprovalStore, state, *, attempts: int = 8) -> ContentionResult: 
         winners=tuple(sorted(winners)),
         refused=tuple(sorted(refused)),
         final_status=final.status.value if final is not None else "missing",
-        persisted_operation_id=getattr(claim, "operation_id", None),
-        persisted_claimed_by=getattr(claim, "claimed_by", None),
+        persisted_operation_id=getattr(persisted_claim, "operation_id", None),
+        persisted_claimed_by=getattr(persisted_claim, "claimed_by", None),
         problems=problems,
     )
 
