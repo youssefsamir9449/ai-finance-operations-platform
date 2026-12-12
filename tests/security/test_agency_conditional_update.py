@@ -1,4 +1,4 @@
-"""The Site-side conditional update: one request, one lock, one Company.
+"""Platform contract and supplementary source checks for the Site-side conditional update.
 
 A Company-scoped document is not written through the REST resource routes at all. The client refuses
 that path and sends exactly one RPC instead, so these tests hold both halves of that contract: what the
@@ -212,6 +212,24 @@ def test_the_extension_requires_a_transactional_engine_and_fails_closed():
     assert "if engine.lower() not in TRANSACTIONAL_ENGINES" in source
 
 
-def test_the_extension_checks_the_callers_own_permission():
+def test_the_extension_checks_write_permission_on_the_locked_document_instance():
     source = EXTENSION.read_text(encoding="utf-8")
-    assert 'frappe.has_permission(doctype, "write", doc=name)' in source
+    assert 'frappe.has_permission(doctype, "write", doc=document)' in source
+    assert "frappe.has_permission(doctype, \"write\", doc=name)" not in source
+
+
+def test_the_extension_locks_before_loading_and_checking_the_document():
+    source = EXTENSION.read_text(encoding="utf-8")
+    locked_load = source.index("frappe.get_doc(doctype, name, for_update=True)")
+    permission_check = source.index('frappe.has_permission(doctype, "write", doc=document)')
+    mutation = source.index("document.save()")
+    assert locked_load < permission_check < mutation
+    assert "document = frappe.get_doc(doctype, name)" not in source
+
+
+def test_the_extension_verifies_the_saved_company_with_a_locking_current_read():
+    source = EXTENSION.read_text(encoding="utf-8")
+    assert 'select company from `tab{doctype}` where name = %s for update' in source
+    assert "frappe.get_doc(doctype, name)" not in source
+    assert "document.flags.ignore_permissions = False" in source
+    assert "ignore_permissions=True" not in source
