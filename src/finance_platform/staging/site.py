@@ -11,11 +11,12 @@ pass. A gate whose verification cannot reach its Site is `BLOCKED`, and that is 
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
 import weakref
+from dataclasses import dataclass
+from typing import Any, Mapping, Protocol, Sequence
+
 
 _AUTHENTICATED_SITE_PROBES = weakref.WeakKeyDictionary()
-from typing import Any, Mapping, Protocol, Sequence
 
 import httpx
 
