@@ -190,6 +190,22 @@ def test_a_site_that_cannot_honour_the_contract_is_refused(change, value):
         client(site).probe_purchase_invoice_ensure_capability()
 
 
+def test_frappe_16_requires_mariadb_11_8_or_newer():
+    site = FakeErpNextSite()
+    site.capability_response = {
+        **site._capability_message(),
+        "frappe_version": "16.63.0",
+        "database_version": "11.8.2-MariaDB",
+    }
+    answer = client(site).probe_purchase_invoice_ensure_capability()
+    assert answer["frappe_version"] == "16.63.0"
+    assert answer["database_version"] == "11.8.2-MariaDB"
+
+    site.capability_response = {**site.capability_response, "database_version": "10.11.8-MariaDB"}
+    with pytest.raises(ErpRequestRefused, match="below the supported minimum"):
+        client(site).probe_purchase_invoice_ensure_capability()
+
+
 def test_postgres_capability_is_refused_for_supported_erpnext_releases():
     site = FakeErpNextSite()
     site.capability_response = {
