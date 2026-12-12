@@ -489,10 +489,10 @@ def _verify_step(
                     if any(
                         row.get("user") != configured.name
                         or row.get("allow") != "Company"
-                        or row.get("apply_to_all_doctypes") not in (1, True)
+                        or not _flag_is(row.get("apply_to_all_doctypes"), 1)
                         or row.get("applicable_for") not in (None, "")
-                        or row.get("is_default") not in (0, False)
-                        or row.get("hide_descendants") not in (1, True)
+                        or not _flag_is(row.get("is_default"), 0)
+                        or not _flag_is(row.get("hide_descendants"), 1)
                         for row in expected_rows
                     ):
                         problems.append(f"{configured.name}: expected permission behavior is not canonical")
@@ -537,23 +537,35 @@ def _permission_changes(
         "name", "user", "allow", "for_value", "apply_to_all_doctypes",
         "applicable_for", "is_default", "hide_descendants",
     }
+    seen_permission_names: set[str] = set()
     for user, state in after.items():
         if (
             not isinstance(state, Mapping)
             or set(state) != {"roles", "company_permissions"}
             or not isinstance(state.get("roles"), list)
-            or not all(isinstance(role, str) for role in state["roles"])
+            or not all(isinstance(role, str) and role for role in state["roles"])
+            or len(state["roles"]) != len(set(state["roles"]))
             or not isinstance(state.get("company_permissions"), list)
-            or not all(
-                isinstance(row, Mapping)
-                and set(row) == permission_fields
-                and row.get("user") == user
-                and row.get("allow") == "Company"
-                and row.get("name")
-                for row in state["company_permissions"]
-            )
         ):
             return {}
+        for row in state["company_permissions"]:
+            if (
+                not isinstance(row, Mapping)
+                or set(row) != permission_fields
+                or row.get("user") != user
+                or row.get("allow") != "Company"
+                or not isinstance(row.get("name"), str)
+                or not row.get("name")
+                or not isinstance(row.get("for_value"), str)
+                or not row.get("for_value")
+                or row["name"] in seen_permission_names
+                or any(
+                    not (_flag_is(row.get(field), 0) or _flag_is(row.get(field), 1))
+                    for field in ("apply_to_all_doctypes", "is_default", "hide_descendants")
+                )
+            ):
+                return {}
+            seen_permission_names.add(row["name"])
 
     changes: dict[str, Any] = {}
     for user in sorted(before):
