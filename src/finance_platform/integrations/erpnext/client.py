@@ -856,6 +856,7 @@ class ErpNextClient(FrappeClient):
             "database", "database_version", "transaction_isolation", "frappe_version",
             "doctype_installed", "schema_columns", "identity_primary_key", "identity_autoname",
             "identity_unique_field", "schema_verified", "backfill_patch", "backfill_completed",
+            "backfill_coverage_verified", "backfill_invoice_count", "backfill_reservation_count",
             "ready", "authorized_as",
         }
         if not isinstance(message, Mapping) or set(message) != required:
@@ -931,6 +932,18 @@ class ErpNextClient(FrappeClient):
             "finance_platform_erpnext.patches.v1_0.backfill_purchase_invoice_identities"
         ) or message.get("backfill_completed") is not True:
             raise ErpRequestRefused(operation, "the Site has not completed the required identity backfill")
+        invoice_count = message.get("backfill_invoice_count")
+        reservation_count = message.get("backfill_reservation_count")
+        if (
+            message.get("backfill_coverage_verified") is not True
+            or type(invoice_count) is not int
+            or invoice_count < 0
+            or type(reservation_count) is not int
+            or reservation_count < invoice_count
+        ):
+            raise ErpRequestRefused(
+                operation, "the Site has not verified reservation coverage for every current invoice identity"
+            )
         if message.get("ready") is not True:
             raise ErpRequestRefused(operation, "the Site did not attest that the complete identity capability is ready")
         principal = message.get("authorized_as")
