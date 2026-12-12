@@ -56,7 +56,18 @@ class ReadinessState(str, Enum):
     NOT_PROBED = "not_probed"
     HEALTHY = "healthy"
     UNHEALTHY = "unhealthy"
+    #: The Site has the app, the credential is authenticated, and the DocType is not there.
     CAPABILITY_UNAVAILABLE = "capability_unavailable"
+    #: Authenticated, and the Site refused this credential the read.
+    PERMISSION_DENIED = "permission_denied"
+    #: The probe could not be authorized at all, which is a platform-side problem.
+    AUTHORIZATION_UNAVAILABLE = "authorization_unavailable"
+    #: The Site answered, and the answer was not the shape the contract requires.
+    MALFORMED_RESPONSE = "malformed_response"
+    #: The Site did not answer: a timeout, a refused connection, a 5xx.
+    SERVICE_UNAVAILABLE = "service_unavailable"
+    #: The probe ran and established nothing that can be reported either way.
+    NOT_ESTABLISHED = "not_established"
 
 
 class _Section(BaseModel):
@@ -201,6 +212,8 @@ class ReadinessReport:
     states: dict[str, str] = field(default_factory=dict)
     required_missing: tuple[str, ...] = ()
     capabilities: dict[str, str] = field(default_factory=dict)
+    capability_reasons: dict[str, str] = field(default_factory=dict)
+    capability_details: dict[str, str] = field(default_factory=dict)
     capability_missing: tuple[str, ...] = ()
     dependencies: dict[str, str] = field(default_factory=dict)
     dependency_missing: tuple[str, ...] = ()
@@ -232,6 +245,8 @@ class ReadinessReport:
             "integrations": dict(self.states),
             "required_missing": list(self.required_missing),
             "capabilities": dict(self.capabilities),
+            "capability_reasons": dict(self.capability_reasons),
+            "capability_details": dict(self.capability_details),
             "capability_missing": list(self.capability_missing),
             "capabilities_probed": self.probe,
             "dependencies": dict(self.dependencies),

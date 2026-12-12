@@ -19,6 +19,7 @@ from typing import Any
 import pytest
 
 from finance_platform.domain.idempotency import (
+    ConflictingOutcome,
     IdempotencyRecord,
     IdempotencyStoreUnavailable,
     IdempotentWriter,
@@ -270,7 +271,7 @@ def test_a_lost_race_on_a_success_never_returns_the_reference_this_attempt_creat
         created.append("CUST-0001")
         return "CUST-0001"
 
-    with pytest.raises(OperationInProgress):
+    with pytest.raises(ConflictingOutcome):
         write(store, create=create)
     assert created == ["CUST-0001"]
     record = inner.get(KEY)
@@ -289,30 +290,33 @@ def test_a_lost_race_on_the_same_reference_is_not_a_conflict():
     assert record.remote_ref == "CUST-0001"
 
 
-def test_a_stale_retryable_failure_cannot_mark_a_finished_operation_uncertain():
+def test_a_stale_retryable_failure_reports_the_outcome_the_record_holds():
+    """The attempt failed; the operation did not. Reporting the failure hid a successful write."""
     inner = InMemoryIdempotencyStore()
     store = RacingStore(inner)
 
     def create() -> str:
         raise TransientError("erpnext", "create", "the connection was reset")
 
-    with pytest.raises(TransientError):
-        write(store, create=create)
+    result = write(store, create=create)
+    assert result.remote_ref == "CUST-RIVAL"
+    assert result.created is False
+    assert result.reused is True
     record = inner.get(KEY)
     assert record is not None
     assert record.state is OperationState.SUCCEEDED
     assert record.remote_ref == "CUST-RIVAL"
 
 
-def test_a_stale_permanent_failure_cannot_mark_a_finished_operation_failed():
+def test_a_stale_permanent_failure_reports_the_outcome_the_record_holds():
     inner = InMemoryIdempotencyStore()
     store = RacingStore(inner)
 
     def create() -> str:
         raise PermanentError("erpnext", "create", "the Site rejected the document")
 
-    with pytest.raises(PermanentError):
-        write(store, create=create)
+    result = write(store, create=create)
+    assert result.remote_ref == "CUST-RIVAL"
     record = inner.get(KEY)
     assert record is not None
     assert record.state is OperationState.SUCCEEDED
@@ -321,7 +325,7 @@ def test_a_stale_permanent_failure_cannot_mark_a_finished_operation_failed():
 def test_a_stale_adoption_cannot_replace_the_reference_already_recorded():
     inner = InMemoryIdempotencyStore()
     store = RacingStore(inner, rival_ref="CUST-RIVAL")
-    with pytest.raises(OperationInProgress):
+    with pytest.raises(ConflictingOutcome):
         write(store, create=lambda: "CUST-0001", find_existing=lambda: "CUST-OTHER")
     record = inner.get(KEY)
     assert record is not None
@@ -333,7 +337,7 @@ def test_a_reconciliation_that_loses_the_race_keeps_the_recorded_outcome():
     claim(inner)
     inner.mark_uncertain(KEY, detail="the create timed out")
     store = _UncertainRaceStore(inner, rival_ref="CUST-RIVAL")
-    with pytest.raises(OperationInProgress):
+    with pytest.raises(ConflictingOutcome):
         writer(store).write(
             key=KEY,
             operation=OPERATION,

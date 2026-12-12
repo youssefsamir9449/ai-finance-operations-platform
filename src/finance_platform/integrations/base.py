@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from enum import Enum
+
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping
@@ -62,6 +64,26 @@ class NotFoundError(PermanentError):
 
 class ConflictError(PermanentError):
     pass
+
+
+class CapabilityReason(str, Enum):
+    """Why a capability probe answered the way it did.
+
+    "Not available" is not one fact. A DocType the app does not ship, a credential the Site will not
+    let read it, an authorization that could not be established, a malformed answer, a timeout and a
+    question nobody asked are six different situations with six different remedies, and collapsing
+    them into one boolean is what made an operator unable to tell which one they had.
+    """
+
+    AVAILABLE = "available"
+    NOT_INSTALLED = "not_installed"
+    PERMISSION_DENIED = "permission_denied"
+    AUTHORIZATION_UNAVAILABLE = "authorization_unavailable"
+    MALFORMED = "malformed_response"
+    TIMEOUT = "timeout"
+    SERVICE_UNAVAILABLE = "service_unavailable"
+    NOT_ESTABLISHED = "not_established"
+    NOT_PROBED = "not_probed"
 
 
 class VerificationError(RuntimeError):

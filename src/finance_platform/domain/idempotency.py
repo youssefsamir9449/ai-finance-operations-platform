@@ -36,11 +36,20 @@ class IdempotencyError(Exception):
 
 
 class IdempotencyConflict(IdempotencyError):
-    """The key was already used for a different payload. Never a second write."""
+    """The key was already used for a different operation or payload. Never a second write."""
 
 
 class OperationInProgress(IdempotencyError):
     """Another attempt holds this key. Creating again could duplicate the remote document."""
+
+
+class ConflictingOutcome(IdempotencyError):
+    """The durable record holds a different remote reference for this key than this attempt produced.
+
+    Two attempts both created a remote document for one key. The record keeps the one that was
+    recorded first, and this attempt's reference is not the answer: reporting either one as the
+    outcome without saying they disagree would hide a duplicate that has to be reconciled by hand.
+    """
 
 
 class UncertainOperation(IdempotencyError):
@@ -83,7 +92,7 @@ class IdempotencyStore(Protocol):
     ) -> tuple[IdempotencyRecord, bool]:
         """Atomically claim the key. Returns (record, created_now).
 
-        Raises `IdempotencyConflict` when the key exists with a different fingerprint.
+        Raises `IdempotencyConflict` when the key exists with a different operation or fingerprint.
         """
         ...
 
@@ -116,6 +125,14 @@ class IdempotencyStore(Protocol):
         """
         ...
 
+    def attempt(self, key: str) -> IdempotencyRecord | None:
+        """Count one recovery attempt against a claim that is still `pending`.
+
+        This counter update does not reserve the claim or give one worker exclusive ownership.
+        Returns None when the record is absent or no longer `pending`.
+        """
+        ...
+
     def get(self, key: str) -> IdempotencyRecord | None: ...
 
 
@@ -130,9 +147,9 @@ class InMemoryIdempotencyStore:
     ) -> tuple[IdempotencyRecord, bool]:
         existing = self.records.get(key)
         if existing is not None:
-            if existing.fingerprint != fingerprint:
+            if existing.operation != operation or existing.fingerprint != fingerprint:
                 raise IdempotencyConflict(
-                    f"{key} was already used for a different payload "
+                    f"{key} was already used for a different operation or payload "
                     f"({existing.operation}); refusing to treat it as the same write"
                 )
             return existing, False
@@ -190,6 +207,24 @@ class InMemoryIdempotencyStore:
 
     def get(self, key: str) -> IdempotencyRecord | None:
         return self.records.get(key)
+
+    def attempt(self, key: str) -> IdempotencyRecord | None:
+        record = self.records.get(key)
+        if record is None or record.state is not OperationState.PENDING:
+            return None
+        updated = IdempotencyRecord(
+            key=record.key,
+            operation=record.operation,
+            fingerprint=record.fingerprint,
+            state=record.state,
+            remote_ref=record.remote_ref,
+            detail=record.detail,
+            attempts=record.attempts + 1,
+            created_at=record.created_at,
+            updated_at=utcnow(),
+        )
+        self.records[key] = updated
+        return updated
 
     def transition(
         self,
@@ -268,6 +303,11 @@ class IdempotentWriter:
         record, created_now = self.store.claim(
             key=key, operation=operation, fingerprint=fingerprint
         )
+        if record.operation != operation or record.fingerprint != fingerprint:
+            raise IdempotencyConflict(
+                f"{key} returned a record for a different operation or payload; "
+                "refusing to use it for this write"
+            )
 
         if record.state is OperationState.SUCCEEDED:
             return WriteResult(
@@ -285,6 +325,19 @@ class IdempotentWriter:
             raise OperationInProgress(
                 f"{key} is held by another attempt; creating again could duplicate the document"
             )
+
+        if record.state is OperationState.PENDING and not created_now:
+            # Count this expired-claim recovery attempt before reconciliation. This does not reserve
+            # exclusive ownership; concurrent recoveries may each be counted while the row stays pending.
+            taken = self.store.attempt(key)
+            if taken is None:
+                current = self.store.get(key)
+                raise OperationInProgress(
+                    f"{key} changed before this recovery attempt could be counted "
+                    f"(now {current.state.value if current else 'gone'}); creating again could "
+                    "duplicate the document"
+                )
+            record = taken
 
         if record.state is OperationState.UNCERTAIN or (
             record.state is OperationState.PENDING and not created_now
@@ -349,41 +402,57 @@ class IdempotentWriter:
         except ExternalServiceError as exc:
             # A retryable failure may still have created the document: that is the ambiguous case,
             # and it is recorded as uncertain so nothing retries it blindly. A permanent failure is
-            # recorded as failed. Both are conditional: a record another worker has already settled
-            # is never overwritten, and the failure is still raised.
-            if getattr(exc, "retryable", False):
-                self._settle(
-                    key,
-                    expected=(OperationState.PENDING,),
-                    state=OperationState.UNCERTAIN,
-                    detail=str(exc),
-                    allow_lost_race=True,
-                )
-            else:
-                self._settle(
-                    key,
-                    expected=(OperationState.PENDING,),
-                    state=OperationState.FAILED,
-                    detail=str(exc),
-                    allow_lost_race=True,
-                )
+            # recorded as failed. Either way the record is settled conditionally, and when another
+            # worker got there first the record decides the outcome - see `_settle_failure`.
+            state = (
+                OperationState.UNCERTAIN
+                if getattr(exc, "retryable", False)
+                else OperationState.FAILED
+            )
+            settled = self._settle_failure(
+                key,
+                operation=operation,
+                fingerprint=fingerprint,
+                state=state,
+                detail=str(exc),
+            )
+            if settled is not None:
+                return settled
             raise
         except Exception as exc:  # noqa: BLE001 - any other failure leaves the outcome unknown
-            self._settle(
+            settled = self._settle_failure(
                 key,
-                expected=(OperationState.PENDING,),
+                operation=operation,
+                fingerprint=fingerprint,
                 state=OperationState.UNCERTAIN,
                 detail=str(exc),
-                allow_lost_race=True,
             )
+            if settled is not None:
+                return settled
             raise
-        settled = self._settle(
+        settled = self.store.transition(
             key,
             expected=(OperationState.PENDING,),
             state=OperationState.SUCCEEDED,
             remote_ref=remote_ref,
         )
-        return WriteResult(remote_ref=settled.remote_ref, created=True)
+        if settled is not None:
+            return WriteResult(remote_ref=settled.remote_ref, created=True)
+        # The transition lost: another attempt settled this key while `create` was running. The
+        # recorded reference is the outcome only if it is the one this attempt produced; a different
+        # one is a conflict, and a record that is not a success is a refusal.
+        recorded = self._settle(
+            key,
+            expected=(OperationState.PENDING,),
+            state=OperationState.SUCCEEDED,
+            remote_ref=remote_ref,
+        )
+        return WriteResult(
+            remote_ref=recorded.remote_ref,
+            created=False,
+            reused=True,
+            detail="a competing attempt recorded the same reference",
+        )
 
     def _settle(
         self,
@@ -393,13 +462,14 @@ class IdempotentWriter:
         state: OperationState,
         detail: str = "",
         remote_ref: str | None = None,
-        allow_lost_race: bool = False,
     ) -> IdempotencyRecord:
         """A conditional transition, with the lost-race rules in one place.
 
-        Losing the race is never a silent overwrite. If the record already reached the same
-        successful outcome, that recorded reference is the answer; anything else is a refusal, and a
-        reference this attempt produced is never returned unless it is the one that was recorded.
+        Losing the race is never a silent overwrite and never a silent success. If the record already
+        reached the same successful outcome with the same reference, that recorded reference is the
+        answer. A second successful attempt that recorded a different reference is a conflict, not a
+        success and not an in-progress operation. Anything else is a refusal, and a reference this
+        attempt produced is never returned unless it is the one that was recorded.
         """
         updated = self.store.transition(
             key, expected=expected, state=state, detail=detail, remote_ref=remote_ref
@@ -409,21 +479,73 @@ class IdempotentWriter:
         current = self.store.get(key)
         if current is None:
             raise IdempotencyStoreUnavailable(f"no idempotency record for {key}")
-        if (
-            state is OperationState.SUCCEEDED
-            and current.state is OperationState.SUCCEEDED
-            and remote_ref is not None
-            and current.remote_ref == remote_ref
-        ):
-            return current
-        if allow_lost_race:
-            # The caller is already raising the failure it saw; the record belongs to whoever
-            # settled it first, and this attempt does not touch it.
-            return current
+        if current.state is OperationState.SUCCEEDED:
+            if remote_ref is not None and current.remote_ref == remote_ref:
+                return current
+            raise ConflictingOutcome(
+                f"{key} is recorded as succeeded for {current.remote_ref!r}, but this attempt "
+                f"produced {remote_ref!r}; the two references disagree and neither is the answer"
+            )
         raise OperationInProgress(
             f"{key} changed state while this attempt was running "
             f"(now {current.state.value}); refusing to overwrite it"
         )
+
+    def _settle_failure(
+        self,
+        key: str,
+        *,
+        operation: str,
+        fingerprint: str,
+        state: OperationState,
+        detail: str,
+    ) -> WriteResult | None:
+        """Record this attempt's failure, or return the success a competing attempt established.
+
+        A failure that loses the race is the case the review found: the losing worker recorded
+        nothing and reported its own failure while the durable record held a winning reference, so a
+        successful operation looked like a failed one. So the record is re-read and the outcome is
+        decided from it:
+
+        * the same logical operation, succeeded, with a reference - the recorded reference is the
+          outcome, and it is returned rather than raised past;
+        * still pending - another attempt holds the key, so `OperationInProgress`;
+        * failed or uncertain - this attempt's failure stands, and the caller raises it;
+        * a different operation or payload under the same key, or a success with no reference - a
+          refusal, because there is nothing to report that the record supports.
+        """
+        updated = self.store.transition(
+            key, expected=(OperationState.PENDING,), state=state, detail=detail
+        )
+        if updated is not None:
+            return None
+        current = self.store.get(key)
+        if current is None:
+            raise IdempotencyStoreUnavailable(
+                f"{key} had no idempotency record while this attempt was resolving its failure"
+            )
+        if current.operation != operation or current.fingerprint != fingerprint:
+            raise IdempotencyConflict(
+                f"{key} now describes a different operation ({current.operation}); this attempt "
+                "cannot report an outcome for it"
+            )
+        if current.state is OperationState.SUCCEEDED:
+            if not current.remote_ref:
+                raise IdempotencyStoreUnavailable(
+                    f"{key} is recorded as succeeded without a remote reference, so this attempt "
+                    "has nothing it can report as the outcome"
+                )
+            return WriteResult(
+                remote_ref=current.remote_ref,
+                created=False,
+                reused=True,
+                detail="a competing attempt settled this key successfully",
+            )
+        if current.state is OperationState.PENDING:
+            raise OperationInProgress(
+                f"{key} is held by another attempt; this attempt's failure is not the outcome"
+            )
+        return None
 
     def _transition(
         self,
@@ -459,6 +581,7 @@ class IdempotentWriter:
 
 
 __all__ = [
+    "ConflictingOutcome",
     "IdempotencyConflict",
     "IdempotencyError",
     "IdempotencyRecord",
