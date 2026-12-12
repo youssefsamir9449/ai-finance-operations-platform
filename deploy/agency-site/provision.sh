@@ -154,6 +154,10 @@ verify_app erpnext "$ERPNEXT_SHA"
 verify_app crm "$CRM_SHA"
 
 configure_crm_settings() {
+  if [[ "${AGENCY_APPLY_CRM_SETTINGS:-0}" != "1" ]]; then
+    printf 'CRM settings were not changed. After completing ERPNext setup, explicitly set AGENCY_APPLY_CRM_SETTINGS=1.\n' >&2
+    return 3
+  fi
   if [[ -z "${AGENCY_ERPNext_COMPANY:-}" ]]; then
     printf 'The Bench and Site are provisioned, but CRM integration is pending. Complete ERPNext setup, then set AGENCY_APPLY_CRM_SETTINGS=1 and AGENCY_ERPNext_COMPANY.\\n' >&2
     return 3
