@@ -169,7 +169,17 @@ class FakeSite:
             selected = self.gl_rows[limit_start : limit_start + limit]
             if self.gl_read_limit is not None:
                 selected = selected[: self.gl_read_limit]
-            return [dict(row) for row in selected]
+            return [
+                {
+                    **dict(row),
+                    "name": str(row.get("name") or f"GLE-TEST-{limit_start + index + 1:04d}"),
+                    "voucher_type": row.get("voucher_type", self.voucher_type),
+                    "voucher_no": row.get("voucher_no", self.voucher_name),
+                    "company": row.get("company", self.voucher_company),
+                    "is_cancelled": row.get("is_cancelled", 0),
+                }
+                for index, row in enumerate(selected)
+            ]
         return []
 
     def count(self, doctype: str, *, filters: list[list[Any]]) -> int:
