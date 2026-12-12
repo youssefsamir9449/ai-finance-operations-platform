@@ -8,6 +8,7 @@ writes the reports whether or not they are good news.
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 from typing import Sequence
@@ -24,7 +25,24 @@ class OperatorUnavailable(Exception):
     """The deployment credential is not available, so the run cannot talk to the Site."""
 
 
-def _operator(config, args):  # type: ignore[no-untyped-def]
+def _openbao(environ):  # type: ignore[no-untyped-def]
+    """The platform's OpenBao client, when this run was given an address and a token for it.
+
+    A staging run is not the place to invent a second secret path: the client is the platform's own, it
+    reads the KV path the configuration names, and when it is not configured the run says so instead of
+    looking for a variable named after the path. The token itself is the run's bootstrap credential and
+    is never printed, written to evidence, or put in a journal.
+    """
+    address = environ.get("OPENBAO_ADDR", "").strip()
+    token = environ.get("OPENBAO_TOKEN", "").strip()
+    if not address or not token:
+        return None
+    from finance_platform.integrations.openbao.client import OpenBaoClient
+
+    return OpenBaoClient(address, token=token, kv_mount=environ.get("OPENBAO_KV_MOUNT", "secret"))
+
+
+def _operator(config, args, openbao=None):  # type: ignore[no-untyped-def]
     """The operator for this run, or a refusal.
 
     The credential is the configuration's deployment authority and nothing else: there is no
@@ -40,6 +58,7 @@ def _operator(config, args):  # type: ignore[no-untyped-def]
             config.site_url,
             key_ref=authority.secret_ref,
             secret_ref=authority.api_secret_ref,
+            openbao=openbao,
         )
     except SecretUnavailable as exc:
         raise OperatorUnavailable(
@@ -80,14 +99,27 @@ def main(argv: Sequence[str] | None = None) -> int:
     except config_module.StagingConfigError as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 2
+    if args.command in ("verify", "collect-evidence") and args.gate != "all":
+        if args.gate not in verify_module.KNOWN_GATES:
+            print(
+                f"refused: {args.gate} is not a gate this kit knows "
+                f"({', '.join(verify_module.KNOWN_GATES)})",
+                file=sys.stderr,
+            )
+            return 2
+
+    environ = os.environ
+    openbao = _openbao(environ)
     try:
-        operator = _operator(config, args)
+        operator = _operator(config, args, openbao)
     except OperatorUnavailable as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 1
 
     if args.command == "preflight":
-        report = preflight_module.run_preflight(config, operator=operator)
+        report = preflight_module.run_preflight(
+            config, operator=operator, environ=environ, openbao=openbao
+        )
         for check in report.checks:
             print(f"[{'ok' if check.ok else 'FAIL'}] {check.name}: {check.detail}")
         print("preflight:", "ok" if report.ok else "not ok")
@@ -126,7 +158,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "collect-evidence":
         gates = None if args.gate == "all" else (args.gate,)
         results = verify_module.verify_all(config, operator=operator, gates=gates)
-        report = evidence_module.build(config, results)
+        report = evidence_module.build(
+            config, results, origin="site" if operator is not None else "no-site"
+        )
         directory = evidence_module.write(report, args.out)
         print(f"evidence written to {directory}")
         print(f"closed: {', '.join(report.closed) or 'none'}")

@@ -21,7 +21,7 @@ from typing import Any, Mapping
 #: configuration that asks for them is refused rather than quietly honoured.
 FORBIDDEN_ROLES = frozenset({"System Manager", "Administrator"})
 
-#: Keys that carry a secret. Each must be a reference (`env:NAME` or `openbao:path`), never a value.
+#: Keys that carry a secret. Each must be a reference (`env:NAME` or `openbao:path#field`), never a value.
 SECRET_KEYS = frozenset({"password", "token", "api_key", "api_secret", "secret", "client_secret"})
 
 #: The gates this kit can verify against a Site, and the ones it cannot.
@@ -67,11 +67,34 @@ class DeploymentAuthority:
         ):
             if not isinstance(reference, str) or not reference.strip():
                 raise StagingConfigError(f"the deployment authority needs a {label}")
-            if not reference.startswith(("env:", "openbao:")):
-                raise StagingConfigError(
-                    f"the deployment authority's {label} must be a reference (env:NAME or "
-                    f"openbao:path#field), not a value"
-                )
+            _secret_reference(reference, where=f"the deployment authority's {label}")
+
+
+@dataclass(frozen=True)
+class PostingUnderTest:
+    """The one posted voucher C11 and C12 are verified against, and the snapshot it was approved from.
+
+    C11 asks whether the ledger matches the effect the approval implies, so both halves are needed: the
+    voucher on the Site, and the approved snapshot the platform posted it from. Without both, the check
+    cannot be taken, and the kit says so instead of inventing one.
+    """
+
+    company: str
+    currency: str
+    voucher_type: str
+    voucher_no: str
+    snapshot_path: str
+
+    def __post_init__(self) -> None:
+        for label, value in (
+            ("company", self.company),
+            ("currency", self.currency),
+            ("voucher_type", self.voucher_type),
+            ("voucher_no", self.voucher_no),
+            ("snapshot_path", self.snapshot_path),
+        ):
+            if not isinstance(value, str) or not value.strip():
+                raise StagingConfigError(f"the posting under test needs a {label}")
 
 
 @dataclass(frozen=True)
@@ -94,6 +117,8 @@ class StagingConfig:
     evidence_dir: str
     gates: tuple[str, ...]
     deployment_authority: DeploymentAuthority
+    #: The voucher C11 and C12 are verified against. Absent means those checks cannot be taken.
+    posting: "PostingUnderTest | None" = None
 
     @property
     def host(self) -> str:
@@ -151,6 +176,7 @@ def from_mapping(raw: Mapping[str, Any]) -> StagingConfig:
         secret_ref=str(authority.get("secret_ref") or ""),
         api_secret_ref=str(authority.get("api_secret_ref") or ""),
     )
+    posting = _posting(raw.get("posting"))
     gates = tuple(str(gate).strip() for gate in _list(raw, "gates"))
     unknown = sorted(set(gates) - set(SITE_GATES))
     if unknown:
@@ -165,6 +191,7 @@ def from_mapping(raw: Mapping[str, Any]) -> StagingConfig:
         users=users,
         extension=extension,
         deployment_authority=deployment_authority,
+        posting=posting,
         evidence_dir=str(raw.get("evidence_dir") or "evidence"),
         gates=gates,
     )
@@ -207,11 +234,52 @@ def _user(entry: Any) -> IntegrationUser:
     if not roles:
         raise StagingConfigError(f"{entry.get('name')!r} needs at least one role")
     secret_ref = _text(entry, "secret_ref")
-    if not secret_ref.startswith(("env:", "openbao:")):
-        raise StagingConfigError(
-            f"{entry.get('name')!r} secret_ref must be env:NAME or openbao:path"
-        )
+    _secret_reference(secret_ref, where=f"{entry.get('name')!r} secret_ref")
     return IntegrationUser(name=_text(entry, "name"), roles=roles, secret_ref=secret_ref)
+
+
+def _secret_reference(reference: str, *, where: str) -> str:
+    """A reference says where the secret is and which field of it is the credential.
+
+    `env:NAME` is a variable this run was given. `openbao:path#field` is a KV path and the field to
+    read from it; a path with no field is refused because the kit would otherwise have to guess which
+    value is the password, and guessing a credential is how the wrong one gets used. A literal is
+    refused outright: a configuration file is committed.
+    """
+    if not isinstance(reference, str) or not reference.strip():
+        raise StagingConfigError(f"{where} must be a reference (env:NAME or openbao:path#field)")
+    reference = reference.strip()
+    if reference.startswith("env:"):
+        if not reference[len("env:") :].strip():
+            raise StagingConfigError(f"{where} names no environment variable")
+        return reference
+    if reference.startswith("openbao:"):
+        path, _, field = reference[len("openbao:") :].partition("#")
+        if not path.strip():
+            raise StagingConfigError(f"{where} names no OpenBao path")
+        if not field.strip():
+            raise StagingConfigError(
+                f"{where} must name the field to read from {path} (openbao:{path}#field)"
+            )
+        return reference
+    raise StagingConfigError(
+        f"{where} must be a reference (env:NAME or openbao:path#field), not a value"
+    )
+
+
+def _posting(raw: Any) -> "PostingUnderTest | None":
+    """The posting C11 and C12 are verified against, when the configuration names one."""
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping):
+        raise StagingConfigError("posting must be an object when it is present")
+    return PostingUnderTest(
+        company=str(raw.get("company") or ""),
+        currency=str(raw.get("currency") or ""),
+        voucher_type=str(raw.get("voucher_type") or ""),
+        voucher_no=str(raw.get("voucher_no") or ""),
+        snapshot_path=str(raw.get("snapshot_path") or ""),
+    )
 
 
 def _extension(raw: Any) -> ExtensionSpec:

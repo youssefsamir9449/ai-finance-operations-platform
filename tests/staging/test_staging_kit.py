@@ -15,6 +15,9 @@ from typing import Any, Mapping
 
 import pytest
 
+from pydantic import SecretStr
+
+from finance_platform.integrations.openbao.client import SecretRecord
 from finance_platform.staging import config as config_module
 from finance_platform.staging import deploy as deploy_module
 from finance_platform.staging import evidence as evidence_module
@@ -58,12 +61,20 @@ class FakeSite:
         state: Mapping[str, Any] | None = None,
         fail_on: str | None = None,
         verify_mismatch: bool = False,
+        gl_rows: list[dict] | None = None,
+        docstatus: int = 1,
+        count_offset: int = 0,
+        precision_answer=None,
     ) -> None:
         self.installed = installed
         self.frappe_version = frappe_version
         self.state = {user: dict(value) for user, value in (state or {}).items()}
         self.fail_on = fail_on
         self.verify_mismatch = verify_mismatch
+        self.gl_rows = list(gl_rows or [])
+        self.docstatus = docstatus
+        self.count_offset = count_offset
+        self.precision_answer = precision_answer
         self.calls: list[tuple[str, dict[str, Any]]] = []
 
     # -- what the operator needs -----------------------------------------
@@ -75,13 +86,31 @@ class FakeSite:
             site="https://staging.erp.example.test", frappe_version=self.frappe_version, app_versions=apps
         )
 
-    def read(self, doctype: str, *, filters: list[list[Any]], fields: list[str]) -> list[dict]:
+    def read(
+        self,
+        doctype: str,
+        *,
+        filters: list[list[Any]],
+        fields: list[str],
+        limit: int = 100,
+        limit_start: int = 0,
+        order_by: str | None = None,
+    ) -> list[dict]:
         if doctype == "Company":
             return [{"name": "Acme Trading LLC"}, {"name": "Beta Logistics LLC"}]
         if doctype == "User":
             name = filters[0][2]
             return [{"name": name, "enabled": 1}]
+        if doctype == "Purchase Invoice":
+            return [{"name": "PI-0001", "docstatus": self.docstatus}]
+        if doctype == "GL Entry":
+            return [dict(row) for row in self.gl_rows[limit_start : limit_start + limit]]
         return []
+
+    def count(self, doctype: str, *, filters: list[list[Any]]) -> int:
+        if doctype == "GL Entry":
+            return len(self.gl_rows) + self.count_offset
+        return 0
 
     def call(self, method: str, *, params: Mapping[str, Any] | None = None) -> Any:
         if self.fail_on and method.endswith(self.fail_on):
@@ -89,6 +118,14 @@ class FakeSite:
         self.calls.append((method, dict(params or {})))
         name = method.rsplit(".", 1)[-1]
         params = dict(params or {})
+        if method == "finance_platform.api.get_company_gl_precision":
+            if self.precision_answer is not None:
+                return self.precision_answer(params)
+            from tests.fakes import precision_message
+
+            return precision_message(
+                str(params.get("company")), str(params.get("currency")), str(params.get("field"))
+            )
         if name == "version":
             return {"app": "finance_platform_staging", "version": self.installed or ""}
         if name == "user_roles":
@@ -151,12 +188,25 @@ def converged_state() -> dict[str, Any]:
     }
 
 
-ENVIRON = {
-    "FINPLAT_STAGING_AGENCY_SECRET": "x",
-    # An `openbao:` reference is injected by the deployment under a derived name; the kit never
-    # reads the secret manager itself.
-    "SECRET_FINPLAT_STAGING_CUSTOMER": "y",
-}
+ENVIRON = {"FINPLAT_STAGING_AGENCY_SECRET": "x"}
+
+
+class FakeSecretReader:
+    """An OpenBao reader with one record, shaped like the platform client's `read_kv`."""
+
+    def __init__(self, **values):
+        self._values = values
+        self.paths = []
+
+    def read_kv(self, path):
+        self.paths.append(path)
+        return SecretRecord(
+            path=path, version=1, values={k: SecretStr(v) for k, v in self._values.items()}
+        )
+
+
+def secrets(**values):
+    return FakeSecretReader(**values)
 
 
 # -- the configuration refuses what it must -----------------------------
@@ -219,9 +269,43 @@ def test_the_deployment_authority_is_required_and_must_be_a_reference():
 def test_a_secret_reference_that_is_not_injected_is_a_refusal():
     with pytest.raises(SecretUnavailable):
         credential_for("env:FINPLAT_STAGING_AGENCY_SECRET", environ={})
-    with pytest.raises(SecretUnavailable):
-        credential_for("openbao:secret/finplat/staging/customer", environ={})
     assert credential_for("env:X", environ={"X": "value"}) == "value"
+    # A path-derived variable is not a secret path: it is a name nothing declared, so it is never read.
+    with pytest.raises(SecretUnavailable):
+        credential_for(
+            "openbao:secret/finplat/staging/customer",
+            environ={"SECRET_FINPLAT_STAGING_CUSTOMER": "y"},
+        )
+
+
+def test_an_openbao_reference_is_read_through_the_platform_client():
+    reader = secrets(password="s3cret")
+    assert (
+        credential_for(
+            "openbao:secret/finplat/staging/customer#password", environ={}, openbao=reader
+        )
+        == "s3cret"
+    )
+    assert reader.paths == ["secret/finplat/staging/customer"]
+
+
+def test_an_openbao_reference_without_a_field_or_a_record_is_a_refusal():
+    reader = secrets(password="s3cret")
+    with pytest.raises(SecretUnavailable):
+        credential_for("openbao:secret/finplat/staging/customer", environ={}, openbao=reader)
+    with pytest.raises(SecretUnavailable):
+        credential_for(
+            "openbao:secret/finplat/staging/customer#api_secret", environ={}, openbao=reader
+        )
+
+
+def test_an_openbao_read_failure_is_a_refusal_and_not_a_value():
+    class Broken:
+        def read_kv(self, path):
+            raise RuntimeError("connection refused")
+
+    with pytest.raises(SecretUnavailable):
+        credential_for("openbao:secret/x#password", environ={}, openbao=Broken())
 
 
 # -- Frappe 15 version discovery ---------------------------------------
@@ -278,14 +362,18 @@ def test_preflight_without_credentials_fails_and_never_changes_the_site():
 
 
 def test_preflight_with_no_site_operator_is_not_ok():
-    report = preflight_module.run_preflight(config(), operator=None, environ=ENVIRON)
+    report = preflight_module.run_preflight(
+        config(), operator=None, environ=ENVIRON, openbao=secrets(password="y")
+    )
     assert not report.ok
     assert any(check.name == "site:reachable" and not check.ok for check in report.checks)
 
 
 def test_preflight_sends_only_arguments_the_methods_take():
     fake = FakeSite(state=converged_state())
-    report = preflight_module.run_preflight(config(), operator=fake, environ=ENVIRON)
+    report = preflight_module.run_preflight(
+        config(), operator=fake, environ=ENVIRON, openbao=secrets(password="y")
+    )
     assert report.ok, report.failures
     sent = {method.rsplit(".", 1)[-1]: params for method, params in fake.calls}
     assert sent["version"] == {}
@@ -302,14 +390,18 @@ def test_preflight_reports_a_method_that_answers_with_the_wrong_shape():
                 return {"ok": True}
             return super().call(method, params=params)
 
-    report = preflight_module.run_preflight(config(), operator=WrongShape(state=converged_state()), environ=ENVIRON)
+    report = preflight_module.run_preflight(
+        config(), operator=WrongShape(state=converged_state()), environ=ENVIRON,
+        openbao=secrets(password="y"),
+    )
     assert not report.ok
     assert any(check.name.endswith("isolation") and not check.ok for check in report.checks)
 
 
 def test_preflight_reports_a_missing_extension():
     report = preflight_module.run_preflight(
-        config(), operator=FakeSite(installed=None, state=converged_state()), environ=ENVIRON
+        config(), operator=FakeSite(installed=None, state=converged_state()), environ=ENVIRON,
+        openbao=secrets(password="y"),
     )
     assert not report.ok
     assert "extension:installed" in {check.name for check in report.failures}
@@ -317,7 +409,8 @@ def test_preflight_reports_a_missing_extension():
 
 def test_preflight_reports_a_wrong_frappe_major():
     report = preflight_module.run_preflight(
-        config(), operator=FakeSite(frappe_version="14.9.0", state=converged_state()), environ=ENVIRON
+        config(), operator=FakeSite(frappe_version="14.9.0", state=converged_state()), environ=ENVIRON,
+        openbao=secrets(password="y"),
     )
     assert not report.ok
     assert "site:frappe_major" in {check.name for check in report.failures}
@@ -604,3 +697,138 @@ def test_the_extension_hooks_install_no_fixtures_and_no_scheduler():
         if isinstance(target, ast.Name)
     }
     assert assigned == {"app_name", "app_title", "app_version"}
+
+
+# -- C11 and C12 from real evidence ------------------------------------
+def posting_config(tmp_path, **overrides):  # type: ignore[no-untyped-def]
+    """A configuration that names the posting under test, and the snapshot it was approved from."""
+    from tests.unit.test_gl import financial
+
+    snapshot = tmp_path / "snapshot.json"
+    snapshot.write_text(json.dumps(financial()), encoding="utf-8")
+    raw = raw_config()
+    raw["posting"] = {
+        "company": "Acme Trading LLC",
+        "currency": "USD",
+        "voucher_type": "Purchase Invoice",
+        "voucher_no": "PI-0001",
+        "snapshot_path": str(snapshot),
+    }
+    raw.update(overrides)
+    return config_module.from_mapping(raw)
+
+
+def gl_site(**overrides) -> FakeSite:  # type: ignore[no-untyped-def]
+    from tests.unit.test_gl import correct_entries
+
+    values = dict(state=converged_state(), gl_rows=correct_entries())
+    values.update(overrides)
+    return FakeSite(**values)
+
+
+def test_c11_closes_when_the_ledger_matches_the_approved_snapshot(tmp_path):
+    result = verify_module.verify("C11", posting_config(tmp_path), operator=gl_site())
+    assert result.status == verify_module.CLOSED, result.reason
+    assert {check.name for check in result.checks} >= {
+        "precision:resolved",
+        "expected:computed",
+        "posted",
+        "gl:complete",
+        "gl:matches_expected_effect",
+    }
+
+
+def test_c11_is_open_when_the_ledger_differs_from_the_expected_effect(tmp_path):
+    from tests.unit.test_gl import correct_entries
+
+    rows = correct_entries()
+    rows[1]["debit"] = 99.00
+    rows[1]["debit_in_account_currency"] = 99.00
+    result = verify_module.verify("C11", posting_config(tmp_path), operator=gl_site(gl_rows=rows))
+    assert result.status == verify_module.OPEN
+    assert "gl:matches_expected_effect" in result.reason
+
+
+def test_c11_is_blocked_when_the_voucher_is_not_posted(tmp_path):
+    result = verify_module.verify("C11", posting_config(tmp_path), operator=gl_site(docstatus=0))
+    assert result.status == verify_module.OPEN
+    assert "posted" in result.reason
+
+
+def test_c11_is_blocked_when_the_approved_snapshot_is_missing(tmp_path):
+    raw = raw_config()
+    raw["posting"] = {
+        "company": "Acme Trading LLC",
+        "currency": "USD",
+        "voucher_type": "Purchase Invoice",
+        "voucher_no": "PI-0001",
+        "snapshot_path": str(tmp_path / "absent.json"),
+    }
+    result = verify_module.verify("C11", config_module.from_mapping(raw), operator=gl_site())
+    assert result.status == verify_module.BLOCKED
+    assert "snapshot" in result.reason
+
+
+def test_c11_is_blocked_when_no_posting_is_configured():
+    result = verify_module.verify("C11", config(), operator=gl_site())
+    assert result.status == verify_module.BLOCKED
+    assert "no posting under test" in result.reason
+
+
+def test_c11_is_blocked_when_the_precision_answer_does_not_reproduce(tmp_path):
+    def contradictory(params):  # type: ignore[no-untyped-def]
+        from tests.fakes import precision_message
+
+        return precision_message(
+            str(params.get("company")), str(params.get("currency")), str(params.get("field")),
+            effective_precision=4,
+        )
+
+    result = verify_module.verify(
+        "C11", posting_config(tmp_path), operator=gl_site(precision_answer=contradictory)
+    )
+    assert result.status == verify_module.BLOCKED
+
+
+def test_c12_closes_on_a_complete_company_attributed_set(tmp_path):
+    result = verify_module.verify("C12", posting_config(tmp_path), operator=gl_site())
+    assert result.status == verify_module.CLOSED, result.reason
+    assert {check.name for check in result.checks} >= {
+        "precision:from_site",
+        "precision:both_fields_agree",
+        "precision:reported_matches",
+        "company:every_row_attributed",
+        "count:stable",
+        "count:complete",
+    }
+
+
+def test_c12_is_open_when_a_row_belongs_to_another_company(tmp_path):
+    from tests.unit.test_gl import correct_entries
+
+    rows = correct_entries()
+    rows[0]["company"] = "Other Company LLC"
+    result = verify_module.verify("C12", posting_config(tmp_path), operator=gl_site(gl_rows=rows))
+    assert result.status == verify_module.OPEN
+    assert "company:every_row_attributed" in result.reason
+
+
+def test_c12_is_open_when_a_row_exists_past_the_reported_count(tmp_path):
+    from tests.unit.test_gl import correct_entries
+
+    rows = correct_entries() + [dict(correct_entries()[0], name="GL-EXTRA")]
+    result = verify_module.verify("C12", posting_config(tmp_path), operator=gl_site(gl_rows=rows, count_offset=-1))
+    assert result.status == verify_module.OPEN
+    assert "count:complete" in result.reason
+
+
+def test_c12_is_blocked_when_no_posting_is_configured():
+    result = verify_module.verify("C12", config(), operator=gl_site())
+    assert result.status == verify_module.BLOCKED
+
+
+def test_a_gate_never_closes_on_a_fixture_the_kit_cannot_verify():
+    """C10 has no implementation here, so it must be BLOCKED rather than answered."""
+    result = verify_module.verify("C10", config(), operator=gl_site())
+    assert result.status == verify_module.BLOCKED
+    assert "cannot be taken" in result.reason

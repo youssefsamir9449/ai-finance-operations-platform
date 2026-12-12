@@ -26,7 +26,7 @@
       "roles": [
         "Accounts User"
       ],
-      "secret_ref": "openbao:secret/finplat/staging/customer"
+      "secret_ref": "openbao:secret/finplat/staging/customer#password"
     }
   ],
   "extension": {

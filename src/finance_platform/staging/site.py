@@ -118,14 +118,39 @@ class SiteOperator(Protocol):
 
     def call(self, method: str, *, params: Mapping[str, Any] | None = None) -> Any: ...
 
-    def read(self, doctype: str, *, filters: list[list[Any]], fields: list[str]) -> list[dict]: ...
+    def read(
+        self,
+        doctype: str,
+        *,
+        filters: list[list[Any]],
+        fields: list[str],
+        limit: int = 100,
+        limit_start: int = 0,
+        order_by: str | None = None,
+    ) -> list[dict]: ...
+
+    def count(self, doctype: str, *, filters: list[list[Any]]) -> int: ...
 
 
-def credential_for(secret_ref: str, *, environ: Mapping[str, str] | None = None) -> str:
-    """Resolve a `env:NAME` reference. An `openbao:` reference is resolved by the deployment, not here.
+class SecretReader(Protocol):
+    """What the kit needs to read a secret manager: one KV path, one record."""
 
-    Nothing is read from a secret manager by this module: a staging run is given its credentials by the
-    process it runs in, and a reference it cannot resolve is a refusal rather than a prompt.
+    def read_kv(self, path: str) -> Any: ...
+
+
+def credential_for(
+    secret_ref: str,
+    *,
+    environ: Mapping[str, str] | None = None,
+    openbao: SecretReader | None = None,
+) -> str:
+    """Resolve a reference the way the platform does: `env:NAME`, or `openbao:path#field`.
+
+    An `openbao:` reference is read through the platform's own OpenBao client, not through a name this
+    module derives from the path: a derived environment variable is a second secret path nobody
+    declared, and a missing one of those looks like a missing credential rather than a missing
+    configuration. A reference with no reader, or a record without the field, is a refusal naming what
+    is missing - never a value, and never an empty string that would look like a credential.
     """
     env = os.environ if environ is None else environ
     if secret_ref.startswith("env:"):
@@ -135,14 +160,31 @@ def credential_for(secret_ref: str, *, environ: Mapping[str, str] | None = None)
             raise SecretUnavailable(f"{name} is not set, so the credential is not available")
         return value
     if secret_ref.startswith("openbao:"):
-        name = secret_ref[len("openbao:") :].replace("/", "_").upper()
-        value = env.get(name, "")
-        if not value:
+        reference = secret_ref[len("openbao:") :]
+        path, _, field = reference.partition("#")
+        if not path:
+            raise SecretUnavailable(f"{secret_ref!r} names no OpenBao path")
+        if openbao is None:
             raise SecretUnavailable(
-                f"the secret at {secret_ref} was not injected into this run; the deployment resolves "
-                "it into the environment before the kit runs"
+                f"{secret_ref} is an OpenBao reference and no OpenBao client is configured for this "
+                "run, so the credential cannot be read"
             )
-        return value
+        try:
+            record = openbao.read_kv(path)
+        except Exception as exc:  # noqa: BLE001 - any failure to read is a refusal, never a value
+            raise SecretUnavailable(
+                f"the secret at {path} could not be read: {type(exc).__name__}"
+            ) from exc
+        if not field:
+            raise SecretUnavailable(
+                f"{secret_ref} does not name the field to read from {path}"
+            )
+        try:
+            return str(record.get(field).get_secret_value())
+        except Exception as exc:  # noqa: BLE001 - a missing field is a refusal
+            raise SecretUnavailable(
+                f"the secret at {path} does not carry the field {field!r}"
+            ) from exc
     raise SecretUnavailable(f"{secret_ref!r} is not a reference this kit can resolve")
 
 
@@ -166,12 +208,18 @@ class HttpSiteOperator:
 
     @classmethod
     def from_references(
-        cls, base_url: str, *, key_ref: str, secret_ref: str, environ: Mapping[str, str] | None = None
+        cls,
+        base_url: str,
+        *,
+        key_ref: str,
+        secret_ref: str,
+        environ: Mapping[str, str] | None = None,
+        openbao: SecretReader | None = None,
     ) -> "HttpSiteOperator":
         return cls(
             base_url,
-            api_key=credential_for(key_ref, environ=environ),
-            api_secret=credential_for(secret_ref, environ=environ),
+            api_key=credential_for(key_ref, environ=environ, openbao=openbao),
+            api_secret=credential_for(secret_ref, environ=environ, openbao=openbao),
         )
 
     # -- the operator protocol -------------------------------------------
@@ -198,9 +246,45 @@ class HttpSiteOperator:
             return body["message"]
         return body
 
-    def read(self, doctype: str, *, filters: list[list[Any]], fields: list[str]) -> list[dict]:
+    def count(self, doctype: str, *, filters: list[list[Any]]) -> int:
+        """How many rows match, from the Site's own count route."""
         headers = {"Authorization": f"token {self._api_key}:{self._api_secret}"}
-        params = {"filters": _json(filters), "fields": _json(fields), "limit_page_length": 100}
+        try:
+            response = self._request(
+                "GET",
+                f"/api/v2/doctype/{doctype}/count",
+                params={"filters": _json(filters)},
+                headers=headers,
+            )
+        except httpx.HTTPError as exc:
+            raise SiteUnavailable(f"count {doctype}: {type(exc).__name__}") from exc
+        if response.status_code >= 400:
+            raise SiteUnavailable(f"count {doctype} answered {response.status_code}")
+        body = response.json()
+        data = body.get("data") if isinstance(body, Mapping) else None
+        if isinstance(data, bool) or not isinstance(data, int) or data < 0:
+            raise SiteUnavailable(f"count {doctype} answered {data!r}, which is not a row count")
+        return data
+
+    def read(
+        self,
+        doctype: str,
+        *,
+        filters: list[list[Any]],
+        fields: list[str],
+        limit: int = 100,
+        limit_start: int = 0,
+        order_by: str | None = None,
+    ) -> list[dict]:
+        headers = {"Authorization": f"token {self._api_key}:{self._api_secret}"}
+        params: dict[str, Any] = {
+            "filters": _json(filters),
+            "fields": _json(fields),
+            "limit_page_length": limit,
+            "limit_start": limit_start,
+        }
+        if order_by:
+            params["order_by"] = order_by
         try:
             response = self._request(
                 "GET", f"/api/resource/{doctype}", params=params, headers=headers

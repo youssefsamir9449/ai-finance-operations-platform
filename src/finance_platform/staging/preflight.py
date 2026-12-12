@@ -26,6 +26,7 @@ READ_ONLY_METHODS: tuple[str, ...] = (
 )
 from finance_platform.staging.site import (
     SecretUnavailable,
+    SecretReader,
     SiteOperator,
     SiteUnavailable,
     credential_for,
@@ -57,6 +58,7 @@ def run_preflight(
     *,
     operator: SiteOperator | None,
     environ: Mapping[str, str] | None = None,
+    openbao: SecretReader | None = None,
 ) -> PreflightReport:
     """Inspect the environment and the Site. Reads only; never changes anything."""
     checks: list[Check] = []
@@ -64,7 +66,7 @@ def run_preflight(
     # 1. The credentials the configuration references have to be present in this run.
     for user in config.users:
         try:
-            credential_for(user.secret_ref, environ=environ)
+            credential_for(user.secret_ref, environ=environ, openbao=openbao)
         except SecretUnavailable as exc:
             checks.append(Check(f"credential:{user.name}", False, str(exc)))
         else:

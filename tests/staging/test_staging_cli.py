@@ -105,3 +105,126 @@ def test_the_cli_never_prints_a_secret_value(config_path, capsys):
     captured = capsys.readouterr()
     for text in (captured.out, captured.err):
         assert "FINPLAT_STAGING_AGENCY_SECRET=" not in text
+
+
+# -- the same command, with an operator that answers -------------------
+def _patched(monkeypatch, operator=None, error=None, openbao=None):
+    import finance_platform.staging.__main__ as cli
+
+    def fake_operator(config, args, reader=None):
+        if error is not None:
+            raise error
+        return operator
+
+    monkeypatch.setattr(cli, "_operator", fake_operator)
+    monkeypatch.setattr(cli, "_openbao", lambda environ: openbao)
+
+
+def test_a_configuration_that_cannot_be_loaded_is_refused(tmp_path, capsys):
+    assert main(["--config", str(tmp_path / "absent.json"), "preflight"]) == 2
+    assert "refused:" in capsys.readouterr().err
+
+
+def test_a_gate_the_kit_does_not_know_is_a_usage_error(config_path, capsys):
+    assert main(["--config", str(config_path), "--offline", "verify", "--gate", "C99"]) == 2
+    err = capsys.readouterr().err
+    assert "C99 is not a gate this kit knows" in err
+    assert "C10" in err and "A18" in err
+
+
+def test_a_missing_deployment_credential_is_a_refusal_and_not_a_site(config_path, monkeypatch, capsys):
+    from finance_platform.staging.__main__ import OperatorUnavailable
+
+    _patched(monkeypatch, error=OperatorUnavailable("the credential is not available"))
+    assert main(["--config", str(config_path), "preflight"]) == 1
+    err = capsys.readouterr().err
+    assert "refused:" in err
+    assert "credential" in err
+
+
+def test_preflight_against_a_converged_site_is_ok(config_path, monkeypatch, capsys):
+    from tests.staging.test_staging_kit import FakeSite, converged_state
+
+    from tests.staging.test_staging_kit import secrets
+
+    _patched(
+        monkeypatch,
+        operator=FakeSite(state=converged_state()),
+        openbao=secrets(password="y"),
+    )
+    monkeypatch.setenv("FINPLAT_STAGING_AGENCY_SECRET", "x")
+    assert main(["--config", str(config_path), "preflight"]) == 0
+    out = capsys.readouterr().out
+    assert "preflight: ok" in out
+    assert "probe" not in out
+
+
+def test_deploy_dry_run_against_a_site_changes_nothing(config_path, tmp_path, monkeypatch, capsys):
+    from tests.staging.test_staging_kit import FakeSite, converged_state
+
+    fake = FakeSite(state=converged_state())
+    _patched(monkeypatch, operator=fake)
+    journal = tmp_path / "journal.json"
+    code = main(
+        ["--config", str(config_path), "deploy", "--dry-run", "--journal", str(journal)]
+    )
+    out = capsys.readouterr().out
+    assert code == 0, out
+    assert "dry run: nothing was changed" in out
+    assert not journal.exists()
+    assert not [c for c in fake.calls if c[0].endswith(("apply_permissions", "restore_state"))]
+
+
+def test_a_deploy_that_fails_part_way_keeps_its_journal(config_path, tmp_path, monkeypatch, capsys):
+    from finance_platform.staging.site import SiteUnavailable
+    from tests.staging.test_staging_kit import FakeSite, converged_state
+
+    class Refusing(FakeSite):
+        def call(self, method, params=None):
+            if method.endswith("api.apply_permissions"):
+                raise SiteUnavailable("the Site stopped answering mid-deploy")
+            return super().call(method, params=params)
+
+    _patched(monkeypatch, operator=Refusing(state=converged_state()))
+    journal = tmp_path / "journal.json"
+    assert main(["--config", str(config_path), "deploy", "--journal", str(journal)]) == 1
+    assert journal.exists()
+    assert "refused:" in capsys.readouterr().err
+
+
+def test_verify_against_a_site_that_cannot_answer_every_gate_exits_non_zero(
+    config_path, monkeypatch, capsys
+):
+    from tests.staging.test_staging_kit import FakeSite, converged_state
+
+    _patched(monkeypatch, operator=FakeSite(state=converged_state()))
+    assert main(["--config", str(config_path), "verify"]) == 1
+    out = capsys.readouterr().out
+    assert "BLOCKED" in out
+
+
+def test_collect_evidence_records_the_origin_and_writes_on_failure(
+    config_path, tmp_path, monkeypatch, capsys
+):
+    from tests.staging.test_staging_kit import FakeSite, converged_state
+
+    _patched(monkeypatch, operator=FakeSite(state=converged_state()))
+    out_dir = tmp_path / "evidence"
+    assert main(["--config", str(config_path), "collect-evidence", "--out", str(out_dir)]) == 1
+    out = capsys.readouterr().out
+    assert "evidence written to" in out
+    summaries = list(out_dir.rglob("summary.md"))
+    assert summaries, "no summary was written"
+    summary = summaries[0].read_text()
+    assert "Origin: site" in summary
+    assert "## Prerequisites" in summary
+
+
+def test_offline_evidence_records_that_no_site_answered(config_path, tmp_path, capsys):
+    out_dir = tmp_path / "evidence"
+    assert main(
+        ["--config", str(config_path), "--offline", "collect-evidence", "--out", str(out_dir)]
+    ) == 1
+    summary = next(out_dir.rglob("summary.md")).read_text()
+    assert "Origin: no-site" in summary
+    assert "no Site answered this run" in summary
