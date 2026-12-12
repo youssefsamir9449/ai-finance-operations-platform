@@ -196,23 +196,25 @@ are in the transport rather than in the adapter above it:
 * **Complete sets.** `list_complete`, all `ensure_customer` / `ensure_project` / `ensure_task`
   pre-reads, and operation-key reconciliation use only
   `finance_platform_staging.agency_reads.complete_read`, one explicitly named POST endpoint. The old
-  count-plus-separate-page path is not reachable as a completeness fallback. The Site uses
-  permission-aware `frappe.get_list()`, validates its DocType/fields/filters and enforces the configured
-  agency Company for Company-scoped types. It checks MariaDB, session `REPEATABLE READ`, autocommit
-  disabled, an active request transaction, and InnoDB for document and permission tables. All pages
-  therefore share one transaction-level snapshot. It returns the whole result (maximum 500) or refuses;
-  duplicate/missing identities, missing requested fields, foreign Company rows and any unverified
-  prerequisite refuse the operation.
+  count-plus-page path is not reachable as a fallback. The Site calls permission-aware
+  `frappe.get_list()` exactly once with `start=0`, `page_length=501` and `name asc` ordering. The
+  fixed acceptance maximum is 500; 501 or more visible rows are refused. The existing MariaDB,
+  `REPEATABLE READ`, autocommit-off, active-transaction and InnoDB prerequisites remain enforced.
+  Frappe's normal role/User Permission, owner/share, permission-query and field-level checks run in
+  that single list evaluation, so there are no page-to-page permission re-evaluations. This does not
+  snapshot Redis caches or arbitrary permission-hook state. Duplicate/missing identities, missing
+  requested fields, foreign Company rows and unverifiable prerequisites refuse the operation.
 * **Site authority is independent.** Company-scoped complete reads require the Site setting
   `finance_platform_staging_agency_company` to match the transport's bound Company. Frappe's
   `frappe.get_list()` still applies the caller's document permissions, User Permissions, shares and
   permission-query conditions; the Company setting does not replace them.
 
 The tests `tests/security/test_agency_company_scoped_reads.py` and
-`tests/security/test_agency_list_completeness.py` validate the platform transport contract and
-response handling. Their fake Site does not simulate InnoDB isolation or real Frappe permissions. No
-live Site has been tested, so the claimed runtime preconditions and same-snapshot behavior remain
-unverified and Gate A18 stays `BLOCKED`.
+`tests/security/test_agency_list_completeness.py` validate the transport contract and execute the
+deployed endpoint against an instrumented fake Frappe API. They prove one `get_list()` invocation,
+the 501-row query arguments and refusal boundaries; they do not execute Frappe's real permission
+engine, Redis cache, MariaDB or Site hooks. No live Site has been tested, so actual permission
+enforcement and the transaction prerequisites remain unverified and Gate A18 stays `BLOCKED`.
 
 ### Updates, and the ownership they require
 
