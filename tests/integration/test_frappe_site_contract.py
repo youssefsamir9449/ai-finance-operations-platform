@@ -14,6 +14,7 @@ Additional configuration:
     FINPLAT_FRAPPE_VOUCHER_TYPE
     FINPLAT_FRAPPE_VOUCHER
     FINPLAT_STAGING_USERS='[{"user":"...","roles":[...],"companies":[...]}]'
+    FINPLAT_STAGING_DISPOSABLE_SITE_CONFIRMED=1 (explicit operator attestation)
 
 Optional negative authorization probes:
     FINPLAT_FRAPPE_UNAUTHORIZED_API_KEY / FINPLAT_FRAPPE_UNAUTHORIZED_API_SECRET
@@ -515,7 +516,12 @@ def test_live_non_company_user_permissions_are_readable_for_the_exact_allowlist(
     assert isinstance(before, dict) and set(before) == expected_names
     # This is read-only evidence. An empty set is not preservation evidence.
     total_rows = sum(len(rows) for rows in before.values())
-    assert total_rows >= 0
+    if total_rows == 0:
+        pytest.skip(
+            "non-Company permission read test skipped: no non-Company User Permission rows "
+            "exist for the configured integration accounts"
+        )
+    assert total_rows > 0
 
 
 @needs_site
@@ -606,11 +612,32 @@ def test_live_mariadb_concurrent_restore_requests_are_compare_and_swap_serialize
                 "so there is no changed state against which to race"
             )
 
-        first_user, second_user = INTEGRATION_USERS[0]["user"], INTEGRATION_USERS[1]["user"]
+        first_user = INTEGRATION_USERS[0]["user"]
+        allowed_roles = sorted({
+            "Accounts User", "Accounts Manager", "Sales User",
+            "Purchase User", "Stock User", "Report Manager",
+        })
+        available_roles = site.read(
+            "Role",
+            filters=[["name", "in", allowed_roles]],
+            fields=["name"],
+            limit=len(allowed_roles),
+            order_by="name asc",
+        )
+        existing_roles = sorted({
+            row.get("name") for row in available_roles
+            if isinstance(row.get("name"), str) and row.get("name")
+        })
+        alternatives = [role for role in existing_roles if [role] != expected_current[first_user]["roles"]]
+        if len(alternatives) < 2:
+            pytest.skip(
+                "concurrent CAS test skipped: the Site does not expose two distinct existing "
+                "allowlisted single-role targets that differ from the confirmed post-apply state"
+            )
         target_a = copy.deepcopy(expected_current)
         target_b = copy.deepcopy(expected_current)
-        target_a[first_user]["roles"] = []
-        target_b[second_user]["roles"] = []
+        target_a[first_user]["roles"] = [alternatives[0]]
+        target_b[first_user]["roles"] = [alternatives[1]]
         assert target_a != target_b
         assert target_a != expected_current and target_b != expected_current
         for candidate in (target_a, target_b):
@@ -803,7 +830,10 @@ def test_authorized_deployment_principal_cannot_target_an_unregistered_user(
             extension_api_method(EXTENSION, "user_roles"),
             params={"user": UNREGISTERED_USER},
         )
-    for method in ("company_permissions", "isolation", "user_state", "apply_permissions"):
+    for method in (
+        "company_permissions", "isolation", "user_state",
+        "non_company_permissions", "apply_permissions",
+    ):
         with pytest.raises(SiteUnavailable):
             site.call(
                 extension_api_method(EXTENSION, method),
