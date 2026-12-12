@@ -735,6 +735,18 @@ def test_deploy_never_confirms_silent_or_partial_permission_convergence(tmp_path
     assert written["entries"][0]["state"] == deploy_module.FAILED
 
 
+def test_deploy_refuses_an_unrestorable_baseline_role_before_mutation(tmp_path):
+    user = "finplat-agency@staging.example.test"
+    fake = FakeSite(
+        state={user: {"roles": ["System Manager"], "companies": []}}
+    )
+    journal_path = tmp_path / "journal.json"
+    with pytest.raises(SiteUnavailable, match="outside the restorable extension allowlist"):
+        deploy_module.deploy(config(), operator=fake, journal_path=journal_path)
+    assert not fake.apply_called
+    assert not journal_path.exists()
+
+
 def test_deploy_keeps_readback_failure_uncertain_after_remote_mutation(tmp_path):
     fake = FakeSite(state={}, readback_fails=True)
     journal_path = tmp_path / "journal.json"
@@ -973,6 +985,13 @@ def test_the_extension_api_parameters_match_the_declared_contract():
     assert frozenset(ast.literal_eval(api_roles_node.args[0])) == ASSIGNABLE_ROLES
 
 
+def test_configuration_rejects_duplicate_roles():
+    raw = raw_config()
+    raw["users"][0]["roles"] = ["Accounts User", "Accounts User"]
+    with pytest.raises(config_module.StagingConfigError, match="duplicate roles"):
+        config_module.from_mapping(raw)
+
+
 def test_configuration_rejects_roles_the_site_extension_cannot_assign():
     raw = raw_config()
     raw["users"][0]["roles"] = ["Stock Manager"]
@@ -1013,10 +1032,11 @@ def test_frappe15_rollback_preserves_user_permission_names_and_uses_narrow_autho
     source = (EXTENSION / "api.py").read_text(encoding="utf-8")
     assert 'insert(ignore_permissions=True, set_name=row["name"])' in source
     assert 'frappe.delete_doc("User Permission", row["name"], ignore_permissions=True, force=True)' in source
-    assert 'frappe.delete_doc("User Permission", row["name"], ignore_permissions=False' not in source
-    assert "frappe.get_doc(values).insert(ignore_permissions=True, set_name=row[\"name\"])" in source
-    assert source.index("_require_authority()") < source.index("def restore_state(state=None):")
+    assert "ignore_permissions=False" not in source
+    apply = source.split("def apply_permissions(users=None):", 1)[1]
+    assert apply.index("_require_authority()") < apply.index("user.save(ignore_permissions=True)")
     restore = source.split("def restore_state(state=None):", 1)[1]
+    assert restore.index("_require_authority()") < restore.index("_parse_json")
     assert 'set(row) != set(PERMISSION_FIELDS)' in restore
 
 
