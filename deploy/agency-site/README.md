@@ -73,8 +73,8 @@ Each app lockfile must begin with `# yarn lockfile v1`; the provisioning script 
 through `yarn install --frozen-lockfile`.
 
 The script checks CPython 3.14.11, Bench 5.31.1, Node 24.24.0, Yarn 1.22.22, the MariaDB client and
-server (11.8.10, `utf8mb4`, `utf8mb4_unicode_ci`, and
-`innodb_snapshot_isolation=OFF`), and the Redis server binary (8.6.10). The Bench is created
+server (11.8.10, `utf8mb4`, `utf8mb4_unicode_ci`,
+`skip_character_set_client_handshake=ON`, and `innodb_snapshot_isolation=OFF`), and the Redis server binary (8.6.10). The Bench is created
 outside this repository, so upstream source never enters the platform tree.
 
 Provide secrets through the environment or the deployment secret manager. Do not put them in
