@@ -456,8 +456,14 @@ def test_preflight_sends_only_arguments_the_methods_take():
     assert report.ok, report.failures
     sent = {method.rsplit(".", 1)[-1]: params for method, params in fake.calls}
     assert sent["version"] == {}
+    assert all(method.startswith("finance_platform_staging.api.") for method, _ in fake.calls)
     assert set(sent["user_roles"]) == {"user"}
+    assert set(sent["company_permissions"]) == {"users"}
     assert set(sent["isolation"]) == {"users"}
+    assert set(sent["user_state"]) == {"users"}
+    supplied = json.loads(sent["isolation"]["users"])
+    assert supplied == deploy_module.users_argument(config())
+    assert all(isinstance(user, dict) and {"user", "roles", "companies"} <= set(user) for user in supplied)
     assert "probe" not in json.dumps(fake.calls)
 
 
@@ -528,9 +534,13 @@ def test_deploy_captures_the_previous_state_before_it_changes_anything(tmp_path)
     fake = FakeSite(state={})
     journal = deploy_module.deploy(config(), operator=fake, journal_path=tmp_path / "journal.json")
     assert set(journal.snapshot) == set(converged_state())
-    assert journal.snapshot["finplat-agency@staging.example.test"] == {"roles": [], "companies": []}
+    assert journal.snapshot["finplat-agency@staging.example.test"] == {
+        "roles": [], "company_permissions": []
+    }
+    assert journal.snapshot_version == 2
     written = json.loads((tmp_path / "journal.json").read_text())
     assert written["snapshot"] == journal.snapshot
+    assert written["snapshot_version"] == 2
     assert written["extension_version"] == "0.2.0"
 
 
@@ -567,7 +577,9 @@ def test_rollback_restores_the_captured_state(tmp_path):
     journal = deploy_module.deploy(config(), operator=fake, journal_path=tmp_path / "journal.json")
     undone = deploy_module.rollback(journal, operator=fake)
     assert undone
-    assert fake.state["finplat-agency@staging.example.test"] == {"roles": [], "companies": []}
+    assert fake.state["finplat-agency@staging.example.test"] == {
+        "roles": [], "company_permissions": [], "companies": []
+    }
 
 
 def test_rollback_dry_run_sends_nothing():
@@ -785,18 +797,13 @@ def test_the_extension_hooks_install_no_fixtures_and_no_scheduler():
 
 # -- C11 and C12 from real evidence ------------------------------------
 def posting_config(tmp_path, **overrides):  # type: ignore[no-untyped-def]
-    """A configuration that names the posting under test, and the snapshot it was approved from."""
-    from tests.unit.test_gl import financial
-
-    snapshot = tmp_path / "snapshot.json"
-    snapshot.write_text(json.dumps(financial()), encoding="utf-8")
+    """A configured voucher only; a local JSON file is deliberately not approval evidence."""
     raw = raw_config()
     raw["posting"] = {
         "company": "Acme Trading LLC",
         "currency": "USD",
         "voucher_type": "Purchase Invoice",
         "voucher_no": "PI-0001",
-        "snapshot_path": str(snapshot),
     }
     raw.update(overrides)
     return config_module.from_mapping(raw)
@@ -810,27 +817,22 @@ def gl_site(**overrides) -> FakeSite:  # type: ignore[no-untyped-def]
     return FakeSite(**values)
 
 
-def test_c11_closes_when_the_ledger_matches_the_approved_snapshot(tmp_path):
+def test_c11_stays_blocked_even_when_a_local_snapshot_looks_financially_valid(tmp_path):
     result = verify_module.verify("C11", posting_config(tmp_path), operator=gl_site())
-    assert result.status == verify_module.CLOSED, result.reason
-    assert {check.name for check in result.checks} >= {
-        "precision:resolved",
-        "expected:computed",
-        "posted",
-        "gl:complete",
-        "gl:matches_expected_effect",
-    }
+    assert result.status == verify_module.BLOCKED
+    assert "authoritative durable ApprovalStore" in result.reason
+    assert not result.checks
 
 
-def test_c11_is_open_when_the_ledger_differs_from_the_expected_effect(tmp_path):
+def test_c11_does_not_compare_gl_to_untrusted_local_content(tmp_path):
     from tests.unit.test_gl import correct_entries
 
     rows = correct_entries()
     rows[1]["debit"] = 99.00
     rows[1]["debit_in_account_currency"] = 99.00
     result = verify_module.verify("C11", posting_config(tmp_path), operator=gl_site(gl_rows=rows))
-    assert result.status == verify_module.OPEN
-    assert "gl:matches_expected_effect" in result.reason
+    assert result.status == verify_module.BLOCKED
+    assert "authoritative durable ApprovalStore" in result.reason
 
 
 def test_c11_is_blocked_when_the_voucher_is_not_posted(tmp_path):
@@ -839,18 +841,17 @@ def test_c11_is_blocked_when_the_voucher_is_not_posted(tmp_path):
     assert "posted" in result.reason
 
 
-def test_c11_is_blocked_when_the_approved_snapshot_is_missing(tmp_path):
+def test_configuration_refuses_a_filesystem_snapshot_as_approval_evidence(tmp_path):
     raw = raw_config()
     raw["posting"] = {
         "company": "Acme Trading LLC",
         "currency": "USD",
         "voucher_type": "Purchase Invoice",
         "voucher_no": "PI-0001",
-        "snapshot_path": str(tmp_path / "absent.json"),
+        "snapshot_path": str(tmp_path / "snapshot.json"),
     }
-    result = verify_module.verify("C11", config_module.from_mapping(raw), operator=gl_site())
-    assert result.status == verify_module.BLOCKED
-    assert "snapshot" in result.reason
+    with pytest.raises(config_module.StagingConfigError, match="not approval evidence"):
+        config_module.from_mapping(raw)
 
 
 def test_c11_is_blocked_when_no_posting_is_configured():
@@ -859,7 +860,7 @@ def test_c11_is_blocked_when_no_posting_is_configured():
     assert "no posting under test" in result.reason
 
 
-def test_c11_is_blocked_when_the_precision_answer_does_not_reproduce(tmp_path):
+def test_c11_remains_blocked_until_durable_approval_storage_exists(tmp_path):
     def contradictory(params):  # type: ignore[no-untyped-def]
         from tests.fakes import precision_message
 
@@ -872,19 +873,24 @@ def test_c11_is_blocked_when_the_precision_answer_does_not_reproduce(tmp_path):
         "C11", posting_config(tmp_path), operator=gl_site(precision_answer=contradictory)
     )
     assert result.status == verify_module.BLOCKED
+    assert "authoritative durable ApprovalStore" in result.reason
 
 
-def test_c12_closes_on_a_complete_company_attributed_set(tmp_path):
+def test_c12_valid_fake_gl_is_not_live_site_evidence(tmp_path):
     result = verify_module.verify("C12", posting_config(tmp_path), operator=gl_site())
-    assert result.status == verify_module.CLOSED, result.reason
+    assert result.status == verify_module.BLOCKED
+    assert result.origin == "test-double"
+    assert "test double" in result.reason
     assert {check.name for check in result.checks} >= {
         "precision:from_site",
         "precision:both_fields_agree",
         "precision:reported_matches",
-        "company:every_row_attributed",
+        "voucher:identity_and_submitted",
+        "company_and_voucher:every_row_attributed",
         "count:stable",
         "count:complete",
     }
+    assert all(check.ok for check in result.checks)
 
 
 def test_c12_is_open_when_a_row_belongs_to_another_company(tmp_path):
@@ -893,8 +899,9 @@ def test_c12_is_open_when_a_row_belongs_to_another_company(tmp_path):
     rows = correct_entries()
     rows[0]["company"] = "Other Company LLC"
     result = verify_module.verify("C12", posting_config(tmp_path), operator=gl_site(gl_rows=rows))
-    assert result.status == verify_module.OPEN
-    assert "company:every_row_attributed" in result.reason
+    assert result.status == verify_module.BLOCKED
+    attribution = next(check for check in result.checks if check.name == "company_and_voucher:every_row_attributed")
+    assert not attribution.ok
 
 
 def test_c12_is_open_when_a_row_exists_past_the_reported_count(tmp_path):
@@ -902,8 +909,9 @@ def test_c12_is_open_when_a_row_exists_past_the_reported_count(tmp_path):
 
     rows = correct_entries() + [dict(correct_entries()[0], name="GL-EXTRA")]
     result = verify_module.verify("C12", posting_config(tmp_path), operator=gl_site(gl_rows=rows, count_offset=-1))
-    assert result.status == verify_module.OPEN
-    assert "count:complete" in result.reason
+    assert result.status == verify_module.BLOCKED
+    completeness = next(check for check in result.checks if check.name == "count:complete")
+    assert not completeness.ok
 
 
 def test_c12_is_blocked_when_no_posting_is_configured():
