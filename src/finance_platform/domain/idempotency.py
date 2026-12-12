@@ -36,7 +36,7 @@ class IdempotencyError(Exception):
 
 
 class IdempotencyConflict(IdempotencyError):
-    """The key was already used for a different payload. Never a second write."""
+    """The key was already used for a different operation or payload. Never a second write."""
 
 
 class OperationInProgress(IdempotencyError):
@@ -92,7 +92,7 @@ class IdempotencyStore(Protocol):
     ) -> tuple[IdempotencyRecord, bool]:
         """Atomically claim the key. Returns (record, created_now).
 
-        Raises `IdempotencyConflict` when the key exists with a different fingerprint.
+        Raises `IdempotencyConflict` when the key exists with a different operation or fingerprint.
         """
         ...
 
@@ -126,13 +126,10 @@ class IdempotencyStore(Protocol):
         ...
 
     def attempt(self, key: str) -> IdempotencyRecord | None:
-        """Record one more attempt on a claim this attempt is taking over.
+        """Count one recovery attempt against a claim that is still `pending`.
 
-        Called when a `pending` claim has expired and a new attempt is about to reconcile it. The
-        count is what tells an operator how many attempts one key has seen; a store that returns the
-        record without counting the attempt makes an interrupted-and-retried operation look like a
-        single one. Returns None when the record is not `pending` any more, which means this attempt
-        lost the claim to another worker.
+        This counter update does not reserve the claim or give one worker exclusive ownership.
+        Returns None when the record is absent or no longer `pending`.
         """
         ...
 
@@ -150,9 +147,9 @@ class InMemoryIdempotencyStore:
     ) -> tuple[IdempotencyRecord, bool]:
         existing = self.records.get(key)
         if existing is not None:
-            if existing.fingerprint != fingerprint:
+            if existing.operation != operation or existing.fingerprint != fingerprint:
                 raise IdempotencyConflict(
-                    f"{key} was already used for a different payload "
+                    f"{key} was already used for a different operation or payload "
                     f"({existing.operation}); refusing to treat it as the same write"
                 )
             return existing, False
@@ -306,6 +303,11 @@ class IdempotentWriter:
         record, created_now = self.store.claim(
             key=key, operation=operation, fingerprint=fingerprint
         )
+        if record.operation != operation or record.fingerprint != fingerprint:
+            raise IdempotencyConflict(
+                f"{key} returned a record for a different operation or payload; "
+                "refusing to use it for this write"
+            )
 
         if record.state is OperationState.SUCCEEDED:
             return WriteResult(
@@ -325,14 +327,13 @@ class IdempotentWriter:
             )
 
         if record.state is OperationState.PENDING and not created_now:
-            # This attempt is taking over an expired claim, so it is an attempt: it is counted before
-            # anything is reconciled, and a store that will not count it (because another worker moved
-            # the record first) means this attempt lost the claim.
+            # Count this expired-claim recovery attempt before reconciliation. This does not reserve
+            # exclusive ownership; concurrent recoveries may each be counted while the row stays pending.
             taken = self.store.attempt(key)
             if taken is None:
                 current = self.store.get(key)
                 raise OperationInProgress(
-                    f"{key} was taken over by another attempt "
+                    f"{key} changed before this recovery attempt could be counted "
                     f"(now {current.state.value if current else 'gone'}); creating again could "
                     "duplicate the document"
                 )

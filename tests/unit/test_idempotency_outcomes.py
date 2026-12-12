@@ -339,12 +339,161 @@ def test_an_idempotent_replay_does_not_count_an_attempt(store):
     assert store.get(KEY).attempts == 1
 
 
+
+# -- operation identity --------------------------------------------------
+@pytest.mark.parametrize("existing_state", list(OperationState))
+def test_a_claim_rejects_a_different_operation_even_with_the_same_fingerprint(
+    store, existing_state
+):
+    record, created = store.claim(
+        key=KEY, operation=OPERATION, fingerprint=fingerprint_of(PAYLOAD)
+    )
+    assert created
+    if existing_state is OperationState.SUCCEEDED:
+        store.complete(KEY, remote_ref="CUST-0001")
+    elif existing_state is OperationState.FAILED:
+        store.fail(KEY, detail="the Site rejected the write")
+    elif existing_state is OperationState.UNCERTAIN:
+        store.mark_uncertain(KEY, detail="the remote outcome is unknown")
+    before = store.get(KEY)
+
+    with pytest.raises(IdempotencyConflict):
+        store.claim(
+            key=KEY, operation="create_invoice", fingerprint=fingerprint_of(PAYLOAD)
+        )
+
+    assert store.get(KEY) == before
+
+
+def test_a_claim_with_the_same_operation_and_fingerprint_is_the_existing_claim(store):
+    first, created = store.claim(
+        key=KEY, operation=OPERATION, fingerprint=fingerprint_of(PAYLOAD)
+    )
+    replay, replay_created = store.claim(
+        key=KEY, operation=OPERATION, fingerprint=fingerprint_of(PAYLOAD)
+    )
+
+    assert created is True
+    assert replay_created is False
+    assert replay == first
+
+
+def test_a_matching_operation_with_a_different_fingerprint_is_still_a_conflict(store):
+    store.claim(key=KEY, operation=OPERATION, fingerprint=fingerprint_of(PAYLOAD))
+
+    with pytest.raises(IdempotencyConflict):
+        store.claim(
+            key=KEY,
+            operation=OPERATION,
+            fingerprint=fingerprint_of({"customer_name": "Someone Else"}),
+        )
+
+
+def test_a_successful_record_cannot_be_replayed_through_a_different_operation(store):
+    store.claim(key=KEY, operation=OPERATION, fingerprint=fingerprint_of(PAYLOAD))
+    store.complete(KEY, remote_ref="CUST-0001")
+    before = store.get(KEY)
+    calls: list[str] = []
+
+    with pytest.raises(IdempotencyConflict):
+        IdempotentWriter(store=store).write(
+            key=KEY,
+            operation="create_invoice",
+            payload=PAYLOAD,
+            create=lambda: calls.append("create") or "INV-0001",
+            reconcile=lambda: calls.append("reconcile") or "INV-0001",
+        )
+
+    assert calls == []
+    assert store.get(KEY) == before
+
+
+def test_an_uncertain_record_cannot_be_taken_over_by_a_different_operation(store):
+    store.claim(key=KEY, operation=OPERATION, fingerprint=fingerprint_of(PAYLOAD))
+    store.mark_uncertain(KEY, detail="the remote outcome is unknown")
+    before = store.get(KEY)
+    calls: list[str] = []
+
+    with pytest.raises(IdempotencyConflict):
+        IdempotentWriter(store=store).write(
+            key=KEY,
+            operation="create_invoice",
+            payload=PAYLOAD,
+            create=lambda: calls.append("create") or "INV-0001",
+            reconcile=lambda: calls.append("reconcile") or None,
+        )
+
+    assert calls == []
+    assert store.get(KEY) == before
+
+
+@pytest.mark.parametrize("returned_state", [OperationState.SUCCEEDED, OperationState.UNCERTAIN])
+@pytest.mark.parametrize("mismatch_field", ["operation", "fingerprint"])
+def test_writer_rejects_a_nonconforming_store_record_before_using_it(
+    returned_state, mismatch_field
+):
+    inner = InMemoryIdempotencyStore()
+    persisted, _ = inner.claim(
+        key=KEY, operation=OPERATION, fingerprint=fingerprint_of(PAYLOAD)
+    )
+    before = inner.get(KEY)
+    changes = (
+        {"operation": "create_invoice"}
+        if mismatch_field == "operation"
+        else {"fingerprint": fingerprint_of({"customer_name": "Other"})}
+    )
+    returned = replace(
+        persisted, **changes, state=returned_state, remote_ref="STALE-REFERENCE"
+    )
+
+    class NonconformingStore:
+        def claim(self, **_kwargs):  # type: ignore[no-untyped-def]
+            return returned, False
+
+        def get(self, key: str):  # type: ignore[no-untyped-def]
+            return inner.get(key)
+
+        def attempt(self, key: str):  # type: ignore[no-untyped-def]
+            return inner.attempt(key)
+
+        def transition(self, key: str, **kwargs):  # type: ignore[no-untyped-def]
+            return inner.transition(key, **kwargs)
+
+    calls: list[str] = []
+    with pytest.raises(IdempotencyConflict):
+        IdempotentWriter(store=NonconformingStore()).write(
+            key=KEY,
+            operation=OPERATION,
+            payload=PAYLOAD,
+            create=lambda: calls.append("create") or "CUST-NEW",
+            reconcile=lambda: calls.append("reconcile") or None,
+        )
+
+    assert calls == []
+    assert inner.get(KEY) == before
+    assert inner.get(KEY).attempts == before.attempts
+
+
+def test_recovery_attempt_count_does_not_reserve_exclusive_ownership(store):
+    first, _ = store.claim(
+        key=KEY, operation=OPERATION, fingerprint=fingerprint_of(PAYLOAD)
+    )
+    second = store.attempt(KEY)
+    third = store.attempt(KEY)
+
+    assert second is not None and third is not None
+    assert second.attempts == first.attempts + 1
+    assert third.attempts == first.attempts + 2
+    assert third.state is OperationState.PENDING
+
+
 # -- a lost claim race says which race it was (F-08) --------------------
 def test_a_concurrent_claim_with_the_same_payload_is_in_progress(tmp_path):
     store = SqlIdempotencyStore(tmp_path / "race.sqlite3")
     store.claim(key=KEY, operation=OPERATION, fingerprint=fingerprint_of(PAYLOAD))
     error = concurrent_claim_error(
-        store, KEY, fingerprint_of(PAYLOAD), sqlite3.IntegrityError("UNIQUE constraint failed")
+        store, KEY, OPERATION, fingerprint_of(PAYLOAD),
+        sqlite3.IntegrityError("UNIQUE constraint failed")
     )
     assert isinstance(error, OperationInProgress)
 
@@ -355,19 +504,76 @@ def test_a_concurrent_claim_with_a_different_payload_is_a_conflict(tmp_path):
     error = concurrent_claim_error(
         store,
         KEY,
+        OPERATION,
         fingerprint_of({"customer_name": "Someone Else"}),
         sqlite3.IntegrityError("UNIQUE constraint failed"),
     )
     assert isinstance(error, IdempotencyConflict)
 
 
-def test_a_concurrent_claim_that_cannot_be_read_is_a_store_failure(tmp_path):
+def test_a_concurrent_claim_with_a_different_operation_but_same_fingerprint_is_a_conflict(
+    tmp_path,
+):
     store = SqlIdempotencyStore(tmp_path / "race.sqlite3")
+    store.claim(key=KEY, operation=OPERATION, fingerprint=fingerprint_of(PAYLOAD))
+
     error = concurrent_claim_error(
-        store, KEY, fingerprint_of(PAYLOAD), sqlite3.IntegrityError("UNIQUE constraint failed")
+        store,
+        KEY,
+        "create_invoice",
+        fingerprint_of(PAYLOAD),
+        sqlite3.IntegrityError("UNIQUE constraint failed"),
     )
+
+    assert isinstance(error, IdempotencyConflict)
+
+
+def test_a_concurrent_claim_with_a_different_operation_and_fingerprint_is_a_conflict(
+    tmp_path,
+):
+    store = SqlIdempotencyStore(tmp_path / "race.sqlite3")
+    store.claim(key=KEY, operation=OPERATION, fingerprint=fingerprint_of(PAYLOAD))
+
+    error = concurrent_claim_error(
+        store,
+        KEY,
+        "create_invoice",
+        fingerprint_of({"customer_name": "Someone Else"}),
+        sqlite3.IntegrityError("UNIQUE constraint failed"),
+    )
+
+    assert isinstance(error, IdempotencyConflict)
+
+
+def test_a_concurrent_claim_that_cannot_read_the_winner_is_a_store_failure(tmp_path):
+    store = SqlIdempotencyStore(tmp_path / "race.sqlite3")
+    store.claim(key=KEY, operation=OPERATION, fingerprint=fingerprint_of(PAYLOAD))
+
+    class UnreadableWinner:
+        def get(self, key: str):  # type: ignore[no-untyped-def]
+            raise IdempotencyStoreUnavailable("the winner row could not be read")
+
+    error = concurrent_claim_error(
+        UnreadableWinner(),
+        KEY,
+        OPERATION,
+        fingerprint_of(PAYLOAD),
+        sqlite3.IntegrityError("UNIQUE constraint failed"),
+    )
+
     assert isinstance(error, IdempotencyStoreUnavailable)
 
+
+def test_a_concurrent_claim_with_no_winner_row_is_a_store_failure(tmp_path):
+    store = SqlIdempotencyStore(tmp_path / "race.sqlite3")
+    error = concurrent_claim_error(
+        store,
+        KEY,
+        OPERATION,
+        fingerprint_of(PAYLOAD),
+        sqlite3.IntegrityError("UNIQUE constraint failed"),
+    )
+    assert isinstance(error, IdempotencyStoreUnavailable)
 
 def test_the_writer_reports_a_concurrent_claim_as_in_progress_not_as_a_conflict(store):
     """The two outcomes are different answers to the caller, and the store tells them apart."""
