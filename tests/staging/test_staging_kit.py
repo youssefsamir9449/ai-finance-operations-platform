@@ -1183,6 +1183,27 @@ def test_c12_rejects_an_empty_gl_entry_set(tmp_path):
     assert "zero GL Entry rows" in result.reason
 
 
+
+def test_c12_rejects_gl_rows_missing_required_accounting_fields(tmp_path):
+    from tests.unit.test_gl import correct_entries
+
+    rows = correct_entries()
+    del rows[0]["account"]
+    result = verify_module.verify("C12", posting_config(tmp_path), operator=gl_site(gl_rows=rows))
+    assert result.status == verify_module.BLOCKED
+    assert "missing required accounting fields" in result.reason
+
+
+def test_c12_rejects_cancelled_gl_rows_for_a_submitted_voucher(tmp_path):
+    from tests.unit.test_gl import correct_entries
+
+    rows = correct_entries()
+    rows[0]["is_cancelled"] = 1
+    result = verify_module.verify("C12", posting_config(tmp_path), operator=gl_site(gl_rows=rows))
+    assert result.status == verify_module.BLOCKED
+    assert "cancelled" in result.reason
+
+
 def test_c12_blocks_when_voucher_is_missing(tmp_path):
     result = verify_module.verify(
         "C12", posting_config(tmp_path), operator=gl_site(voucher_exists=False)
