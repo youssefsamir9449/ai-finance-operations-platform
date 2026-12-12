@@ -807,15 +807,164 @@ def test_an_ambiguous_failure_is_recorded_as_uncertain(tmp_path):
 
 
 # -- rollback restores the snapshot, and refuses what it cannot --------
-def test_rollback_restores_the_captured_state(tmp_path):
+def test_rollback_restores_the_captured_state_with_the_confirmed_post_state(tmp_path):
     fake = FakeSite(state={})
     journal = deploy_module.deploy(config(), operator=fake, journal_path=tmp_path / "journal.json")
-    undone = deploy_module.rollback(journal, operator=fake)
-    assert undone
-    assert fake.state["finplat-agency@staging.example.test"] == {
-        "roles": [], "company_permissions": [], "companies": []
-    }
+    confirmed_readback = journal.entries[-1].readback
 
+    undone = deploy_module.rollback(journal, operator=fake)
+
+    assert undone
+    restore_call = next(
+        params for method, params in fake.calls if method.endswith(".api.restore_state")
+    )
+    assert json.loads(restore_call["expected_current"]) == confirmed_readback
+    assert json.loads(restore_call["state"]) == journal.snapshot
+    for user, original in journal.snapshot.items():
+        assert fake._user_state(user) == original
+    assert fake.restore_mutations
+
+
+
+@pytest.mark.parametrize(
+    "drift",
+    ["role", "permission_attribute", "permission_added", "permission_removed", "permission_identity"],
+)
+def test_rollback_refuses_site_drift_before_mutating_any_target(tmp_path, drift):
+    fake = FakeSite(state={})
+    journal = deploy_module.deploy(config(), operator=fake)
+    user = "finplat-agency@staging.example.test"
+    rows = fake.state[user]["company_permissions"]
+
+    if drift == "role":
+        fake.state[user]["roles"].append("Accounts Manager")
+    elif drift == "permission_attribute":
+        rows[0]["hide_descendants"] = 0
+    elif drift == "permission_added":
+        rows.append({**rows[0], "name": "UP-NEW-UNEXPECTED", "for_value": "Another Company"})
+    elif drift == "permission_removed":
+        rows.pop()
+    elif drift == "permission_identity":
+        rows[0]["name"] = "UP-RENAMED-AFTER-DEPLOYMENT"
+
+    before = {name: fake._user_state(name) for name in journal.snapshot}
+    with pytest.raises(SiteUnavailable, match="rollback conflict"):
+        deploy_module.rollback(journal, operator=fake)
+
+    assert fake.restore_calls == 1
+    assert fake.restore_mutations == []
+    assert {name: fake._user_state(name) for name in journal.snapshot} == before
+
+
+def test_drift_in_one_user_prevents_rollback_mutations_for_every_user(tmp_path):
+    fake = FakeSite(state={})
+    journal = deploy_module.deploy(config(), operator=fake)
+    second_user = "finplat-customer@staging.example.test"
+    fake.state[second_user]["roles"].append("Accounts Manager")
+    before = {name: fake._user_state(name) for name in journal.snapshot}
+
+    with pytest.raises(SiteUnavailable, match="rollback conflict"):
+        deploy_module.rollback(journal, operator=fake)
+
+    assert fake.restore_mutations == []
+    assert {name: fake._user_state(name) for name in journal.snapshot} == before
+
+
+def test_rollback_rejects_malformed_confirmed_expected_current_before_site_call(tmp_path):
+    from dataclasses import replace
+
+    fake = FakeSite(state={})
+    journal = deploy_module.deploy(config(), operator=fake)
+    bad_readback = {
+        user: dict(state)
+        for user, state in journal.entries[-1].readback.items()
+    }
+    bad_readback["finplat-agency@staging.example.test"] = {"roles": ["Accounts User"]}
+    bad_entry = replace(journal.entries[-1], readback=bad_readback)
+    bad_journal = replace(journal, entries=(bad_entry,))
+
+    with pytest.raises(ValueError, match="missing roles or Company permission rows"):
+        deploy_module.rollback(bad_journal, operator=fake)
+
+    assert fake.restore_calls == 0
+    assert fake.restore_mutations == []
+
+
+def test_rollback_rejects_malformed_original_snapshot_before_site_call(tmp_path):
+    from dataclasses import replace
+
+    fake = FakeSite(state={})
+    journal = deploy_module.deploy(config(), operator=fake)
+    bad_snapshot = {
+        user: dict(state)
+        for user, state in journal.snapshot.items()
+    }
+    bad_snapshot["finplat-agency@staging.example.test"] = {
+        "roles": [],
+        "company_permissions": [{"name": "missing-fields"}],
+    }
+    bad_journal = replace(journal, snapshot=bad_snapshot)
+
+    with pytest.raises(ValueError, match="incomplete permission record"):
+        deploy_module.rollback(bad_journal, operator=fake)
+
+    assert fake.restore_calls == 0
+    assert fake.restore_mutations == []
+
+
+def test_uncertain_journal_accepts_original_state_without_destructive_restore(tmp_path):
+    from dataclasses import replace
+
+    fake = FakeSite(state={})
+    journal = deploy_module.deploy(config(), operator=fake)
+    for user, snapshot in journal.snapshot.items():
+        permissions = [dict(row) for row in snapshot["company_permissions"]]
+        fake.state[user] = {
+            "roles": list(snapshot["roles"]),
+            "company_permissions": permissions,
+            "companies": sorted({row["for_value"] for row in permissions}),
+        }
+    entry = replace(journal.entries[-1], state=deploy_module.UNCERTAIN, readback={})
+    uncertain = replace(journal, entries=(entry,))
+    before = {user: fake._user_state(user) for user in journal.snapshot}
+
+    result = deploy_module.rollback(uncertain, operator=fake)
+
+    assert any("original state is already present" in item for item in result)
+    assert fake.restore_calls == 0
+    assert fake.restore_mutations == []
+    assert {user: fake._user_state(user) for user in journal.snapshot} == before
+
+
+@pytest.mark.parametrize("state", [deploy_module.ATTEMPTED, deploy_module.UNCERTAIN, deploy_module.FAILED])
+def test_unconfirmed_journal_never_blindly_restores_a_changed_site(tmp_path, state):
+    from dataclasses import replace
+
+    fake = FakeSite(state={})
+    journal = deploy_module.deploy(config(), operator=fake)
+    entry = replace(journal.entries[-1], state=state, readback={})
+    unconfirmed = replace(journal, entries=(entry,))
+    before = {user: fake._user_state(user) for user in journal.snapshot}
+
+    with pytest.raises(SiteUnavailable, match="no confirmed post-deployment read-back"):
+        deploy_module.rollback(unconfirmed, operator=fake)
+
+    assert fake.restore_calls == 0
+    assert fake.restore_mutations == []
+    assert {user: fake._user_state(user) for user in journal.snapshot} == before
+
+
+def test_site_compare_and_swap_conflict_is_returned_as_rollback_failure(tmp_path):
+    fake = FakeSite(state={})
+    journal = deploy_module.deploy(config(), operator=fake)
+    user = "finplat-agency@staging.example.test"
+    fake.state[user]["roles"].append("Accounts Manager")
+
+    with pytest.raises(SiteUnavailable, match="restore_state answered 409.*rollback conflict"):
+        deploy_module.rollback(journal, operator=fake)
+
+    assert fake.restore_mutations == []
+    assert fake._user_state(user)["roles"][-1] == "Accounts Manager"
 
 
 def test_rollback_rejects_a_malformed_restore_envelope(tmp_path):
