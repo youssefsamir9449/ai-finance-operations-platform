@@ -155,9 +155,14 @@ List API to decide whether a new invoice can be created.
 - A previously completed idempotency key also triggers a fresh read and the same exact
   DocType/name/Company/`bill_no`/`supplier`/Draft checks against the current logical operation.
 - The create response is checked for DocType, valid document name, immutable Company, the exact
-  `bill_no` and `supplier`, and integer Draft status before a successful result is returned. A
-  response identity mismatch after POST leaves the idempotency outcome `uncertain`; it cannot be
-  retried as a fresh create.
+  `bill_no` and `supplier`, and integer Draft status before a successful result is returned. The
+  request boundary also validates the response envelope, Company and Draft status after a successful
+  HTTP POST. If that validation fails (including malformed/non-JSON data, missing or foreign Company,
+  missing/malformed `docstatus`, or non-Draft status), it raises a retryable ambiguous-write error and
+  the idempotency outcome becomes `uncertain`, not `failed`. Pre-send policy, authorization and Company
+  binding refusals keep their permanent classification. The same key cannot issue another POST; it
+  may leave `uncertain` only after the complete-match contract and fresh document read reconcile the
+  persisted invoice.
 - Multiple matches, Submitted or Cancelled matches, malformed lifecycle states, or a candidate that
   changes before read-back are refused. No second invoice is created.
 - Missing method (404), denied method (403), server failure, malformed response, missing capability,
