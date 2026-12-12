@@ -24,7 +24,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
 
-from finance_platform.staging.config import StagingConfig
+from finance_platform.staging.config import StagingConfig, extension_api_method
 from finance_platform.staging.site import SiteFacts, SiteOperator, SiteUnavailable
 
 #: The one step a deployment applies. The app is provisioned by an operator, not by this kit; what is
@@ -141,7 +141,7 @@ def plan(config: StagingConfig) -> tuple[Step, ...]:
     return (
         Step(
             name=APPLY_PERMISSIONS,
-            method=f"{config.extension.name}.api.apply_permissions",
+            method=extension_api_method(config.extension.name, "apply_permissions"),
             params={"users": json.dumps(users_argument(config))},
         ),
     )
@@ -214,7 +214,7 @@ def deploy(
 def _capture_state(operator: SiteOperator, config: StagingConfig) -> dict[str, Any]:
     """What the users' roles and Company permissions are now, before anything changes."""
     answer = operator.call(
-        f"{config.extension.name}.api.user_state",
+        extension_api_method(config.extension.name, "user_state"),
         params={"users": json.dumps(users_argument(config))},
     )
     expected_users = {user.name for user in config.users}
@@ -305,11 +305,11 @@ def _verify_step(
     users = users_argument(config)
     try:
         state = operator.call(
-            f"{config.extension.name}.api.user_state",
+            extension_api_method(config.extension.name, "user_state"),
             params={"users": json.dumps(users)},
         )
         isolation = operator.call(
-            f"{config.extension.name}.api.isolation",
+            extension_api_method(config.extension.name, "isolation"),
             params={"users": json.dumps(users)},
         )
     except SiteUnavailable as exc:
@@ -408,11 +408,11 @@ def rollback(
             f"written against {journal.extension_version}",
         )
     operator.call(
-        f"{journal.extension}.api.restore_state",
+        extension_api_method(journal.extension, "restore_state"),
         params={"state": json.dumps(dict(journal.snapshot))},
     )
     restored = operator.call(
-        f"{journal.extension}.api.user_state",
+        extension_api_method(journal.extension, "user_state"),
         params={"users": json.dumps(_snapshot_users(journal.snapshot))},
     )
     if not isinstance(restored, Mapping):
