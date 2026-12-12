@@ -594,7 +594,7 @@ def _lock_restore_targets(users, permission_names):
             as_dict=True,
         )
         if {str(row.get("name") or "") for row in locked_users} != set(users):
-            raise RollbackConflictError(
+            _raise_rollback_conflict(
                 "rollback conflict: one or more integration User records changed or disappeared; "
                 "no Site state was modified"
             )
@@ -678,7 +678,7 @@ def restore_state(state=None, expected_current=None):
     actual = _read_locked_restore_state(users)
     conflicts = _rollback_conflicts(actual, expected)
     if conflicts:
-        raise RollbackConflictError(
+        _raise_rollback_conflict(
             "rollback conflict; no Site state was modified: " + " | ".join(conflicts)
         )
 
