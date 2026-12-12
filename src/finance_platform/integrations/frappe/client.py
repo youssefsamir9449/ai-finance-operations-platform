@@ -30,6 +30,7 @@ from pydantic import SecretStr
 from finance_platform.integrations.base import (
     AuthenticationError,
     CapabilityReason,
+    ExternalServiceError,
     ForbiddenError,
     HttpAdapter,
     MalformedResponse,
@@ -483,18 +484,43 @@ class FrappeClient(HttpAdapter):
     def supports_field(self, doctype: str, fieldname: str) -> bool:
         """Whether this Site can return and filter on `fieldname` for `doctype`.
 
-        Used for the custom fields the platform relies on for remote idempotency and opportunity
-        identity. Frappe refuses a query that names a field the DocType does not have, so an
-        explicit refusal means "not supported", and any other failure propagates: a probe that could
-        not be taken must not be read as support.
+        Used for the custom fields the platform relies on for remote idempotency, opportunity identity
+        and the customer's Organization identity. Three answers, not two: True when the probe
+        succeeded, False only when the Site positively said the field is not on the DocType, and an
+        exception when the probe could not be taken. The distinction matters because the two negative
+        answers lead to different decisions - "the field is missing" lets a caller work without it, and
+        "the probe failed" must stop the caller rather than let it proceed as if the field were absent.
         """
         try:
             self.find_documents(
                 doctype, [], fields=["name", fieldname], limit=1, order_by="modified desc"
             )
-        except PermanentError:
-            return False
+        except ExternalServiceError as exc:
+            if _names_a_missing_field(exc):
+                return False
+            raise
         return True
+
+
+#: What a Site says when a query names a column the DocType's table does not have.
+#:
+#: Frappe does not check list fields against the DocType: the query reaches the database, and MariaDB
+#: answers with error 1054, "Unknown column 'tabCustomer.field' in 'field list'", which Frappe returns
+#: as an OperationalError - a 5xx, so it arrives here as a transient failure rather than a validation
+#: one. Nothing else in the adapters' error mapping produces that text, and the other ways a probe can
+#: fail do not: a missing DocType is a 404, a refused credential a 401 or 403, an unreadable answer a
+#: MalformedResponse. That makes it the one signal a field-absence answer can be read from.
+MISSING_FIELD_SIGNATURES: tuple[str, ...] = ("Unknown column", "1054")
+
+
+def _names_a_missing_field(error: ExternalServiceError) -> bool:
+    """Whether the Site positively said the queried field is not on the DocType."""
+    if error.status_code == 404:
+        # A 404 is the DocType missing, not the field. That is a different answer, and not one this
+        # probe may read as "the field is absent".
+        return False
+    message = str(error)
+    return any(signature in message for signature in MISSING_FIELD_SIGNATURES)
 
 
 def _same_authority(left: OperationAuthorizer, right: OperationAuthorizer) -> bool:

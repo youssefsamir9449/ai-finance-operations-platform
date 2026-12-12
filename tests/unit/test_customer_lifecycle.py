@@ -25,6 +25,7 @@ from typing import Any
 import httpx
 import pytest
 
+from finance_platform.integrations.base import ForbiddenError
 from finance_platform.domain.idempotency import InMemoryIdempotencyStore
 from finance_platform.domain.integration_mappings import (
     AgencyReferences,
@@ -71,9 +72,7 @@ def authorizer() -> AgencyAuthorizer:
     return AgencyAuthorizer(AgencyContext(actor=agency_actor(), site=SITE, company=AGENCY))
 
 
-def site(**settings: Any) -> FakeFrappeSite:
-    """One Agency Site: the CRM's Deal, its settings, and the ERPNext records on the same Site."""
-    fake = FakeFrappeSite()
+def _populate(fake: FakeFrappeSite, **settings: Any) -> FakeFrappeSite:
     fake.rows[CRM_DEAL] = [
         {"name": DEAL, "organization": ORGANIZATION, "status": "New"},
         {"name": OTHER_DEAL, "organization": ORGANIZATION, "status": "New"},
@@ -88,6 +87,11 @@ def site(**settings: Any) -> FakeFrappeSite:
     supported.update(settings)
     fake.rows[CRM_SETTINGS] = [supported]
     return fake
+
+
+def site(**settings: Any) -> FakeFrappeSite:
+    """One Agency Site: the CRM's Deal, its settings, and the ERPNext records on the same Site."""
+    return _populate(FakeFrappeSite(), **settings)
 
 
 def agency(fake: FakeFrappeSite) -> AgencyErpNext:
@@ -678,6 +682,91 @@ def test_a_registry_reference_that_disagrees_with_the_identity_lookup_is_refused
     assert customer_writes(fake) == []
 
 
+# -- a probe that could not be taken stops provisioning ----------------
+class _RefusesTheDealProbe(FakeFrappeSite):
+    """A Site that refuses the `crm_deal` capability probe with 403 and answers everything else."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.refused_probes: list[str] = []
+
+    def handle(self, request: Any) -> Any:
+        fields = str(request.url.params.get("fields") or "")
+        if request.url.path == f"/api/resource/{CUSTOMER}" and "crm_deal" in fields:
+            self.requests.append((request.method, request.url.path, dict(request.url.params), None))
+            self.refused_probes.append(fields)
+            return httpx.Response(
+                403, json={"exc_type": "PermissionError", "exception": "no permission"}
+            )
+        return super().handle(request)
+
+
+def test_a_permission_refusal_on_the_deal_probe_stops_provisioning_before_any_write(tmp_path):
+    """The Organization lookup succeeds, the deal probe is refused, and nothing is written."""
+    fake = _populate(_RefusesTheDealProbe())
+    fake.rows[CUSTOMER].append(
+        {
+            "name": "CUST-NEW",
+            "customer_name": CUSTOMER_NAME,
+            "crm_deal": "",
+            CUSTOMER_ORGANIZATION_FIELD: ORGANIZATION,
+        }
+    )
+    registry = registry_with_customer(tmp_path)
+
+    with pytest.raises(ForbiddenError):
+        provision(fake, registry)
+
+    # The Organization identity lookup ran and returned the Customer.
+    reads = identity_reads(fake)
+    assert any(CUSTOMER_ORGANIZATION_FIELD in read for read in reads)
+    # The deal probe was attempted and answered 403; it was not read as "the field is absent".
+    assert fake.refused_probes
+    # Nothing was written, created or rewritten.
+    assert customer_writes(fake) == []
+    rows = customer_rows(fake)
+    assert [str(row["name"]) for row in rows] == ["CUST-NEW"]
+    assert rows[0].get("crm_deal") in (None, "")
+    assert rows[0][CUSTOMER_ORGANIZATION_FIELD] == ORGANIZATION
+    assert deal_row(fake).get(ERP_NEXT_CUSTOMER_FIELD) in (None, "")
+    recorded = registry.get(CUSTOMER_ID).agency
+    assert recorded.erpnext_customer == ""
+    assert recorded.crm_deal == ""
+
+
+class _LacksTheDealField(FakeFrappeSite):
+    """A Site whose Customer has no `crm_deal` field, answered the way Frappe answers it."""
+
+    def handle(self, request: Any) -> Any:
+        fields = str(request.url.params.get("fields") or "")
+        if request.url.path == f"/api/resource/{CUSTOMER}" and "crm_deal" in fields:
+            self.requests.append((request.method, request.url.path, dict(request.url.params), None))
+            return httpx.Response(
+                500,
+                json={
+                    "exc_type": "OperationalError",
+                    "exception": "(1054, \"Unknown column 'tabCustomer.crm_deal' in 'field list'\")",
+                },
+            )
+        return super().handle(request)
+
+
+def test_a_site_that_lacks_the_deal_field_still_onboards_by_organization_identity(tmp_path):
+    """A genuinely absent field is a capability limitation, not a reason to refuse the customer."""
+    fake = _populate(_LacksTheDealField())
+    registry = registry_with_customer(tmp_path)
+
+    returned = provision(fake, registry)
+
+    rows = customer_rows(fake)
+    assert len(rows) == 1
+    assert rows[0][CUSTOMER_ORGANIZATION_FIELD] == ORGANIZATION
+    assert returned.agency.erpnext_customer == str(rows[0]["name"])
+    # The reverse link is not written, because the Site has nowhere to put it.
+    assert rows[0].get("crm_deal") in (None, "")
+    assert deal_row(fake)[ERP_NEXT_CUSTOMER_FIELD] == returned.agency.erpnext_customer
+
+
 # -- 11: the competing CRM hook is refused -----------------------------
 def test_the_lifecycle_refuses_when_the_crm_may_create_customers_itself(tmp_path):
     fake = site(create_customer_on_status_change=1)
@@ -708,7 +797,15 @@ def test_a_site_without_the_organization_identity_field_refuses_to_identify_a_cu
     fake = site()
     bound = agency(fake)
     assert bound.customer_organization_identity_supported() is True
-    fake.missing.add(CUSTOMER)
+    # The Site's own missing-column answer: MariaDB 1054, returned by Frappe as an OperationalError.
+    fake.overrides["/api/resource/Customer"] = lambda _request: httpx.Response(
+        500,
+        json={
+            "exc_type": "OperationalError",
+            "exception": "(1054, \"Unknown column 'tabCustomer.platform_crm_organization' in "
+            "'field list'\")",
+        },
+    )
     assert bound.customer_organization_identity_supported() is False
     with pytest.raises(AgencyRequestRefused):
         bound.find_customer_by_organization(ORGANIZATION)

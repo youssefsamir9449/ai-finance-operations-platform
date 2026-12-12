@@ -56,12 +56,10 @@ from finance_platform.domain.idempotency import (
     WriteResult,
 )
 from finance_platform.integrations.base import (
-    AuthenticationError,
     ForbiddenError,
     MalformedResponse,
     NotFoundError,
     PermanentError,
-    TransientError,
     json_body,
 )
 from finance_platform.integrations.erpnext.completeness import (
@@ -1066,20 +1064,11 @@ class AgencyErpNext:
     def customer_organization_identity_supported(self) -> bool:
         """Whether the Site's Customer carries the CRM Organization identity field.
 
-        The probe asks the Site for the field by name and reads the refusal: a refusal means the field
-        is not there, but a credential or permission failure means the platform cannot tell, and that is
-        reported as itself rather than as a missing field. `supports_field` answers False for both, which
-        here would turn a wrong credential into "add a custom field".
+        False only when the Site says the field is not there. A credential, permission, transient or
+        malformed failure propagates from the probe, so a probe that could not be taken stops the
+        caller instead of being read as "add a custom field".
         """
-        try:
-            self._transport.find_documents(
-                CUSTOMER, [], fields=["name", CUSTOMER_ORGANIZATION_FIELD], limit=1
-            )
-        except (AuthenticationError, ForbiddenError, TransientError):
-            raise
-        except PermanentError:
-            return False
-        return True
+        return bool(self._transport.supports_field(CUSTOMER, CUSTOMER_ORGANIZATION_FIELD))
 
     def _require_customer_identity(self, operation: str) -> None:
         if not self.customer_organization_identity_supported():
