@@ -15,6 +15,7 @@ from finance_platform.integrations.readiness import (
     CapabilityCheck,
     CapabilityReport,
     check_agency_frappe,
+    check_customer_purchase_invoice_matching,
     deployment_readiness,
 )
 from tests.frappe_fake import FakeFrappeSite
@@ -154,3 +155,54 @@ def _unauthorized():  # type: ignore[no-untyped-def]
     import httpx
 
     return httpx.Response(401, json={"exc_type": "AuthenticationError"})
+
+
+
+class CompleteMatchProbeClient:
+    def __init__(self, *, error: Exception | None = None, binding: object | None = object()) -> None:
+        self.company_binding = binding
+        self.error = error
+        self.calls = 0
+
+    def probe_purchase_invoice_match_capability(self) -> None:
+        self.calls += 1
+        if self.error is not None:
+            raise self.error
+
+
+def test_customer_readiness_requires_the_versioned_complete_match_probe():
+    client = CompleteMatchProbeClient()
+    check = check_customer_purchase_invoice_matching(client)
+    assert check.available is True
+    assert check.name == "customer_erpnext:purchase_invoice_complete_match:1"
+    assert client.calls == 1
+
+
+@pytest.mark.parametrize(
+    "client",
+    [
+        CompleteMatchProbeClient(binding=None),
+        CompleteMatchProbeClient(error=RuntimeError("404 endpoint missing")),
+        CompleteMatchProbeClient(error=PermissionError("403 forbidden")),
+        object(),
+    ],
+    ids=["missing-company-binding", "endpoint-absent", "unauthorised", "unknown-client"],
+)
+def test_customer_readiness_does_not_promote_missing_or_unknown_match_capability(client):
+    check = check_customer_purchase_invoice_matching(client)
+    assert check.available is False
+    assert check.detail
+
+
+def test_production_readiness_requires_registry_resolved_customer_site_match_probes():
+    settings = Settings(environment=Environment.PRODUCTION)
+    # Supplying no Site client is not an empty success: the question was not asked.
+    from finance_platform.integrations.readiness import deployment_capabilities
+
+    report = deployment_capabilities(settings)
+    check = next(
+        item for item in report.checks
+        if item.name == "customer_erpnext:purchase_invoice_complete_match:not_probed"
+    )
+    assert check.available is False
+    assert "not verified" in check.detail
