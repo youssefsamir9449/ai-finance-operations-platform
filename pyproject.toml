@@ -45,6 +45,6 @@ markers = [
 [tool.pyright]
 include = ["src/finance_platform"]
 pythonVersion = "3.10"
-typeCheckingMode = "basic"
+typeCheckingMode = "strict"
 reportMissingImports = "error"
 reportMissingTypeStubs = "none"
