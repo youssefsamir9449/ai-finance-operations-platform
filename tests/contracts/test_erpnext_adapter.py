@@ -19,7 +19,12 @@ from finance_platform.integrations.erpnext.client import (
     ErpNextCompanyBinding,
     ErpRequestRefused,
 )
-from finance_platform.domain.idempotency import InMemoryIdempotencyStore
+from finance_platform.domain.idempotency import (
+    InMemoryIdempotencyStore,
+    OperationState,
+    UncertainOperation,
+    fingerprint_of,
+)
 from tests.harness import PermissiveAuthorizer
 from tests.fakes import FakeErpNextSite
 
@@ -68,7 +73,11 @@ def verify(erp: ErpNextClient, name: str):
 
 
 def client(
-    site: FakeErpNextSite, *, timeout: float = 5.0, api_version: str = "v2"
+    site: FakeErpNextSite,
+    *,
+    timeout: float = 5.0,
+    api_version: str = "v2",
+    idempotency_store: InMemoryIdempotencyStore | None = None,
 ) -> ErpNextClient:
     return ErpNextClient(
         "https://erp.example.test",
@@ -81,7 +90,7 @@ def client(
             secret_path="customers/cust-a/erpnext", legal_entity="ATL",
             company="Acme Trading LLC", currency="USD",
         ),
-        idempotency=InMemoryIdempotencyStore(),
+        idempotency=idempotency_store or InMemoryIdempotencyStore(),
         timeout=timeout,
         client=site.client(),
         sleep=lambda _s: None,
@@ -390,10 +399,11 @@ def test_ensure_draft_requests_explicit_lifecycle_and_company_projection_before_
     assert result.created is True
     assert type(result.document["docstatus"]) is int and result.document["docstatus"] == 0
     assert result.document["company"] == "Acme Trading LLC"
-    assert json.loads(site.query_requests[0]["fields"]) == ["name", "docstatus", "company"]
-    assert ["company", "=", "Acme Trading LLC"] in json.loads(
-        site.query_requests[0]["filters"]
-    )
+    assert site.match_requests == [{
+        "company": "Acme Trading LLC", "bill_no": "INV-1", "supplier": "SUP-1"
+    }]
+    assert ("GET", "/api/method/finance_platform.api.find_purchase_invoice_matches") in site.requests
+    assert not [path for method, path in site.requests if method == "GET" and path == "/api/resource/Purchase Invoice"]
     assert [method for method, path in site.requests if method == "POST"] == ["POST"]
 
 
@@ -423,7 +433,9 @@ def test_ensure_draft_adopts_one_existing_explicit_draft_only_after_fresh_read(a
     assert result.document["name"] == "PI-EXISTING"
     assert type(result.document["docstatus"]) is int and result.document["docstatus"] == 0
     assert result.document["company"] == "Acme Trading LLC"
-    assert json.loads(site.query_requests[0]["fields"]) == ["name", "docstatus", "company"]
+    assert site.match_requests == [{
+        "company": "Acme Trading LLC", "bill_no": "INV-1", "supplier": "SUP-1"
+    }]
     assert ("GET", "/api/resource/Purchase Invoice/PI-EXISTING") in site.requests
     assert site.requests.count(("GET", "/api/resource/Purchase Invoice/PI-EXISTING")) == 1
     assert not [path for method, path in site.requests if method == "POST"]
@@ -453,17 +465,17 @@ def test_ensure_draft_refuses_matching_invoice_without_exact_integer_draft_statu
         ["company", "=", "Acme Trading LLC"],
     ]
 
-    with pytest.raises(ErpRequestRefused, match="not explicitly Draft"):
+    with pytest.raises(ErpRequestRefused):
         erp.ensure_draft(
             "Purchase Invoice", payload().to_erpnext_document(), match_filters=filters
         )
 
-    assert json.loads(site.query_requests[0]["fields"]) == ["name", "docstatus", "company"]
+    assert len(site.match_requests) == 1
     assert not [path for method, path in site.requests if method == "POST"]
     assert len(site.documents) == 1
 
 
-def test_ensure_draft_detects_duplicates_when_site_caps_list_page_to_one():
+def test_complete_match_detects_duplicates_even_when_normal_list_page_is_capped_to_one():
     site = FakeErpNextSite(purchase_invoice_page_cap=1)
     for name in ("PI-FIRST", "PI-SECOND"):
         site.documents[name] = {
@@ -481,13 +493,13 @@ def test_ensure_draft_detects_duplicates_when_site_caps_list_page_to_one():
         ["company", "=", "Acme Trading LLC"],
     ]
 
-    with pytest.raises(ErpRequestRefused, match="across list pages"):
+    with pytest.raises(ErpRequestRefused, match="multiple matching"):
         erp.ensure_draft(
             "Purchase Invoice", payload().to_erpnext_document(), match_filters=filters
         )
 
-    assert len(site.query_requests) == 2
-    assert site.query_requests[1]["limit_start"] == "1"
+    assert len(site.match_requests) == 1
+    assert not [path for method, path in site.requests if method == "GET" and path == "/api/resource/Purchase Invoice"]
     assert len(site.documents) == 2
     assert not [path for method, path in site.requests if method == "POST"]
     assert not [
@@ -583,3 +595,229 @@ def test_ensure_draft_refuses_candidate_when_fresh_document_read_does_not_prove_
     assert ("GET", "/api/resource/Purchase Invoice/PI-EXISTING") in site.requests
     assert not [path for method, path in site.requests if method == "POST"]
     assert len(site.documents) == 1
+
+
+
+def _match_message(*, company="Acme Trading LLC", bill_no="INV-1", supplier="SUP-1", matches=None, **overrides):
+    rows = [] if matches is None else matches
+    message = {
+        "contract": "finance-platform.purchase-invoice-match.v1",
+        "authorized": True,
+        "company": company,
+        "identity": {"bill_no": bill_no, "supplier": supplier},
+        "complete": True,
+        "match_count": len(rows),
+        "matches": rows,
+    }
+    message.update(overrides)
+    return {"message": message}
+
+
+@pytest.mark.parametrize(
+    ("mode", "status"),
+    [
+        ("missing", 404),
+        ("unauthorized", 403),
+        ("runtime-unavailable", 503),
+    ],
+)
+def test_missing_unauthorized_or_unavailable_complete_match_capability_never_creates(mode, status):
+    store = InMemoryIdempotencyStore()
+    site = FakeErpNextSite()
+    if mode == "missing":
+        site.match_lookup_enabled = False
+    else:
+        site.match_lookup_status = status
+    erp = client(site, idempotency_store=store)
+    with pytest.raises(ErpRequestRefused, match="complete matching could not be established"):
+        erp.ensure_draft(
+            "Purchase Invoice",
+            payload().to_erpnext_document(),
+            match_filters=[],
+            idempotency_key=f"match-{mode}",
+        )
+    record = store.get(f"match-{mode}")
+    assert record is not None and record.state is OperationState.FAILED
+    assert not [path for method, path in site.requests if method == "POST"]
+    assert len(site.documents) == 0
+
+
+@pytest.mark.parametrize(
+    ("response", "reason"),
+    [
+        ({"data": []}, "message envelope"),
+        (_match_message(complete=False), "complete"),
+        (
+            {"message": {
+                "contract": "finance-platform.purchase-invoice-match.v1",
+                "authorized": True, "company": "Acme Trading LLC",
+                "identity": {"bill_no": "INV-1", "supplier": "SUP-1"},
+                "match_count": 0, "matches": [],
+            }},
+            "malformed envelope",
+        ),
+        (_match_message(contract="finance-platform.purchase-invoice-match.v2"), "contract"),
+        (_match_message(authorized=False), "authorised"),
+        (_match_message(company="Other Company"), "different Company"),
+        (_match_message(identity={"bill_no": "OTHER", "supplier": "SUP-1"}), "different invoice identity"),
+        (_match_message(match_count=1), "complete result set"),
+    ],
+    ids=[
+        "malformed-envelope", "incomplete", "missing-completeness-evidence",
+        "unsupported-contract", "unauthorized-principal", "wrong-company", "wrong-identity",
+        "count-does-not-match",
+    ],
+)
+def test_malformed_or_unverifiable_complete_match_response_refuses_without_create(response, reason):
+    site = FakeErpNextSite(match_lookup_response=response)
+    erp = client(site)
+    with pytest.raises(ErpRequestRefused, match=reason):
+        erp.ensure_draft(
+            "Purchase Invoice", payload().to_erpnext_document(), match_filters=[],
+            idempotency_key="malformed-match",
+        )
+    assert not [path for method, path in site.requests if method == "POST"]
+    assert len(site.documents) == 0
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        {"doctype": "Sales Invoice", "name": "PI-1", "company": "Acme Trading LLC", "docstatus": 0},
+        {"doctype": "Purchase Invoice", "name": "PI-1", "company": "Other Company", "docstatus": 0},
+        {"doctype": "Purchase Invoice", "name": "", "company": "Acme Trading LLC", "docstatus": 0},
+        {"doctype": "Purchase Invoice", "name": "PI-1", "company": "Acme Trading LLC", "docstatus": True},
+        {"doctype": "Purchase Invoice", "name": "PI-1", "company": "Acme Trading LLC", "docstatus": 0.0},
+        {"doctype": "Purchase Invoice", "name": "PI-1", "company": "Acme Trading LLC"},
+    ],
+    ids=["wrong-doctype", "foreign-company", "missing-identity", "boolean-status", "float-status", "missing-status"],
+)
+def test_complete_match_rejects_malformed_or_foreign_rows(row):
+    site = FakeErpNextSite(match_lookup_response=_match_message(matches=[row]))
+    erp = client(site)
+    with pytest.raises(ErpRequestRefused):
+        erp.ensure_draft(
+            "Purchase Invoice", payload().to_erpnext_document(), match_filters=[],
+            idempotency_key="bad-row",
+        )
+    assert not [path for method, path in site.requests if method == "POST"]
+
+
+def test_complete_match_refuses_site_page_cap_instead_of_accepting_partial_rows():
+    site = FakeErpNextSite(match_lookup_page_cap=1)
+    for name in ("PI-FIRST", "PI-SECOND"):
+        site.documents[name] = {
+            "name": name, "doctype": "Purchase Invoice", "company": "Acme Trading LLC",
+            "docstatus": 0, "bill_no": "INV-1", "supplier": "SUP-1",
+        }
+    erp = client(site)
+    with pytest.raises(ErpRequestRefused, match="did not prove"):
+        erp.ensure_draft(
+            "Purchase Invoice", payload().to_erpnext_document(), match_filters=[],
+            idempotency_key="site-page-cap",
+        )
+    assert len(site.match_requests) == 1
+    assert not [path for method, path in site.requests if method == "POST"]
+    assert len(site.documents) == 2
+
+
+@pytest.mark.parametrize(
+    "hidden_field",
+    ["permission_hidden_invoice_names", "permission_query_hidden_invoice_names"],
+    ids=["user-permission-filter", "custom-permission-query-filter"],
+)
+def test_hidden_stored_invoice_is_not_missed_when_normal_get_list_is_permission_filtered(hidden_field):
+    site = FakeErpNextSite()
+    site.documents["PI-HIDDEN"] = {
+        "name": "PI-HIDDEN", "doctype": "Purchase Invoice", "company": "Acme Trading LLC",
+        "docstatus": 0, "bill_no": "INV-1", "supplier": "SUP-1",
+    }
+    getattr(site, hidden_field).add("PI-HIDDEN")
+    erp = client(site)
+    filters = [
+        ["bill_no", "=", "INV-1"], ["supplier", "=", "SUP-1"],
+        ["company", "=", "Acme Trading LLC"],
+    ]
+    assert erp.find_documents(
+        "Purchase Invoice", filters, fields=["name", "company"], limit=10
+    ) == []
+    result = erp.ensure_draft(
+        "Purchase Invoice", payload().to_erpnext_document(), match_filters=filters,
+        idempotency_key=f"hidden-{hidden_field}",
+    )
+    assert result.created is False
+    assert result.document["name"] == "PI-HIDDEN"
+    assert len(site.documents) == 1
+    assert not [path for method, path in site.requests if method == "POST"]
+
+
+def test_hidden_invoice_and_missing_site_capability_refuses_instead_of_creating_duplicate():
+    store = InMemoryIdempotencyStore()
+    site = FakeErpNextSite(match_lookup_enabled=False)
+    site.documents["PI-HIDDEN"] = {
+        "name": "PI-HIDDEN", "doctype": "Purchase Invoice", "company": "Acme Trading LLC",
+        "docstatus": 0, "bill_no": "INV-1", "supplier": "SUP-1",
+    }
+    site.permission_query_hidden_invoice_names.add("PI-HIDDEN")
+    erp = client(site, idempotency_store=store)
+    filters = [
+        ["bill_no", "=", "INV-1"], ["supplier", "=", "SUP-1"],
+        ["company", "=", "Acme Trading LLC"],
+    ]
+    assert erp.find_documents(
+        "Purchase Invoice", filters, fields=["name", "company"], limit=10
+    ) == []
+    with pytest.raises(ErpRequestRefused):
+        erp.ensure_draft(
+            "Purchase Invoice", payload().to_erpnext_document(), match_filters=filters,
+            idempotency_key="hidden-without-capability",
+        )
+    record = store.get("hidden-without-capability")
+    assert record is not None and record.state is OperationState.FAILED
+    assert len(site.documents) == 1
+    assert not [path for method, path in site.requests if method == "POST"]
+
+
+def test_uncertain_idempotency_record_is_not_retried_even_when_complete_lookup_says_no_match():
+    store = InMemoryIdempotencyStore()
+    document = payload().to_erpnext_document()
+    key = "previously-uncertain"
+    store.claim(
+        key=key,
+        operation="erpnext.ensure_draft.Purchase Invoice",
+        fingerprint=fingerprint_of(document),
+    )
+    store.transition(
+        key, expected=(OperationState.PENDING,), state=OperationState.UNCERTAIN,
+        detail="previous create outcome unknown",
+    )
+    site = FakeErpNextSite()
+    erp = client(site, idempotency_store=store)
+    with pytest.raises(UncertainOperation):
+        erp.ensure_draft(
+            "Purchase Invoice", document, match_filters=[], idempotency_key=key
+        )
+    assert store.get(key).state is OperationState.UNCERTAIN
+    assert not [path for method, path in site.requests if method == "POST"]
+
+
+def test_complete_match_endpoint_is_bound_to_purchase_invoice_only_and_exact_parameters():
+    site = FakeErpNextSite()
+    erp = client(site)
+    with pytest.raises(ErpRequestRefused):
+        erp.request(
+            "GET",
+            "/api/method/finance_platform.api.find_purchase_invoice_matches",
+            params={"company": "Other Company", "bill_no": "INV-1", "supplier": "SUP-1"},
+        )
+    assert not site.match_requests
+    with pytest.raises(ErpRequestRefused):
+        erp.request(
+            "GET",
+            "/api/method/finance_platform.api.find_purchase_invoice_matches",
+            params={
+                "company": "Acme Trading LLC", "bill_no": "INV-1", "supplier": "SUP-1",
+                "doctype": "Sales Invoice",
+            },
+        )
+    assert not site.match_requests
