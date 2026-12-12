@@ -21,7 +21,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 from dataclasses import dataclass, field
-from typing import Protocol, Sequence
+from typing import Mapping, Protocol, Sequence
 
 from finance_platform.config import (
     READINESS_UNVERIFIED,
@@ -213,6 +213,41 @@ def check_customer_purchase_invoice_matching(client: object, *, index: int = 1) 
     return CapabilityCheck(name, True, "the versioned complete-match endpoint answered for the immutable Company binding")
 
 
+def check_customer_purchase_invoice_identity(client: object, *, index: int = 1) -> CapabilityCheck:
+    """Verify the required per-customer identity reservation capability, before any write needs it.
+
+    A Site that cannot reserve a supplier invoice identity in its database cannot honour the atomic
+    ensure contract, and the platform would only find out when it tried to create an invoice. This
+    probe makes that a readiness failure instead.
+    """
+    name = f"customer_erpnext:purchase_invoice_identity_reservation:{index}"
+    binding = getattr(client, "company_binding", None)
+    if binding is None:
+        return CapabilityCheck(name, False, "the client has no immutable registry-derived Company binding")
+    probe = getattr(client, "probe_purchase_invoice_ensure_capability", None)
+    if not callable(probe):
+        return CapabilityCheck(
+            name, False, "the client does not implement the versioned identity capability probe"
+        )
+    try:
+        answer = probe()
+    except Exception as exc:  # noqa: BLE001 - missing, forbidden or malformed is unavailable
+        return CapabilityCheck(
+            name,
+            False,
+            f"the bound customer Site did not establish the Purchase Invoice identity reservation: "
+            f"{type(exc).__name__}: {exc}"[:300],
+        )
+    if not isinstance(answer, Mapping):
+        return CapabilityCheck(name, False, "the Site's capability answer was not an object")
+    return CapabilityCheck(
+        name,
+        True,
+        "the Site reserves Purchase Invoice identities under a database primary key and exposes the "
+        "versioned ensure contract",
+    )
+
+
 def _checks(
     prefix: str,
     required: tuple[str, ...],
@@ -319,6 +354,10 @@ def deployment_capabilities(
                 check_customer_purchase_invoice_matching(client, index=index)
                 for index, client in enumerate(customer_erpnext_clients, start=1)
             )
+            checks.extend(
+                check_customer_purchase_invoice_identity(client, index=index)
+                for index, client in enumerate(customer_erpnext_clients, start=1)
+            )
     if settings.temporal.state() is IntegrationState.CONFIGURED:
         probe = temporal_probe or TemporalConnectionProbe(
             settings.temporal.host or "",
@@ -389,6 +428,7 @@ __all__ = [
     "agency_authorizer_for",
     "agency_clients",
     "check_customer_purchase_invoice_matching",
+    "check_customer_purchase_invoice_identity",
     "check_agency_frappe",
     "check_temporal",
     "deployment_capabilities",

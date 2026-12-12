@@ -130,12 +130,20 @@ def test_the_customer_policy_covers_the_routes_only_it_has():
         "submit",
         "precision",
         "match",
+        "ensure",
+        "capability",
         "probe",
     }
     # The routes the other boundaries do not have are not silently shared with them.
     for policy in (AGENCY_ROUTE_PARAMS, CRM_ROUTE_PARAMS):
         assert "submit" not in policy
         assert "precision" not in policy
+        assert "ensure" not in policy
+        assert "capability" not in policy
+    # The two new customer routes take no query parameters at all: the identity travels in the body
+    # of the one, and the other answers about the Site rather than about a document.
+    assert ERP_ROUTE_PARAMS["ensure"] == frozenset()
+    assert ERP_ROUTE_PARAMS["capability"] == frozenset()
 
 
 # -- a parameter added for one boundary does not widen another ----------

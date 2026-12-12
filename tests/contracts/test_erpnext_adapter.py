@@ -1040,6 +1040,28 @@ def test_completed_idempotency_record_reuses_only_exact_supplier_invoice_identit
     assert store.get(key).state is OperationState.SUCCEEDED
 
 
+def corrupt_ensure_response(site, mutate):
+    """Let the Site commit, then make the ensure response unverifiable on its way back.
+
+    The atomic endpoint has already written the Purchase Invoice when the body is corrupted, which is
+    exactly the case these tests are about: HTTP 200 that cannot prove what the Site did.
+    """
+    original = site.handle
+
+    def handle(request):
+        response = original(request)
+        if request.method != "POST" or request.url.path != "/api/method/finance_platform.api.ensure_purchase_invoice_draft":
+            return response
+        return mutate(response)
+
+    site.handle = handle
+    return site
+
+
+def _ensure_message_of(response):
+    return dict(response.json()["message"])
+
+
 @pytest.mark.parametrize(
     ("field_name", "returned_value"),
     [
@@ -1057,29 +1079,21 @@ def test_completed_idempotency_record_reuses_only_exact_supplier_invoice_identit
         "malformed-bill-no", "empty-bill-no", "malformed-supplier", "empty-supplier",
     ],
 )
-def test_create_response_business_identity_mismatch_is_uncertain_and_never_retried(
-    field_name, returned_value
-):
+def test_ensure_response_identity_mismatch_is_uncertain_and_never_retried(field_name, returned_value):
     store = InMemoryIdempotencyStore()
     site = FakeErpNextSite()
-    original = site.handle
 
-    def handle(request):
-        response = original(request)
-        if request.method == "POST" and request.url.path == "/api/resource/Purchase Invoice":
-            body = response.json()
-            returned = dict(body["data"])
-            returned[field_name] = returned_value
-            site.documents[returned["name"]][field_name] = returned_value
-            return httpx.Response(response.status_code, json={"data": returned})
-        return response
+    def mutate(response):
+        message = _ensure_message_of(response)
+        message["identity"] = {**message["identity"], field_name: returned_value}
+        return httpx.Response(response.status_code, json={"message": message})
 
-    site.handle = handle
+    corrupt_ensure_response(site, mutate)
     erp = client(site, idempotency_store=store)
     document = payload().to_erpnext_document()
     key = f"create-response-{field_name}"
 
-    with pytest.raises(TransientError, match=field_name):
+    with pytest.raises(TransientError, match="identity"):
         erp.ensure_draft(
             "Purchase Invoice", document, match_filters=[], idempotency_key=key
         )
@@ -1087,47 +1101,45 @@ def test_create_response_business_identity_mismatch_is_uncertain_and_never_retri
     record = store.get(key)
     assert record is not None and record.state is OperationState.UNCERTAIN
     assert len(site.documents) == 1
-    create_posts = [
+    ensure_posts = [
         path for method, path in site.requests
-        if method == "POST" and path == "/api/resource/Purchase Invoice"
+        if method == "POST" and path == "/api/method/finance_platform.api.ensure_purchase_invoice_draft"
     ]
-    assert len(create_posts) == 1
+    assert len(ensure_posts) == 1
 
-    with pytest.raises(UncertainOperation):
-        erp.ensure_draft(
-            "Purchase Invoice", document, match_filters=[], idempotency_key=key
-        )
-    assert store.get(key).state is OperationState.UNCERTAIN
+    # A retry with the same key does not send another create: reconciliation reads the invoice the
+    # Site did commit, proves its identity, and settles the record. `created` stays False because this
+    # call did not create it.
+    reconciled = erp.ensure_draft(
+        "Purchase Invoice", document, match_filters=[], idempotency_key=key
+    )
+    assert reconciled.created is False
+    assert reconciled.document["name"] == next(iter(site.documents))
+    assert store.get(key).state is OperationState.SUCCEEDED
     assert len(site.documents) == 1
-    create_posts = [
+    ensure_posts = [
         path for method, path in site.requests
-        if method == "POST" and path == "/api/resource/Purchase Invoice"
+        if method == "POST" and path == "/api/method/finance_platform.api.ensure_purchase_invoice_draft"
     ]
-    assert len(create_posts) == 1
-
+    assert len(ensure_posts) == 1
 
 
 @pytest.mark.parametrize("field_name", ["bill_no", "supplier"])
-def test_create_response_missing_business_identity_field_is_uncertain_and_not_retried(field_name):
+def test_ensure_response_missing_identity_field_is_uncertain_and_not_retried(field_name):
     store = InMemoryIdempotencyStore()
     site = FakeErpNextSite()
-    original = site.handle
 
-    def handle(request):
-        response = original(request)
-        if request.method == "POST" and request.url.path == "/api/resource/Purchase Invoice":
-            returned = dict(response.json()["data"])
-            returned.pop(field_name, None)
-            site.documents[returned["name"]].pop(field_name, None)
-            return httpx.Response(response.status_code, json={"data": returned})
-        return response
+    def mutate(response):
+        message = _ensure_message_of(response)
+        message["identity"] = {k: v for k, v in message["identity"].items() if k != field_name}
+        return httpx.Response(response.status_code, json={"message": message})
 
-    site.handle = handle
+    corrupt_ensure_response(site, mutate)
     erp = client(site, idempotency_store=store)
     document = payload().to_erpnext_document()
     key = f"create-response-missing-{field_name}"
 
-    with pytest.raises(TransientError, match=field_name):
+    with pytest.raises(TransientError, match="identity"):
         erp.ensure_draft(
             "Purchase Invoice", document, match_filters=[], idempotency_key=key
         )
@@ -1135,30 +1147,24 @@ def test_create_response_missing_business_identity_field_is_uncertain_and_not_re
     record = store.get(key)
     assert record is not None and record.state is OperationState.UNCERTAIN
     assert len(site.documents) == 1
-    create_posts = [
+    ensure_posts = [
         path for method, path in site.requests
-        if method == "POST" and path == "/api/resource/Purchase Invoice"
+        if method == "POST" and path == "/api/method/finance_platform.api.ensure_purchase_invoice_draft"
     ]
-    assert len(create_posts) == 1
+    assert len(ensure_posts) == 1
 
-    with pytest.raises(UncertainOperation):
-        erp.ensure_draft(
-            "Purchase Invoice", document, match_filters=[], idempotency_key=key
-        )
-    assert store.get(key).state is OperationState.UNCERTAIN
+    reconciled = erp.ensure_draft(
+        "Purchase Invoice", document, match_filters=[], idempotency_key=key
+    )
+    assert reconciled.created is False
+    assert reconciled.document["name"] == next(iter(site.documents))
+    assert store.get(key).state is OperationState.SUCCEEDED
     assert len(site.documents) == 1
-    create_posts = [
+    ensure_posts = [
         path for method, path in site.requests
-        if method == "POST" and path == "/api/resource/Purchase Invoice"
+        if method == "POST" and path == "/api/method/finance_platform.api.ensure_purchase_invoice_draft"
     ]
-    assert len(create_posts) == 1
-
-class ReadOnlyCustomerAuthorizer(PermissiveAuthorizer):
-    """Allow invoice matching but refuse the later create before any HTTP request."""
-
-    def authorize(self, operation: str) -> None:
-        if operation == "erpnext.create_draft":
-            raise OperationNotPermitted("this authority grants reads but not draft creation")
+    assert len(ensure_posts) == 1
 
 
 @pytest.mark.parametrize(
@@ -1170,8 +1176,8 @@ class ReadOnlyCustomerAuthorizer(PermissiveAuthorizer):
         "boolean-docstatus",
         "string-docstatus",
         "submitted-docstatus",
-        "missing-data-envelope",
-        "malformed-data-envelope",
+        "missing-envelope",
+        "malformed-envelope",
         "non-json-body",
     ],
     ids=[
@@ -1181,60 +1187,55 @@ class ReadOnlyCustomerAuthorizer(PermissiveAuthorizer):
         "boolean-docstatus",
         "string-docstatus",
         "submitted-docstatus",
-        "missing-data",
-        "data-is-not-an-object",
+        "missing-envelope",
+        "envelope-is-not-an-object",
         "non-json",
     ],
 )
-def test_successful_create_with_unverifiable_response_is_uncertain_and_reconciled(response_mode):
+def test_successful_ensure_with_unverifiable_response_is_uncertain_and_reconciled(response_mode):
     store = InMemoryIdempotencyStore()
     site = FakeErpNextSite()
-    original = site.handle
 
-    def handle(request):
-        response = original(request)
-        if request.method != "POST" or request.url.path != "/api/resource/Purchase Invoice":
-            return response
-
-        # FakeErpNextSite._create has already persisted the valid Purchase Invoice. Only
-        # the response travelling back to this client is corrupted or made unverifiable.
+    def mutate(response):
+        # FakeErpNextSite has already persisted the valid Purchase Invoice. Only the response
+        # travelling back to this client is corrupted or made unverifiable.
         if response_mode == "non-json-body":
             return httpx.Response(response.status_code, text="not a JSON response")
-        if response_mode == "missing-data-envelope":
+        if response_mode == "missing-envelope":
             return httpx.Response(response.status_code, json={"message": "created"})
-        if response_mode == "malformed-data-envelope":
-            return httpx.Response(response.status_code, json={"data": []})
+        if response_mode == "malformed-envelope":
+            return httpx.Response(response.status_code, json={"message": ["created"]})
 
-        returned = dict(response.json()["data"])
+        message = _ensure_message_of(response)
         if response_mode == "missing-company":
-            returned.pop("company", None)
+            message.pop("company", None)
         elif response_mode == "foreign-company":
-            returned["company"] = "Other Company"
+            message["company"] = "Other Company"
         elif response_mode == "missing-docstatus":
-            returned.pop("docstatus", None)
+            message.pop("docstatus", None)
         elif response_mode == "boolean-docstatus":
-            returned["docstatus"] = True
+            message["docstatus"] = True
         elif response_mode == "string-docstatus":
-            returned["docstatus"] = "0"
+            message["docstatus"] = "0"
         elif response_mode == "submitted-docstatus":
-            returned["docstatus"] = 1
+            message["docstatus"] = 1
         else:  # pragma: no cover - protects the fixture if the parameter list is edited
             raise AssertionError(f"unhandled response mode: {response_mode}")
-        return httpx.Response(response.status_code, json={"data": returned})
+        return httpx.Response(response.status_code, json={"message": message})
 
-    site.handle = handle
+    corrupt_ensure_response(site, mutate)
     erp = client(site, idempotency_store=store)
     document = payload().to_erpnext_document()
     key = f"post-response-validation-{response_mode}"
 
     # The first call must not return a DraftResult at all: HTTP 200 does not prove that the
     # response carries a document whose Company and lifecycle can be trusted.
-    with pytest.raises(TransientError, match="successful HTTP response failed validation") as raised:
+    with pytest.raises(TransientError, match="could not be validated") as raised:
         erp.ensure_draft(
             "Purchase Invoice", document, match_filters=[], idempotency_key=key
         )
     assert raised.value.retryable is True
-    assert raised.value.operation == "create Purchase Invoice response validation"
+    assert raised.value.operation == "ensure Purchase Invoice response validation"
 
     record = store.get(key)
     assert record is not None and record.state is OperationState.UNCERTAIN
@@ -1247,11 +1248,11 @@ def test_successful_create_with_unverifiable_response_is_uncertain_and_reconcile
     assert persisted["supplier"] == "SUP-1"
     document_name = persisted["name"]
 
-    create_posts = [
+    ensure_posts = [
         path for method, path in site.requests
-        if method == "POST" and path == "/api/resource/Purchase Invoice"
+        if method == "POST" and path == "/api/method/finance_platform.api.ensure_purchase_invoice_draft"
     ]
-    assert len(create_posts) == 1
+    assert len(ensure_posts) == 1
 
     # The stored document remains readable. A retry may leave UNCERTAIN only after the
     # complete-match contract and a fresh authorized GET prove that exact same invoice.
@@ -1276,11 +1277,19 @@ def test_successful_create_with_unverifiable_response_is_uncertain_and_reconcile
     assert store.get(key).state is OperationState.SUCCEEDED
     assert store.get(key).remote_ref == document_name
     assert len(site.documents) == 1
-    create_posts = [
+    ensure_posts = [
         path for method, path in site.requests
-        if method == "POST" and path == "/api/resource/Purchase Invoice"
+        if method == "POST" and path == "/api/method/finance_platform.api.ensure_purchase_invoice_draft"
     ]
-    assert len(create_posts) == 1
+    assert len(ensure_posts) == 1
+
+
+class ReadOnlyCustomerAuthorizer(PermissiveAuthorizer):
+    """Allow invoice matching but refuse the later create before any HTTP request."""
+
+    def authorize(self, operation: str) -> None:
+        if operation == "erpnext.create_draft":
+            raise OperationNotPermitted("this authority grants reads but not draft creation")
 
 
 def test_create_authorization_refused_before_post_is_failed_not_uncertain():

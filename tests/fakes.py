@@ -145,6 +145,17 @@ class FakeErpNextSite:
     match_lookup_response: dict[str, Any] | None = None
     match_lookup_page_cap: int | None = None
     match_requests: list[dict[str, str]] = field(default_factory=list)
+    #: The atomic ensure capability. The default Site implements it the way the app does: one
+    #: transaction that creates the invoice or returns the one that already owns the identity.
+    ensure_enabled: bool = True
+    ensure_status: int = 200
+    ensure_response: dict[str, Any] | None = None
+    ensure_requests: list[dict[str, Any]] = field(default_factory=list)
+    capability_enabled: bool = True
+    capability_response: dict[str, Any] | None = None
+    #: A reservation this Site's ensure endpoint already holds, as (name, docstatus), for the case
+    #: where another actor won the identity between the platform's pre-read and its write.
+    ensure_winner: tuple[str, int] | None = None
     #: Normal List visibility can hide stored invoices through user or custom query permissions.
     permission_hidden_invoice_names: set[str] = field(default_factory=set)
     permission_query_hidden_invoice_names: set[str] = field(default_factory=set)
@@ -213,6 +224,60 @@ class FakeErpNextSite:
                 "matches": matches,
             }
             return httpx.Response(200, json={"message": message})
+        if path == "/api/method/finance_platform.api.ensure_purchase_invoice_draft" and method == "POST":
+            self.ensure_requests.append(body)
+            if not self.ensure_enabled:
+                return httpx.Response(404, json={"exc_type": "NotFound"})
+            if self.ensure_status != 200:
+                return httpx.Response(self.ensure_status, json={"exc_type": "ValidationError"})
+            if self.ensure_response is not None:
+                return httpx.Response(200, json=self.ensure_response)
+            company = body.get("company")
+            bill_no = body.get("bill_no")
+            supplier = body.get("supplier")
+            if company != self.company:
+                return httpx.Response(
+                    403, json={"exc_type": "PermissionError", "exception": "Company is not allowlisted"}
+                )
+            if self.ensure_winner is not None:
+                name, docstatus = self.ensure_winner
+                if docstatus != 0:
+                    return httpx.Response(
+                        417,
+                        json={
+                            "exc_type": "ValidationError",
+                            "exception": f"Purchase Invoice {name} owns this identity and is not a Draft",
+                        },
+                    )
+                return httpx.Response(200, json={"message": self._ensure_message("existing", name, docstatus, body)})
+            for name, stored in self.documents.items():
+                if (
+                    stored.get("bill_no") == bill_no
+                    and stored.get("supplier") == supplier
+                    and stored.get("company", self.company) == company
+                ):
+                    if stored.get("docstatus") != 0:
+                        return httpx.Response(
+                            417,
+                            json={
+                                "exc_type": "ValidationError",
+                                "exception": f"Purchase Invoice {name} owns this identity and is not a Draft",
+                            },
+                        )
+                    return httpx.Response(
+                        200, json={"message": self._ensure_message("existing", name, stored.get("docstatus"), body)}
+                    )
+            created = self._create(dict(body.get("document") or {}))
+            document = json.loads(created.content)["data"]
+            return httpx.Response(
+                200, json={"message": self._ensure_message("created", document["name"], 0, body)}
+            )
+        if path == "/api/method/finance_platform.api.purchase_invoice_identity_capability" and method == "GET":
+            if not self.capability_enabled:
+                return httpx.Response(404, json={"exc_type": "NotFound"})
+            if self.capability_response is not None:
+                return httpx.Response(200, json={"message": self.capability_response})
+            return httpx.Response(200, json={"message": self._capability_message()})
         if path == "/api/resource/Purchase Invoice" and method == "POST":
             return self._create(body)
         if path.startswith("/api/resource/Purchase Invoice/"):
@@ -350,6 +415,31 @@ class FakeErpNextSite:
             # the document was submitted, but the client never sees the response
             raise httpx.ReadTimeout("response lost", request=None)  # type: ignore[arg-type]
         return httpx.Response(200, json={"message": self.documents[name]})
+
+    def _ensure_message(self, outcome: str, name: str, docstatus: Any, body: Mapping[str, Any]) -> dict[str, Any]:
+        return {
+            "contract": "finance-platform.purchase-invoice-ensure.v1",
+            "outcome": outcome,
+            "authorized": True,
+            "authorized_as": "finplat-integration@example.test",
+            "authorized_role": "Finance Purchase Invoice Creator",
+            "company": body.get("company"),
+            "identity": {"bill_no": body.get("bill_no"), "supplier": body.get("supplier")},
+            "doctype": "Purchase Invoice",
+            "name": name,
+            "docstatus": docstatus,
+        }
+
+    def _capability_message(self) -> dict[str, Any]:
+        return {
+            "contract": "finance-platform.purchase-invoice-identity-capability.v1",
+            "match_contract": "finance-platform.purchase-invoice-match.v1",
+            "ensure_contract": "finance-platform.purchase-invoice-ensure.v1",
+            "identity_doctype": "Finance Platform Purchase Invoice Identity",
+            "uniqueness": "database primary key of the identity DocType",
+            "database": "mariadb",
+            "authorized_as": "finplat-integration@example.test",
+        }
 
     def _create(self, body: dict[str, Any]) -> httpx.Response:
         self._counter += 1

@@ -65,6 +65,16 @@ PURCHASE_INVOICE_MATCH_METHOD = "finance_platform.api.find_purchase_invoice_matc
 PURCHASE_INVOICE_MATCH_CONTRACT = "finance-platform.purchase-invoice-match.v1"
 PURCHASE_INVOICE_MATCH_MAX_ROWS = 1000
 
+#: The Site-side atomic ensure capability. It decides, inside one database transaction, whether the
+#: identity is created or already exists; the platform's match-then-create is no longer what prevents
+#: a duplicate.
+PURCHASE_INVOICE_ENSURE_METHOD = "finance_platform.api.ensure_purchase_invoice_draft"
+PURCHASE_INVOICE_ENSURE_CONTRACT = "finance-platform.purchase-invoice-ensure.v1"
+#: What the Site says about the capability it implements, so readiness can refuse a Site that cannot
+#: honour the contract instead of discovering it at write time.
+PURCHASE_INVOICE_CAPABILITY_METHOD = "finance_platform.api.purchase_invoice_identity_capability"
+PURCHASE_INVOICE_CAPABILITY_CONTRACT = "finance-platform.purchase-invoice-identity-capability.v1"
+
 
 #: The query parameters each customer-Site route may carry. It is this client's own policy: a
 #: parameter added for the agency or CRM boundary must never widen what a customer Site will accept,
@@ -91,13 +101,17 @@ CUSTOMER_DOCTYPE_POLICY: Mapping[str, CustomerDocTypePolicy] = MappingProxyType(
     "Purchase Invoice": CustomerDocTypePolicy(
         operation_authorities=MappingProxyType({
             "list": "read", "get": "read", "probe": "read", "match": "read",
+            "capability": "read",
             "create": "write", "update": "write", "submit": "submit",
+            "ensure": "write",
         }),
         response_checks=MappingProxyType({
             "list": "company_rows", "probe": "metadata_name_only",
             "match": "complete_purchase_invoice_match",
+            "capability": "capability_contract",
             "get": "document_identity_company", "create": "draft_document_company",
             "update": "owned_draft_update", "submit": "owned_submit",
+            "ensure": "atomic_ensure_result",
         }),
         company_scoped=True,
     ),
@@ -164,6 +178,8 @@ ERP_ROUTE_PARAMS: dict[str, frozenset[str]] = {
     "submit": frozenset(),
     "precision": frozenset({"company", "currency", "field"}),
     "match": frozenset({"company", "bill_no", "supplier"}),
+    "ensure": frozenset(),
+    "capability": frozenset(),
     "probe": frozenset({"fields", "limit_page_length"}),
 }
 
@@ -207,6 +223,10 @@ def _canonical_erp_path(route: ErpRoute, *, api_version: str) -> str:
         return f"/api/method/{PRECISION_METHOD}"
     if route.operation == "match":
         return f"/api/method/{PURCHASE_INVOICE_MATCH_METHOD}"
+    if route.operation == "ensure":
+        return f"/api/method/{PURCHASE_INVOICE_ENSURE_METHOD}"
+    if route.operation == "capability":
+        return f"/api/method/{PURCHASE_INVOICE_CAPABILITY_METHOD}"
     raise ValueError(f"no canonical path for {route.operation!r}")
 
 
@@ -269,6 +289,10 @@ def erp_route(method: str, path: str, *, api_version: str) -> ErpRoute | None:
             route = ErpRoute("precision")
         elif verb == "GET" and segments[2] == PURCHASE_INVOICE_MATCH_METHOD:
             route = ErpRoute("match", "Purchase Invoice")
+        elif verb == "POST" and segments[2] == PURCHASE_INVOICE_ENSURE_METHOD:
+            route = ErpRoute("ensure", "Purchase Invoice")
+        elif verb == "GET" and segments[2] == PURCHASE_INVOICE_CAPABILITY_METHOD:
+            route = ErpRoute("capability", "Purchase Invoice")
     if route is None:
         return None
     if raw not in {_canonical_erp_path(route, api_version=api_version), decoded}:
@@ -306,6 +330,14 @@ class GLResponseMalformed(GLResultIncomplete):
 
 class PostingUnverifiable(VerificationError):
     """A posting cannot be verified against the expected accounting effect."""
+
+
+@dataclass(frozen=True)
+class EnsureResult:
+    """What the Site said it did: the invoice it returned, and whether this request created it."""
+
+    document: Mapping[str, Any]
+    created: bool
 
 
 @dataclass(frozen=True)
@@ -730,6 +762,125 @@ class ErpNextClient(FrappeClient):
             response, company=company, bill_no=bill_no, supplier=supplier, operation=operation
         )
 
+    # -- the atomic ensure capability ------------------------------------
+    def _parse_ensure_result(
+        self, response: Any, *, company: str, bill_no: str, supplier: str, operation: str
+    ) -> "EnsureResult":
+        """Validate the Site's versioned ensure envelope and read its explicit outcome.
+
+        The outcome is the Site's statement about the transaction it just committed. The platform
+        reports `created` from this field and from nothing else: its own idempotency callback being
+        invoked says only that it asked.
+        """
+        try:
+            body = response.json()
+        except (ValueError, AttributeError) as exc:
+            raise ErpRequestRefused(operation, "the ensure endpoint returned non-JSON content") from exc
+        if not isinstance(body, Mapping) or "message" not in body:
+            raise ErpRequestRefused(operation, "the ensure endpoint omitted the Frappe message envelope")
+        message = body.get("message")
+        required = {
+            "contract", "outcome", "authorized", "authorized_as", "authorized_role",
+            "company", "identity", "doctype", "name", "docstatus",
+        }
+        if not isinstance(message, Mapping) or set(message) != required:
+            raise ErpRequestRefused(operation, "the ensure response has an unsupported or malformed envelope")
+        if message.get("contract") != PURCHASE_INVOICE_ENSURE_CONTRACT:
+            raise ErpRequestRefused(operation, "the Site does not advertise the required ensure contract")
+        if message.get("authorized") is not True:
+            raise ErpRequestRefused(operation, "the Site did not attest that this request was authorised")
+        principal = message.get("authorized_as")
+        role = message.get("authorized_role")
+        if not isinstance(principal, str) or not principal.strip() or not isinstance(role, str) or not role.strip():
+            raise ErpRequestRefused(operation, "the ensure response does not name the authority it was granted under")
+        if message.get("company") != company:
+            raise ErpRequestRefused(operation, "the ensure result is bound to a different Company")
+        identity = message.get("identity")
+        if not isinstance(identity, Mapping) or set(identity) != {"bill_no", "supplier"}:
+            raise ErpRequestRefused(operation, "the ensure response omitted the exact identity")
+        if identity.get("bill_no") != bill_no or identity.get("supplier") != supplier:
+            raise ErpRequestRefused(operation, "the ensure response is bound to a different invoice identity")
+        outcome = message.get("outcome")
+        if outcome not in {"created", "existing"}:
+            raise ErpRequestRefused(operation, "the ensure response has no recognised outcome")
+        if message.get("doctype") != "Purchase Invoice":
+            raise ErpRequestRefused(operation, "the ensure response names a different DocType")
+        name = message.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise ErpRequestRefused(operation, "the ensure response omitted the Purchase Invoice identity")
+        docstatus = message.get("docstatus")
+        if type(docstatus) is not int or docstatus != 0:
+            raise ErpRequestRefused(operation, "the ensure response does not prove a Draft Purchase Invoice")
+        document = {
+            "doctype": "Purchase Invoice",
+            "name": name,
+            "company": company,
+            "bill_no": bill_no,
+            "supplier": supplier,
+            "docstatus": docstatus,
+        }
+        return EnsureResult(document=document, created=outcome == "created")
+
+    def _parse_capability(self, response: Any, *, operation: str) -> Mapping[str, Any]:
+        """Read the Site's capability answer and refuse anything that is not the required contract."""
+        try:
+            body = response.json()
+        except (ValueError, AttributeError) as exc:
+            raise ErpRequestRefused(operation, "the capability endpoint returned non-JSON content") from exc
+        message = body.get("message") if isinstance(body, Mapping) else None
+        required = {
+            "contract", "match_contract", "ensure_contract", "identity_doctype",
+            "uniqueness", "database", "authorized_as",
+        }
+        if not isinstance(message, Mapping) or set(message) != required:
+            raise ErpRequestRefused(operation, "the capability response has an unsupported or malformed envelope")
+        if message.get("contract") != PURCHASE_INVOICE_CAPABILITY_CONTRACT:
+            raise ErpRequestRefused(operation, "the Site does not advertise the identity capability contract")
+        if message.get("ensure_contract") != PURCHASE_INVOICE_ENSURE_CONTRACT:
+            raise ErpRequestRefused(operation, "the Site does not implement the required ensure contract")
+        if message.get("match_contract") != PURCHASE_INVOICE_MATCH_CONTRACT:
+            raise ErpRequestRefused(operation, "the Site does not implement the required match contract")
+        if message.get("identity_doctype") != "Finance Platform Purchase Invoice Identity":
+            raise ErpRequestRefused(operation, "the Site does not expose the identity reservation DocType")
+        if message.get("uniqueness") != "database primary key of the identity DocType":
+            raise ErpRequestRefused(operation, "the Site does not enforce identity uniqueness in the database")
+        if message.get("database") not in {"mariadb", "postgres"}:
+            raise ErpRequestRefused(operation, "the Site's database engine is not one this guarantee is written for")
+        return dict(message)
+
+    def ensure_purchase_invoice_draft(
+        self, *, bill_no: str, supplier: str, document: Mapping[str, Any]
+    ) -> "EnsureResult":
+        """Ask the Site to create or return the Draft Purchase Invoice for one identity, atomically."""
+        operation = "ensure Purchase Invoice draft"
+        company = self._require_company("Purchase Invoice", operation)
+        # The endpoint both matches and creates, so the caller must hold both authorities before the
+        # request is sent; the Site checks its own roles again.
+        self._authorize_typed_operation("Purchase Invoice", "match")
+        self._authorize_typed_operation("Purchase Invoice", "ensure")
+        payload = {"company": company, "bill_no": bill_no, "supplier": supplier, "document": dict(document)}
+        response = self.request(
+            "POST",
+            f"/api/method/{PURCHASE_INVOICE_ENSURE_METHOD}",
+            json=payload,
+            operation=operation,
+        )
+        return self._parse_ensure_result(
+            response, company=company, bill_no=bill_no, supplier=supplier, operation=operation
+        )
+
+    def probe_purchase_invoice_ensure_capability(self) -> Mapping[str, Any]:
+        """Read the Site's capability answer, so readiness fails closed on a Site that cannot honour it."""
+        operation = "Purchase Invoice identity capability"
+        self._require_company("Purchase Invoice", operation)
+        response = self.request(
+            "GET",
+            f"/api/method/{PURCHASE_INVOICE_CAPABILITY_METHOD}",
+            idempotent=True,
+            operation=operation,
+        )
+        return self._parse_capability(response, operation=operation)
+
     def probe_purchase_invoice_match_capability(self) -> None:
         """Probe the same complete-match contract with a reserved, non-business identity."""
         self.find_purchase_invoice_matches(
@@ -804,7 +955,7 @@ class ErpNextClient(FrappeClient):
             _check_json_list(supplied.get("filters"), "filters", label)
         if route.operation == "list":
             _check_json_list(supplied.get("fields"), "fields", label)
-        if route.operation in {"list", "get", "count", "precision", "probe", "match"} and json is not None:
+        if route.operation in {"list", "get", "count", "precision", "probe", "match", "capability"} and json is not None:
             raise ErpRequestRefused(label, "read routes do not accept JSON request bodies")
         # v1 is a reference-only compatibility contract. Caller document values are discarded.
         if route.operation == "submit" and self._api_version == "v1":
@@ -836,7 +987,9 @@ class ErpNextClient(FrappeClient):
             self._check_purchase_invoice_match_parameters(supplied, label)
 
         scoped = policy.company_scoped
-        if scoped and route.operation in {"list", "count", "probe", "get", "create", "update", "submit", "match"}:
+        if scoped and route.operation in {
+            "list", "count", "probe", "get", "create", "update", "submit", "match", "ensure", "capability"
+        }:
             self._require_company(route.doctype, label)
         if scoped and route.operation in {"list", "count", "probe"}:
             self._company_filters(supplied, doctype=route.doctype, operation=label)
@@ -852,6 +1005,19 @@ class ErpNextClient(FrappeClient):
                 raise ErpRequestRefused(label, "the document body DocType cannot override the route DocType")
             if response_check in {"draft_document_company", "owned_draft_update"}:
                 self._reject_caller_docstatus(json, label)
+        if response_check == "atomic_ensure_result":
+            if not isinstance(json, Mapping) or set(json) != {"company", "bill_no", "supplier", "document"}:
+                raise ErpRequestRefused(
+                    label, "the ensure request carries exactly company, bill_no, supplier and document"
+                )
+            if json.get("company") != self.company:
+                raise ErpRequestRefused(label, "the ensure request Company does not match the immutable binding")
+            for field in ("bill_no", "supplier"):
+                value = json.get(field)
+                if not isinstance(value, str) or not value.strip():
+                    raise ErpRequestRefused(label, f"the ensure request needs a non-empty {field}")
+            if not isinstance(json.get("document"), Mapping):
+                raise ErpRequestRefused(label, "the ensure request document must be an object")
         if response_check == "draft_document_company":
             if not isinstance(json, Mapping) or json.get("company") != self.company:
                 raise ErpRequestRefused(label, "Company-scoped create requires explicit matching Company")
@@ -866,7 +1032,7 @@ class ErpNextClient(FrappeClient):
             self._check_document_identity(current, doctype=route.doctype, name=route.name, operation=label)
             outbound_json = {"doc": dict(current)} if self._api_version == "v1" else {}
 
-        safe_read = route.operation in {"list", "get", "count", "precision", "probe", "match"}
+        safe_read = route.operation in {"list", "get", "count", "precision", "probe", "match", "capability"}
         response = super().request(
             verb, canonical_path, params=supplied or None, json=outbound_json,
             idempotent=bool(idempotent and safe_read), operation=operation, allow_reauth=allow_reauth,
@@ -895,6 +1061,26 @@ class ErpNextClient(FrappeClient):
                 ) from exc
         elif response_check == "company_rows":
             self._check_company_list(response, doctype=route.doctype, operation=label)
+        elif response_check == "atomic_ensure_result":
+            try:
+                self._parse_ensure_result(
+                    response,
+                    company=self.company or "",
+                    bill_no=str((outbound_json or {}).get("bill_no", "")),
+                    supplier=str((outbound_json or {}).get("supplier", "")),
+                    operation=label,
+                )
+            except ErpRequestRefused as exc:
+                # The POST has been sent and a successful HTTP response came back. If its body cannot
+                # prove the outcome, the Site may have created the invoice: that is ambiguous.
+                raise TransientError(
+                    self.service,
+                    f"ensure {route.doctype} response validation",
+                    f"the Site may have created the Purchase Invoice but its response could not be "
+                    f"validated ({exc})",
+                ) from exc
+        elif response_check == "capability_contract":
+            self._parse_capability(response, operation=label)
         elif response_check == "complete_purchase_invoice_match":
             self._parse_complete_purchase_invoice_matches(
                 response,
@@ -1268,10 +1454,17 @@ class ErpNextClient(FrappeClient):
                 ) from exc
 
         created: dict[str, Any] = {}
+        #: What the Site said about the create: it created the invoice, or it returned one that
+        #: already owned the identity. The platform reports `created` from this, never from the fact
+        #: that its own writer invoked the callback.
+        site_outcome: dict[str, bool] = {}
 
         def create() -> str:
             try:
-                created_document = self.create_document(doctype, document)
+                ensured = self.ensure_purchase_invoice_draft(
+                    bill_no=bill_no, supplier=supplier, document=document
+                )
+                created_document = ensured.document
             except AuthorizationError as exc:
                 # Authorization is checked before the Site request is transmitted. Keep that
                 # permanent pre-send refusal out of the writer's generic ambiguous-error path.
@@ -1303,6 +1496,7 @@ class ErpNextClient(FrappeClient):
                     f"create {doctype} response validation",
                     f"the remote create may have completed but its response failed identity validation ({exc})",
                 ) from exc
+            site_outcome["created"] = ensured.created
             created.update(created_document)
             return name
 
@@ -1325,9 +1519,10 @@ class ErpNextClient(FrappeClient):
             raise
 
         if result.created and created:
-            # The create response is the document this call wrote; it already passed the boundary's
-            # Company and strict Draft response validation.
-            return DraftResult(document=created, created=True)
+            # The Site decided the outcome inside its own transaction. A concurrent actor may have won
+            # the identity between the platform's pre-read and its write, in which case the Site
+            # returned that invoice and this call did not create one.
+            return DraftResult(document=created, created=site_outcome.get("created", False))
 
         adopted = adopted_documents.get(result.remote_ref)
         if adopted is None:
