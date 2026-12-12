@@ -10,19 +10,20 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Mapping
 
-from finance_platform.staging.config import FORBIDDEN_ROLES, StagingConfig
+from finance_platform.staging.config import (
+    EXTENSION_API_CONTRACT,
+    FORBIDDEN_ROLES,
+    StagingConfig,
+    extension_api_method,
+)
 
 #: The extension methods a preflight may call, and the arguments each one actually accepts. A probe
 #: parameter that the method does not take is not a probe: it is a failed call that a looser reader
 #: would report as "the method is missing". The deploy methods (`apply_permissions`, `restore_state`)
 #: change the Site, so a preflight never calls them - it records that they are declared and leaves
 #: calling them to `deploy`.
-READ_ONLY_METHODS: tuple[str, ...] = (
-    "version",
-    "user_roles",
-    "company_permissions",
-    "isolation",
-    "user_state",
+READ_ONLY_METHODS: tuple[str, ...] = tuple(
+    name for name, endpoint in EXTENSION_API_CONTRACT.items() if not endpoint.mutating
 )
 from finance_platform.staging.site import (
     SecretUnavailable,
