@@ -249,7 +249,7 @@ def _converge_company_permissions(entry):
     for unexpected_rows in grouped.values():
         for row in unexpected_rows:
             frappe.delete_doc(
-                "User Permission", row["name"], ignore_permissions=False, force=True
+                "User Permission", row["name"], ignore_permissions=True, force=True
             )
 
 
