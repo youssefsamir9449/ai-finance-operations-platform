@@ -556,6 +556,14 @@ def _lock_restore_targets(users, permission_names):
                 "rollback conflict: one or more integration User records changed or disappeared; "
                 "no Site state was modified"
             )
+        if permission_names:
+            name_placeholders = ", ".join(["%s"] * len(permission_names))
+            frappe.db.sql(
+                "SELECT `name` FROM `tabUser Permission` "
+                f"WHERE `name` IN ({name_placeholders}) FOR UPDATE",
+                tuple(permission_names),
+                as_dict=True,
+            )
         return
 
     if db_type == "postgres":
@@ -625,16 +633,26 @@ def restore_state(state=None, expected_current=None):
     )
     _lock_restore_targets(users, permission_names)
 
-    # Recheck name ownership only after the target rows and missing-name gaps are locked.
-    for user, snapshot in desired.items():
-        for row in snapshot["company_permissions"]:
-            existing = frappe.db.get_value(
-                "User Permission", row["name"], ["user", "allow"], as_dict=True
-            )
-            if existing and (existing.user != user or existing.allow != "Company"):
+    # Read permission-name collisions with a locking/current read after taking the engine locks.
+    if permission_names:
+        name_placeholders = ", ".join(["%s"] * len(permission_names))
+        identity_rows = frappe.db.sql(
+            "SELECT `name`, `user`, `allow` FROM `tabUser Permission` "
+            f"WHERE `name` IN ({name_placeholders}) FOR UPDATE",
+            tuple(permission_names),
+            as_dict=True,
+        )
+        expected_owners = {
+            row["name"]: (user, "Company")
+            for user, snapshot in desired.items()
+            for row in snapshot["company_permissions"]
+        }
+        for row in identity_rows:
+            expected_owner = expected_owners.get(row.get("name"))
+            if expected_owner != (row.get("user"), row.get("allow")):
                 raise RollbackConflictError(
-                    f"rollback conflict: permission identity {row['name']} for {user} "
-                    "is now owned by another User Permission; no Site state was modified"
+                    f"rollback conflict: permission identity {row.get('name')} is owned by "
+                    "another User Permission; no Site state was modified"
                 )
 
     # This read and every mutation below run in this same Frappe request transaction while the
