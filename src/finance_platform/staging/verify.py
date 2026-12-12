@@ -8,7 +8,7 @@ from typing import Mapping
 
 from finance_platform.domain.gl import GL_ENTRY_FIELDS, REQUIRED_ENTRY_FIELDS
 from finance_platform.domain.precision import (
-    CurrencyPrecision,
+    PRECISION_METHOD,
     PrecisionConfiguration,
     PrecisionUnavailable,
     resolve_gl_entry_precision,
@@ -21,7 +21,6 @@ from finance_platform.staging.site import (
     is_authenticated_live_site,
 )
 
-PRECISION_METHOD = "finance_platform.api.get_company_gl_precision"
 GL_ENTRY = "GL Entry"
 GL_FIELDS = list(GL_ENTRY_FIELDS)
 GL_PAGE_SIZE = 100
