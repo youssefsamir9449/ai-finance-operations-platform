@@ -30,7 +30,7 @@ jobs:
       - name: Import check
         run: python -m compileall -q src tests
       - name: Agency provisioning shell syntax
-        run: bash -n deploy/agency-site/provision.sh deploy/agency-site/validate.sh
+        run: bash -n deploy/agency-site/provision.sh && bash -n deploy/agency-site/validate.sh
       - name: Focused boundary and adapter regressions
         run: |
           python -m pytest -o addopts='' --strict-config --strict-markers -q \
