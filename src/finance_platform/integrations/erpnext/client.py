@@ -892,12 +892,11 @@ class ErpNextClient(FrappeClient):
 
         database = message.get("database")
         database_version = version_tuple(message.get("database_version"), "database server version")
-        if database == "mariadb":
-            minimum = (10, 6, 6) if frappe_major == 15 else (11, 8, 0)
-        elif database == "postgres":
-            minimum = (9, 0, 0)
-        else:
-            raise ErpRequestRefused(operation, "the Site's database engine is not supported by this contract")
+        if database != "mariadb":
+            raise ErpRequestRefused(
+                operation, "ERPNext on Frappe v15/v16 requires the supported MariaDB database; PostgreSQL is not supported"
+            )
+        minimum = (10, 6, 6) if frappe_major == 15 else (11, 8, 0)
         if database_version < minimum:
             raise ErpRequestRefused(
                 operation, f"database version {message.get('database_version')!r} is below the supported minimum"
@@ -907,11 +906,6 @@ class ErpNextClient(FrappeClient):
             "read uncommitted", "read committed", "repeatable read", "serializable"
         }:
             raise ErpRequestRefused(operation, "the Site did not report a recognized transaction isolation level")
-        if database == "postgres" and isolation.strip().replace("-", " ").lower() != "read committed":
-            raise ErpRequestRefused(
-                operation, "PostgreSQL identity recovery requires READ COMMITTED transaction isolation"
-            )
-
         if message.get("doctype_installed") is not True:
             raise ErpRequestRefused(operation, "the reservation DocType is not installed")
         columns = message.get("schema_columns")
