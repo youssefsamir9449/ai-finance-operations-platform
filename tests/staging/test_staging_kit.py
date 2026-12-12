@@ -1459,6 +1459,7 @@ def test_frappe_15_get_versions_metadata_and_single_version_source(monkeypatch):
 
 def _load_site_extension_api(
     monkeypatch, initial_state, *, db_type="mariadb", isolation="REPEATABLE-READ",
+    isolation_vars=None, isolation_results=None, isolation_query_errors=None,
     index_rows=None, engine_rows=None,
 ):
     import importlib
@@ -1495,6 +1496,13 @@ def _load_site_extension_api(
                 {"table_name": "tabHas Role", "engine": "InnoDB"},
                 {"table_name": "tabUser Permission", "engine": "InnoDB"},
             ]
+            self.isolation_variables = (
+                {"transaction_isolation": isolation}
+                if isolation_vars is None
+                else dict(isolation_vars)
+            )
+            self.isolation_results = dict(isolation_results or {})
+            self.isolation_query_errors = dict(isolation_query_errors or {})
 
         def exists(self, doctype, name):
             if doctype == "User":
@@ -1505,10 +1513,20 @@ def _load_site_extension_api(
             values = tuple(values or ())
             normalized = " ".join(query.split())
             events.append(("sql", normalized))
+            if "SHOW SESSION VARIABLES LIKE" in normalized:
+                variable = normalized.rsplit("'", 2)[1]
+                if variable in self.isolation_query_errors:
+                    raise self.isolation_query_errors[variable]
+                if variable in self.isolation_results:
+                    return self.isolation_results[variable]
+                if variable in self.isolation_variables:
+                    return [{
+                        "Variable_name": variable,
+                        "Value": self.isolation_variables[variable],
+                    }]
+                return []
             if "VERSION()" in normalized:
-                return [{"server_version": "10.11.8-MariaDB", "isolation": isolation}]
-            if "@@transaction_isolation" in normalized:
-                return [{"isolation": isolation}]
+                return [{"server_version": "10.11.8-MariaDB"}]
             if "information_schema.STATISTICS" in normalized:
                 return self.index_rows
             if "information_schema.TABLES" in normalized:
