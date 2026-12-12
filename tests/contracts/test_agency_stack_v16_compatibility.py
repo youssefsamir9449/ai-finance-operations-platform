@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import tomllib
 from pathlib import Path
 
 from finance_platform.domain.gl import CANCELLATION_SOURCE, GL_ENTRY_FIELDS, PRECISION_SOURCE, SOURCE
@@ -64,6 +65,24 @@ def test_agency_pins_are_exact_and_dependency_ranges_intersect() -> None:
         assert re.fullmatch(r"[0-9a-f]{40}", app["sha"])
     assert_satisfies(frappe["version"], erpnext["frappe_dependency"])
     assert_satisfies(frappe["version"], crm["frappe_dependency"])
+
+
+def test_platform_runtime_and_typecheck_target_python_314() -> None:
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    assert project["project"]["requires-python"] == ">=3.14,<3.15"
+    assert project["tool"]["pyright"]["pythonVersion"] == "3.14"
+    assert (ROOT / ".python-version").read_text(encoding="utf-8").strip() == "3.14"
+
+    # These are separate deployable customer extensions and remain independent of the
+    # agency platform's interpreter floor.
+    customer_app = tomllib.loads(
+        (ROOT / "site_extension" / "pyproject.toml").read_text(encoding="utf-8")
+    )
+    staging_app = tomllib.loads(
+        (ROOT / "deploy" / "site-extension" / "pyproject.toml").read_text(encoding="utf-8")
+    )
+    assert customer_app["project"]["requires-python"] == ">=3.10"
+    assert staging_app["project"]["requires-python"] == ">=3.10"
 
 
 def test_customer_site_versions_remain_independent_from_agency_pins() -> None:

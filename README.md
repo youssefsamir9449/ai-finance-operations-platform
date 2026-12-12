@@ -108,6 +108,8 @@ interface only, it says so in the same paragraph.
 
 ## Quick start
 
+Requires **Python 3.14.x**. The repository's `.python-version` file sets the local toolchain target.
+
 ```bash
 python -m venv .venv && . .venv/bin/activate
 pip install -e ".[dev]"
