@@ -55,6 +55,23 @@ commits from the two lock files; it does not vendor, fork, or add CRM as a submo
 dedicated Linux host with the exact locked prerequisites already installed. It does not install
 OS packages, Docker, Python, Bench, Node, Yarn, MariaDB or Redis for you.
 
+Before provisioning, the same versions can be checked directly:
+
+```bash
+python3.14 --version
+bench --version
+mariadb --version
+redis-server --version
+node --version
+yarn --version
+for app in frappe erpnext crm; do
+  head -1 "/srv/frappe/agency-bench/apps/$app/yarn.lock"
+done
+```
+
+Each app lockfile must begin with `# yarn lockfile v1`; the provisioning script enforces it
+through `yarn install --frozen-lockfile`.
+
 The script checks CPython 3.14.11, Bench 5.31.1, Node 24.24.0, Yarn 1.22.22, the MariaDB client and
 server (11.8.10, `utf8mb4`, `utf8mb4_unicode_ci`, and
 `innodb_snapshot_isolation=OFF`), and the Redis server binary (8.6.10). The Bench is created
@@ -117,11 +134,11 @@ Python imports, CRM Deal event registration, the `/crm` route rule, the exact ap
 `ERPNext CRM Settings` values, and an HTTP response from the running CRM route. It is read-only.
 It does not create CRM records or mutate customer data.
 
-### What this does not lock
+### What is not locked
 
-The environment is intentionally reported as `partially_locked`, not fully reproducible. Frappe,
-ERPNext and CRM do not ship a Python dependency lock; Bench resolves declared ranges with a
-floating `uv~=0.13.5`. The upstream container recipe does not pin Yarn, the Debian base image has
+The environment is intentionally reported as `partially_locked`. Do not describe it as fully reproducible. Frappe,
+ERPNext and CRM ship no Python dependency lock; Bench resolves declared ranges with a
+floating `uv~=0.13.5`. The upstream container installs Yarn without a version, and the Debian base image has
 no digest here, and system package versions float with the distribution repositories. The script
 uses the versions recorded in `environment.lock.json` and enforces the JavaScript lockfiles, but
 these remaining gaps prevent a claim of bit-for-bit reproducibility.
