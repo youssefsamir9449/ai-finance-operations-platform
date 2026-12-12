@@ -7,6 +7,7 @@ submit response alone is not evidence that an accounting effect happened.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Mapping, Sequence
@@ -62,8 +63,8 @@ GL_MAX_ENTRIES = 2000
 #: A customer-Site method, not part of standard Frappe REST. The Site-side extension contract
 #: is documented separately and must be installed and authorised on each customer Site.
 PURCHASE_INVOICE_MATCH_METHOD = "finance_platform.api.find_purchase_invoice_matches"
-PURCHASE_INVOICE_MATCH_CONTRACT = "finance-platform.purchase-invoice-match.v1"
-PURCHASE_INVOICE_MATCH_MAX_ROWS = 1000
+PURCHASE_INVOICE_MATCH_CONTRACT = "finance-platform.purchase-invoice-match.v2"
+PURCHASE_INVOICE_MATCH_MAX_ROWS = 2
 
 #: The Site-side atomic ensure capability. It decides, inside one database transaction, whether the
 #: identity is created or already exists; the platform's match-then-create is no longer what prevents
@@ -73,7 +74,7 @@ PURCHASE_INVOICE_ENSURE_CONTRACT = "finance-platform.purchase-invoice-ensure.v1"
 #: What the Site says about the capability it implements, so readiness can refuse a Site that cannot
 #: honour the contract instead of discovering it at write time.
 PURCHASE_INVOICE_CAPABILITY_METHOD = "finance_platform.api.purchase_invoice_identity_capability"
-PURCHASE_INVOICE_CAPABILITY_CONTRACT = "finance-platform.purchase-invoice-identity-capability.v1"
+PURCHASE_INVOICE_CAPABILITY_CONTRACT = "finance-platform.purchase-invoice-identity-capability.v2"
 
 
 #: The query parameters each customer-Site route may carry. It is this client's own policy: a
@@ -693,7 +694,7 @@ class ErpNextClient(FrappeClient):
         supplier: str,
         operation: str,
     ) -> tuple[Mapping[str, Any], ...]:
-        """Validate the Site's versioned, Company-bound complete-match attestation."""
+        """Validate the Site's bounded, Company-bound complete-match attestation."""
         try:
             body = response.json()
         except (ValueError, AttributeError) as exc:
@@ -701,7 +702,10 @@ class ErpNextClient(FrappeClient):
         if not isinstance(body, Mapping) or "message" not in body:
             raise ErpRequestRefused(operation, "the complete-match endpoint omitted the Frappe message envelope")
         message = body.get("message")
-        required = {"contract", "authorized", "company", "identity", "complete", "match_count", "matches"}
+        required = {
+            "contract", "authorized", "company", "identity", "complete",
+            "overflow", "match_count", "matches",
+        }
         if not isinstance(message, Mapping) or set(message) != required:
             raise ErpRequestRefused(operation, "the complete-match response has an unsupported or malformed envelope")
         if message.get("contract") != PURCHASE_INVOICE_MATCH_CONTRACT:
@@ -715,14 +719,30 @@ class ErpNextClient(FrappeClient):
             raise ErpRequestRefused(operation, "the complete-match response omitted the exact identity")
         if identity.get("bill_no") != bill_no or identity.get("supplier") != supplier:
             raise ErpRequestRefused(operation, "the complete-match response is bound to a different invoice identity")
-        if message.get("complete") is not True:
-            raise ErpRequestRefused(operation, "the Site did not prove that the matching result is complete")
+
         count = message.get("match_count")
         matches = message.get("matches")
-        if type(count) is not int or count < 0 or not isinstance(matches, list) or count != len(matches):
-            raise ErpRequestRefused(operation, "the complete-match result count does not prove a complete result set")
-        if count > PURCHASE_INVOICE_MATCH_MAX_ROWS:
-            raise ErpRequestRefused(operation, "the complete-match result exceeds the verified response bound")
+        overflow = message.get("overflow")
+        complete = message.get("complete")
+        if (
+            type(count) is not int
+            or count < 0
+            or not isinstance(matches, list)
+            or len(matches) > PURCHASE_INVOICE_MATCH_MAX_ROWS
+            or type(overflow) is not bool
+            or type(complete) is not bool
+            or overflow is not (count > PURCHASE_INVOICE_MATCH_MAX_ROWS)
+        ):
+            raise ErpRequestRefused(operation, "the complete-match result has inconsistent count or overflow evidence")
+        if overflow:
+            if complete:
+                raise ErpRequestRefused(operation, "the Site marked an overflowed result complete")
+            raise ErpRequestRefused(
+                operation, f"the complete-match result overflowed the {PURCHASE_INVOICE_MATCH_MAX_ROWS}-row bound"
+            )
+        if not complete or count != len(matches):
+            raise ErpRequestRefused(operation, "the Site did not prove that the matching result is complete")
+
         validated: list[Mapping[str, Any]] = []
         seen: set[str] = set()
         row_fields = {"doctype", "name", "company", "docstatus"}
@@ -822,30 +842,93 @@ class ErpNextClient(FrappeClient):
         return EnsureResult(document=document, created=outcome == "created")
 
     def _parse_capability(self, response: Any, *, operation: str) -> Mapping[str, Any]:
-        """Read the Site's capability answer and refuse anything that is not the required contract."""
+        """Reject a Site unless its runtime, physical schema and backfill all prove readiness."""
         try:
             body = response.json()
         except (ValueError, AttributeError) as exc:
             raise ErpRequestRefused(operation, "the capability endpoint returned non-JSON content") from exc
         message = body.get("message") if isinstance(body, Mapping) else None
         required = {
-            "contract", "match_contract", "ensure_contract", "identity_doctype",
-            "uniqueness", "database", "authorized_as",
+            "contract", "match_contract", "ensure_contract", "identity_doctype", "uniqueness",
+            "database", "database_version", "transaction_isolation", "frappe_version",
+            "doctype_installed", "schema_columns", "identity_primary_key", "identity_autoname",
+            "identity_unique_field", "schema_verified", "backfill_patch", "backfill_completed",
+            "ready", "authorized_as",
         }
         if not isinstance(message, Mapping) or set(message) != required:
             raise ErpRequestRefused(operation, "the capability response has an unsupported or malformed envelope")
         if message.get("contract") != PURCHASE_INVOICE_CAPABILITY_CONTRACT:
-            raise ErpRequestRefused(operation, "the Site does not advertise the identity capability contract")
+            raise ErpRequestRefused(operation, "the Site does not advertise the required identity capability contract")
         if message.get("ensure_contract") != PURCHASE_INVOICE_ENSURE_CONTRACT:
             raise ErpRequestRefused(operation, "the Site does not implement the required ensure contract")
         if message.get("match_contract") != PURCHASE_INVOICE_MATCH_CONTRACT:
-            raise ErpRequestRefused(operation, "the Site does not implement the required match contract")
+            raise ErpRequestRefused(operation, "the Site does not implement the required complete-match contract")
         if message.get("identity_doctype") != "Finance Platform Purchase Invoice Identity":
             raise ErpRequestRefused(operation, "the Site does not expose the identity reservation DocType")
         if message.get("uniqueness") != "database primary key of the identity DocType":
-            raise ErpRequestRefused(operation, "the Site does not enforce identity uniqueness in the database")
-        if message.get("database") not in {"mariadb", "postgres"}:
-            raise ErpRequestRefused(operation, "the Site's database engine is not one this guarantee is written for")
+            raise ErpRequestRefused(operation, "the Site does not prove database-enforced identity uniqueness")
+
+        def version_tuple(value: Any, label: str) -> tuple[int, int, int]:
+            if not isinstance(value, str):
+                raise ErpRequestRefused(operation, f"the Site did not report a valid {label}")
+            match = re.match(r"^(\d+)\.(\d+)(?:\.(\d+))?", value.strip())
+            if match is None:
+                raise ErpRequestRefused(operation, f"the Site did not report a valid {label}")
+            return int(match.group(1)), int(match.group(2)), int(match.group(3) or 0)
+
+        frappe_version = message.get("frappe_version")
+        frappe_major = version_tuple(frappe_version, "Frappe version")[0]
+        if frappe_major not in {15, 16}:
+            raise ErpRequestRefused(operation, f"Frappe {frappe_version!r} is not in the supported v15/v16 range")
+
+        database = message.get("database")
+        database_version = version_tuple(message.get("database_version"), "database server version")
+        if database == "mariadb":
+            minimum = (10, 6, 6) if frappe_major == 15 else (11, 8, 0)
+        elif database == "postgres":
+            minimum = (9, 0, 0)
+        else:
+            raise ErpRequestRefused(operation, "the Site's database engine is not supported by this contract")
+        if database_version < minimum:
+            raise ErpRequestRefused(
+                operation, f"database version {message.get('database_version')!r} is below the supported minimum"
+            )
+        isolation = message.get("transaction_isolation")
+        if not isinstance(isolation, str) or isolation.strip().replace("-", " ").lower() not in {
+            "read uncommitted", "read committed", "repeatable read", "serializable"
+        }:
+            raise ErpRequestRefused(operation, "the Site did not report a recognized transaction isolation level")
+
+        if message.get("doctype_installed") is not True:
+            raise ErpRequestRefused(operation, "the reservation DocType is not installed")
+        columns = message.get("schema_columns")
+        required_columns = {
+            "name", "reservation_key", "identity_tuple", "company", "bill_no", "supplier", "purchase_invoice"
+        }
+        if (
+            not isinstance(columns, list)
+            or any(not isinstance(column, str) for column in columns)
+            or len(columns) != len(set(columns))
+            or not required_columns.issubset(columns)
+        ):
+            raise ErpRequestRefused(operation, "the reservation table is missing required physical columns")
+        if message.get("identity_primary_key") != ["name"]:
+            raise ErpRequestRefused(operation, "the reservation table's physical primary key is not name")
+        if message.get("identity_autoname") != "field:reservation_key":
+            raise ErpRequestRefused(operation, "the reservation DocType does not derive its name from reservation_key")
+        if message.get("identity_unique_field") != "reservation_key":
+            raise ErpRequestRefused(operation, "the reservation DocType does not declare reservation_key unique")
+        if message.get("schema_verified") is not True:
+            raise ErpRequestRefused(operation, "the Site has not verified the physical reservation schema")
+        if message.get("backfill_patch") != (
+            "finance_platform_erpnext.patches.v1_0.backfill_purchase_invoice_identities"
+        ) or message.get("backfill_completed") is not True:
+            raise ErpRequestRefused(operation, "the Site has not completed the required identity backfill")
+        if message.get("ready") is not True:
+            raise ErpRequestRefused(operation, "the Site did not attest that the complete identity capability is ready")
+        principal = message.get("authorized_as")
+        if not isinstance(principal, str) or not principal.strip():
+            raise ErpRequestRefused(operation, "the capability response did not identify its authorised principal")
         return dict(message)
 
     def ensure_purchase_invoice_draft(
