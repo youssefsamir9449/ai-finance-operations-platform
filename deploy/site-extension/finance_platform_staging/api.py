@@ -358,6 +358,11 @@ class RollbackConflictError(frappe.ValidationError):
     http_status_code = 409
 
 
+def _raise_rollback_conflict(message):
+    """Preserve conflict detail in Frappe's v1 _server_messages and retain HTTP 409."""
+    frappe.throw(message, exc=RollbackConflictError)
+
+
 def _validated_restore_state(raw, label, allowlist):
     parsed = _parse_json(raw, label)
     if not isinstance(parsed, dict) or set(parsed) != allowlist:
@@ -478,7 +483,7 @@ def _read_locked_restore_state(users):
         user = str(row.get("parent") or "")
         role = row.get("role")
         if user not in state or not isinstance(role, str) or not role:
-            raise RollbackConflictError(
+            _raise_rollback_conflict(
                 "rollback conflict: malformed current Has Role rows; no Site state was modified"
             )
         state[user]["roles"].append(role)
@@ -488,7 +493,7 @@ def _read_locked_restore_state(users):
     for row in permission_rows:
         user = str(row.get("user") or "")
         if user not in state:
-            raise RollbackConflictError(
+            _raise_rollback_conflict(
                 "rollback conflict: a Company permission is attributed to an unexpected user"
             )
         state[user]["company_permissions"].append(
@@ -554,7 +559,7 @@ def _lock_restore_targets(users, permission_names):
             as_dict=True,
         )
         if {str(row.get("name") or "") for row in locked_users} != set(users):
-            raise RollbackConflictError(
+            _raise_rollback_conflict(
                 "rollback conflict: one or more integration User records changed or disappeared; "
                 "no Site state was modified"
             )
@@ -662,7 +667,7 @@ def restore_state(state=None, expected_current=None):
         for row in identity_rows:
             expected_owner = expected_owners.get(row.get("name"))
             if expected_owner != (row.get("user"), row.get("allow")):
-                raise RollbackConflictError(
+                _raise_rollback_conflict(
                     f"rollback conflict: permission identity {row.get('name')} is owned by "
                     "another User Permission; no Site state was modified"
                 )
