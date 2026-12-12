@@ -211,6 +211,11 @@ and each Company permission's identity and access-relevant fields:
 `name`, `user`, `allow`, `for_value`, `apply_to_all_doctypes`, `applicable_for`,
 `is_default`, and `hide_descendants`.
 
+Each journal entry also stores the complete post-mutation `user_state` read-back and a per-user
+permission diff. The diff identifies Company permission rows `created`, `removed` and `changed` by
+their original row names, includes before/after values for changed rows, and records before/after role
+sets. The apply response is compared with this independent read-back before an entry can be confirmed.
+
 Rollback restores the prior roles and Company permission rows, including their original permission names
 and behavior fields, then reads the state back and compares it with the captured snapshot. It does not
 reconstruct permissions from a list of Company names. It does not change non-Company User Permission rows.
