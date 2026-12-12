@@ -146,7 +146,7 @@ def validate_environment(mode: str, env: Mapping[str, str]) -> list[dict]:
     return users
 
 
-def test_plan(env: Mapping[str, str]) -> tuple[list[str], list[tuple[str, str]]]:
+def build_read_only_test_plan(env: Mapping[str, str]) -> tuple[list[str], list[tuple[str, str]]]:
     selected, not_run = list(CORE_READ_ONLY), []
     for name, required in OPTIONAL:
         missing = [key for key in required if not str(env.get(key, "")).strip()]
@@ -307,7 +307,7 @@ def run_acceptance(mode: str, environ: Mapping[str, str] | None = None) -> int:
     configured = dict(env)
     configured["FINPLAT_STAGING_EXTENSION_VERSION"] = EXTENSION_VERSION
     configured.setdefault("FINPLAT_FRAPPE_VOUCHER_TYPE", "Sales Invoice")
-    readonly_names, not_run = test_plan(configured)
+    readonly_names, not_run = build_read_only_test_plan(configured)
     with tempfile.TemporaryDirectory(prefix="finplat-live-acceptance-") as temp:
         path = Path(temp) / "evidence.json"
         readonly_env = dict(configured)
