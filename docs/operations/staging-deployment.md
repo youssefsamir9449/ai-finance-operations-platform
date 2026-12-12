@@ -17,7 +17,9 @@ double is not proof that the extension is installed or that a real Site satisfie
 
 The only accepted production origin is the concrete `HttpSiteOperator` using its normal authenticated
 transport, after it successfully probes the configured Site URL and reports the pinned Frappe major and
-extension version. Injected HTTP clients, subclasses, FakeSite, fixtures and canned responses are
+extension version. The pinned Frappe 15 `frappe.utils.change_log.get_versions()` endpoint calls
+`validate_desk_user()`, so the Site credential must belong to an enabled Desk/System User, not merely a
+Website User or an anonymous session. Injected HTTP clients, subclasses, FakeSite, fixtures and canned responses are
 test-double sources. They can exercise validation and convergence code, but every Site-dependent gate
 they run remains `BLOCKED`. They cannot produce a production-origin `CLOSED` result.
 
@@ -221,7 +223,9 @@ their original row names, includes before/after values for changed rows, and rec
 sets. The apply response is compared with this independent read-back before an entry can be confirmed.
 
 Rollback restores the prior roles and Company permission rows, including their original permission names
-and behavior fields, then reads the state back and compares it with the captured snapshot. It does not
+and behavior fields, then reads the state back and compares it with the captured snapshot. Frappe 15's
+`Document.insert(set_name=...)` is used to preserve the original User Permission `name`; merely
+including `name` in the document payload is insufficient because the default naming path may replace it. It does not
 reconstruct permissions from a list of Company names. It does not change non-Company User Permission rows.
 
 Older snapshots that lack the full state or version marker are rejected. The kit never guesses missing
