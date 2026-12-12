@@ -108,6 +108,8 @@ class FakeDB:
             return [{"column_name": "name"}]
         if "SELECT VERSION()" in normalized:
             return [{"database_version": "10.11.8-MariaDB", "transaction_isolation": "REPEATABLE-READ"}]
+        if "CURRENT_SETTING('SERVER_VERSION')" in normalized:
+            return [{"database_version": "15.6", "transaction_isolation": "read committed"}]
         raise AssertionError(f"unexpected capability SQL: {query}")
 
     def get_all(self, doctype, filters=None, fields=None, **kwargs):
@@ -684,6 +686,22 @@ def test_the_capability_answer_proves_the_installed_schema_and_backfill(app):
     assert answer["schema_verified"] is True
     assert answer["backfill_completed"] is True
     assert answer["ready"] is True
+
+
+def test_postgres_capability_requires_read_committed_for_winner_recovery(app):
+    app.frappe.db.db_type = "postgres"
+    answer = app.api.purchase_invoice_identity_capability()
+    assert answer["database"] == "postgres"
+    assert answer["database_version"] == "15.6"
+    assert answer["transaction_isolation"] == "read committed"
+
+    app.frappe.db.sql = lambda *args, **kwargs: [
+        {"database_version": "15.6", "transaction_isolation": "repeatable read"}
+    ] if "CURRENT_SETTING('SERVER_VERSION')" in " ".join(str(args[0]).upper().split()) else [
+        {"column_name": "name"}
+    ]
+    with pytest.raises(ValidationError, match="PostgreSQL identity recovery requires READ COMMITTED"):
+        app.api.purchase_invoice_identity_capability()
 
 
 # -- the backfill ------------------------------------------------------
