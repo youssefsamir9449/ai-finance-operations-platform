@@ -1,0 +1,216 @@
+{
+  "schema_version": 1,
+  "scope": "agency-site-only",
+  "applies_to": "the one Agency Bench and Agency Site; never a customer Site",
+  "checked_at": "2026-12-12",
+  "reproducibility": "partially_locked",
+  "companion": "apps.lock.json pins the three applications; this file pins the environment they are installed into. Neither file is complete on its own.",
+  "bench_runtime": {
+    "python": {
+      "version": "3.14.11",
+      "requirement": ">=3.14,<3.15",
+      "requirement_source": "frappe@314dec450f578db4f4cd1987b152563648b32010 pyproject.toml requires-python",
+      "upstream": "https://www.python.org/downloads/release/python-31411/",
+      "immutable_ref": "CPython 3.14.11 release, published 2026-12-08",
+      "why_this_patch": "the newest 3.14 patch at the date checked; the pinned Frappe source accepts any 3.14 patch, so the patch is ours to choose and pin",
+      "verified_at": "2026-12-12",
+      "verification": "python.org release page and ftp index for 3.14.11"
+    },
+    "bench_cli": {
+      "package": "frappe-bench",
+      "version": "5.31.1",
+      "tag": "v5.31.1",
+      "commit": "660bc2898500dc33828056c1228e5a1d538573b1",
+      "upstream": "https://github.com/frappe/bench.git",
+      "python_requirement": ">=3.10",
+      "install": "pipx install frappe-bench==5.31.1 (or pip install frappe-bench==5.31.1 into the Bench host's own interpreter)",
+      "declared_dependencies": [
+        "Click~=8.2.0",
+        "gitpython~=3.2.1",
+        "honcho",
+        "Jinja2~=3.1.3",
+        "python-crontab~=2.6.0",
+        "requests~=2.33.0",
+        "semantic-version~=2.10.0",
+        "setuptools>=83.0.0",
+        "uv~=0.13.5"
+      ],
+      "lock": null,
+      "verified_at": "2026-12-12",
+      "verification": "bench pyproject.toml at tag v5.31.1"
+    },
+    "python_dependency_resolution": {
+      "tool": "uv",
+      "version_range": "~=0.13.5",
+      "declared_in": "bench@v5.31.1 pyproject.toml dependencies",
+      "lock": null,
+      "note": "bench installs each app's pyproject dependencies with uv. The apps ship no uv lock, so the resolved set floats inside their declared ranges.",
+      "verified_at": "2026-12-12"
+    }
+  },
+  "platform_runtime": {
+    "python": {
+      "requirement": ">=3.14,<3.15",
+      "pinned_patch": null,
+      "declared_in": [
+        "pyproject.toml requires-python",
+        ".python-version"
+      ],
+      "note": "the finance platform is a separate deployable runtime, not the Bench interpreter. This lock does not pin its patch release; its declared floor is recorded so the two runtimes are not confused.",
+      "verified_at": "2026-12-12"
+    }
+  },
+  "services": {
+    "database": {
+      "engine": "MariaDB",
+      "version": "11.8.10",
+      "image": "docker.io/library/mariadb:11.8.10",
+      "digest": "sha256:f9c8e1499321d4fef75cd16828bfa6e64a108710ab50c27a27e27812f22afc24",
+      "platform_digests": {
+        "linux/amd64": "sha256:18a884978dccdcf201eafc7a38d0ca86fec6d37000abf68da951337e1abb4529",
+        "linux/arm64": "sha256:84449b541683ad2a9a5c79000aa7b83cc72b075fd8216f6aef18b8622430ef3d"
+      },
+      "supported_range": "the 11.8 line: the pinned Frappe 16 source tests against mariadb:11.8 and frappe_docker pins the same line. No wider range is claimed here.",
+      "supported_range_source": "frappe@314dec450f578db4f4cd1987b152563648b32010 .github/workflows/_base-server-tests.yml (image mariadb:11.8); frappe_docker overrides/compose.mariadb.yaml",
+      "required_config": {
+        "character_set_server": "utf8mb4",
+        "collation_server": "utf8mb4_unicode_ci",
+        "skip_character_set_client_handshake": true,
+        "innodb_snapshot_isolation": "OFF",
+        "port": 3306,
+        "client": "mariadb-client, installed on the Bench host"
+      },
+      "verified_at": "2026-12-12",
+      "verification": "Docker Hub tag metadata for library/mariadb:11.8.10 (published 2026-12-02) plus the upstream sources named above"
+    },
+    "cache": {
+      "engine": "Redis",
+      "version": "8.6.10",
+      "image": "docker.io/library/redis:8.6.10-alpine",
+      "digest": "sha256:5624857f9a20b7d187dcf8d14b2aa7a5e4bf853ffb8658ceb83b6dfa74d6ab22",
+      "supported_range": "the 8.6 line: frappe_docker pins redis:8.6-alpine for both cache and queue",
+      "supported_range_source": "frappe_docker overrides/compose.redis.yaml",
+      "services": [
+        "redis-cache",
+        "redis-queue"
+      ],
+      "required_config": {
+        "redis_cache": "redis://redis-cache:6379",
+        "redis_queue": "redis://redis-queue:6379",
+        "redis_socketio": "redis://redis-queue:6379",
+        "persistence": "the queue instance keeps a data volume; the cache instance does not",
+        "port": 6379
+      },
+      "verified_at": "2026-12-12",
+      "verification": "Docker Hub tag metadata for library/redis:8.6.10-alpine (published 2026-12-11) plus frappe_docker overrides/compose.redis.yaml"
+    }
+  },
+  "node": {
+    "version": "24.24.0",
+    "requirement": ">=24",
+    "requirement_source": "frappe@314dec450f578db4f4cd1987b152563648b32010 package.json engines.node",
+    "upstream": "https://nodejs.org/dist/v24.24.0/",
+    "tarball": {
+      "name": "node-v24.24.0-linux-x64.tar.xz",
+      "sha256": "e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17"
+    },
+    "why_this_patch": "the newest 24.x release at the date checked; upstream's engine constraint is a major floor, so the patch is ours to choose and pin",
+    "verified_at": "2026-12-12",
+    "verification": "nodejs.org dist index and SHASUMS256.txt for v24.24.0 (published 2026-12-07); frappe CI node-version 24"
+  },
+  "javascript_package_manager": {
+    "name": "yarn",
+    "line": "classic (v1 lockfile format)",
+    "version": "1.22.22",
+    "upstream": "https://registry.npmjs.org/yarn",
+    "install": "npm install -g yarn@1.22.22",
+    "install_mode": "yarn install --frozen-lockfile inside each app directory",
+    "lockfiles": [
+      {
+        "app": "frappe",
+        "path": "yarn.lock",
+        "commit": "314dec450f578db4f4cd1987b152563648b32010",
+        "format": "yarn lockfile v1"
+      },
+      {
+        "app": "erpnext",
+        "path": "yarn.lock",
+        "commit": "316a03a7b660b672b40f23c75c920128a924669e",
+        "format": "yarn lockfile v1"
+      },
+      {
+        "app": "crm",
+        "path": "yarn.lock",
+        "commit": "b625726a5a02a1610c8e4d79ddc907a5a7220638",
+        "format": "yarn lockfile v1"
+      }
+    ],
+    "note": "upstream's own container definition runs `npm install -g yarn` with no version, so the exact yarn version is ours to pin. All three pinned apps ship a v1 lockfile, which is what makes --frozen-lockfile meaningful.",
+    "verified_at": "2026-12-12",
+    "verification": "npm registry dist-tags (latest 1.22.22, published 2024-03-09) and the yarn.lock headers at the three pinned commits"
+  },
+  "operating_system": {
+    "distribution": "Debian 13 (trixie), slim",
+    "architecture": "linux/amd64",
+    "base_image": "docker.io/library/debian:trixie-slim",
+    "base_image_digest": null,
+    "external_packages": [
+      "mariadb-client",
+      "git",
+      "build-essential",
+      "libssl-dev",
+      "libpango-1.0-0",
+      "libharfbuzz0b",
+      "libpangoft2-1.0-0",
+      "libpangocairo-1.0-0",
+      "fonts-cantarell",
+      "xfonts-75dpi",
+      "xfonts-base",
+      "locales",
+      "cron",
+      "curl",
+      "wkhtmltopdf 0.12.6.1-3 (bookworm build, installed by the upstream image)",
+      "chromium-headless-shell (installed by the upstream image)"
+    ],
+    "source": "frappe_docker images/bench/Dockerfile (DEBIAN_BASE=trixie, WKHTMLTOPDF_VERSION=0.12.6.1-3)",
+    "verified_at": "2026-12-12",
+    "verification": "frappe_docker images/bench/Dockerfile at the date checked. This is upstream's own container recipe, not a pin this repository controls."
+  },
+  "unresolved": [
+    {
+      "id": "python-app-dependencies",
+      "what": "Frappe, ERPNext and CRM declare their Python dependencies as ranges in pyproject.toml and ship no lockfile (no uv.lock, no requirements.txt, no poetry.lock at the three pinned commits).",
+      "why": "there is nothing upstream to reuse. The resolution is done by bench through uv at install time.",
+      "effect": "the installed Python dependency set can differ between two installations made on different days, inside the declared ranges. Only the apps themselves are pinned exactly."
+    },
+    {
+      "id": "uv-version",
+      "what": "bench declares uv~=0.13.5, a range rather than an exact version.",
+      "why": "pinning uv exactly would mean pinning bench's own dependency set, which bench does not lock.",
+      "effect": "the resolver version can move within 0.13.x and change resolution outcomes."
+    },
+    {
+      "id": "yarn-version-upstream",
+      "what": "upstream's container recipe installs yarn without a version.",
+      "why": "we pin 1.22.22 ourselves, but upstream does not, so an upstream-driven rebuild would not.",
+      "effect": "any installation that follows upstream's recipe instead of this lock can get a different yarn."
+    },
+    {
+      "id": "base-image-digest",
+      "what": "the Debian base image is named by tag (debian:trixie-slim) with no digest recorded here.",
+      "why": "the upstream recipe does not pin a digest, and recording one would pin a point-in-time image that upstream's own builds do not use.",
+      "effect": "two builds of the container base can differ in system packages even with identical app and service pins."
+    },
+    {
+      "id": "system-package-versions",
+      "what": "the Debian packages listed under operating_system are named without versions, apart from wkhtmltopdf.",
+      "why": "their versions come from the distribution's repositories at build time.",
+      "effect": "system library versions are not reproducible from this lock; only their names are."
+    }
+  ],
+  "notes": [
+    "Every entry records what was verified and when. A version that could not be verified from an upstream source is not recorded as a pin.",
+    "The container digests above are the multi-architecture index digests published by Docker Hub, with the two architectures we would deploy named separately.",
+    "A real disposable Bench/Site installation remains a separate acceptance requirement. This lock does not prove one has been provisioned."
+  ]
+}

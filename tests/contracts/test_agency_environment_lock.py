@@ -1,0 +1,238 @@
+"""Structural checks on the Agency Site environment lock.
+
+`apps.lock.json` pins three applications. Application commits alone do not make a Bench reproducible:
+the interpreter, the Bench CLI, the database, the cache, Node, the package manager and the operating
+system decide what actually gets installed. `environment.lock.json` pins those, and these tests keep
+it honest: exact versions, digests where a digest exists, versions that satisfy the constraints the
+pinned applications declare, JavaScript lockfiles that belong to the pinned commits, and every
+remaining floating dependency declared as such rather than quietly ignored.
+
+These are structural checks over the two lock files and the README. They do not prove that a Bench
+built from the lock resolves the same Python dependencies twice, and they do not prove a Site exists.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+AGENCY = ROOT / "deploy" / "agency-site"
+APP_LOCK_PATH = AGENCY / "apps.lock.json"
+ENVIRONMENT_LOCK_PATH = AGENCY / "environment.lock.json"
+README_PATH = AGENCY / "README.md"
+
+EXACT_VERSION = re.compile(r"\d+\.\d+\.\d+")
+SHA1 = re.compile(r"[0-9a-f]{40}")
+DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+
+
+def load(path: Path) -> dict[str, object]:
+    value = json.loads(path.read_text(encoding="utf-8"))
+    assert isinstance(value, dict)
+    return value
+
+
+def load_app_lock() -> dict[str, object]:
+    return load(APP_LOCK_PATH)
+
+
+def load_environment_lock() -> dict[str, object]:
+    return load(ENVIRONMENT_LOCK_PATH)
+
+
+def section(document: dict[str, object], key: str) -> dict[str, object]:
+    value = document[key]
+    assert isinstance(value, dict), f"{key} must be an object"
+    return value
+
+
+def version_tuple(value: str) -> tuple[int, int, int]:
+    """Read a version or a bare major, so an engine floor like ``>=24`` can be compared."""
+    match = re.fullmatch(r"(\d+)(?:\.(\d+))?(?:\.(\d+))?", value)
+    assert match is not None, f"invalid version: {value!r}"
+    return int(match.group(1)), int(match.group(2) or 0), int(match.group(3) or 0)
+
+
+def satisfies(version: str, requirement: str) -> bool:
+    actual = version_tuple(version)
+    for clause in requirement.split(","):
+        clause = clause.strip()
+        if clause.startswith(">="):
+            if actual < version_tuple(clause[2:]):
+                return False
+        elif clause.startswith("<"):
+            if actual >= version_tuple(clause[1:]):
+                return False
+        else:  # pragma: no cover - a lock with a clause we cannot read is a bug in the lock
+            raise AssertionError(f"unsupported dependency clause: {clause!r}")
+    return True
+
+
+def test_the_app_lock_points_at_one_environment_lock_that_exists() -> None:
+    app_lock = load_app_lock()
+    assert app_lock["environment_lock"] == "environment.lock.json"
+    assert ENVIRONMENT_LOCK_PATH.is_file()
+
+    environment = load_environment_lock()
+    assert environment["scope"] == app_lock["scope"] == "agency-site-only"
+    assert environment["schema_version"] == 1
+    assert re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(environment["checked_at"]))
+    for key in ("bench_runtime", "platform_runtime", "services", "node", "javascript_package_manager"):
+        section(environment, key)
+    section(environment, "operating_system")
+    assert isinstance(environment["unresolved"], list)
+
+
+def test_the_bench_interpreter_is_an_exact_patch_inside_the_pinned_frappe_requirement() -> None:
+    environment = load_environment_lock()
+    runtime = section(environment, "bench_runtime")
+    python = section(runtime, "python")
+    frappe = section(section(load_app_lock(), "bench"), "frappe")
+
+    version = str(python["version"])
+    assert EXACT_VERSION.fullmatch(version), "the Bench interpreter must be an exact patch release"
+    requirement = str(python["requirement"])
+    assert satisfies(version, requirement)
+    # The pinned Frappe source is what makes the requirement real, so the lock must say so.
+    assert str(frappe["sha"]) in str(python["requirement_source"])
+    for field in ("upstream", "immutable_ref", "verified_at", "verification"):
+        assert python[field], f"python.{field} must record its evidence"
+
+
+def test_the_platform_runtime_is_recorded_separately_from_the_bench_runtime() -> None:
+    environment = load_environment_lock()
+    platform = section(section(environment, "platform_runtime"), "python")
+    project = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert f'requires-python = "{platform["requirement"]}"' in project
+    assert platform["pinned_patch"] is None
+    assert "not the Bench interpreter" in str(platform["note"])
+
+
+def test_the_bench_cli_is_pinned_to_a_tag_and_commit() -> None:
+    bench = section(section(load_environment_lock(), "bench_runtime"), "bench_cli")
+    assert EXACT_VERSION.fullmatch(str(bench["version"]))
+    assert SHA1.fullmatch(str(bench["commit"]))
+    assert str(bench["tag"]).endswith(str(bench["version"]))
+    assert bench["upstream"] == "https://github.com/frappe/bench.git"
+    assert bench["lock"] is None, "bench ships no lockfile; claiming one would be false"
+    dependencies = bench["declared_dependencies"]
+    assert isinstance(dependencies, list) and dependencies
+    assert any(str(item).startswith("uv~=") for item in dependencies)
+
+
+def test_the_database_and_cache_are_exact_images_with_digests() -> None:
+    services = section(load_environment_lock(), "services")
+    database = section(services, "database")
+    cache = section(services, "cache")
+
+    for name, entry in (("database", database), ("cache", cache)):
+        version = str(entry["version"])
+        assert EXACT_VERSION.fullmatch(version), f"{name} version must be an exact patch release"
+        assert DIGEST.fullmatch(str(entry["digest"])), f"{name} must record an image digest"
+        image = str(entry["image"])
+        assert image.endswith(version) or image.endswith(f"{version}-alpine"), (
+            f"{name} image tag must carry the pinned version"
+        )
+        assert str(entry["supported_range"]).split(":")[0].strip(), f"{name} must record why the line is supported"
+        assert entry["supported_range_source"], f"{name} must name the source of the supported range"
+        assert entry["verified_at"] and entry["verification"]
+
+    assert str(database["supported_range_source"]).find(str(section(section(load_app_lock(), "bench"), "frappe")["sha"])) >= 0
+    platforms = database["platform_digests"]
+    assert isinstance(platforms, dict) and platforms
+    for digest in platforms.values():
+        assert DIGEST.fullmatch(str(digest))
+    config = database["required_config"]
+    assert isinstance(config, dict)
+    assert config["character_set_server"] == "utf8mb4"
+    assert config["collation_server"] == "utf8mb4_unicode_ci"
+    assert config["innodb_snapshot_isolation"] == "OFF"
+    cache_services = cache["services"]
+    assert isinstance(cache_services, list)
+    assert "redis-cache" in cache_services and "redis-queue" in cache_services
+
+
+def test_node_is_an_exact_patch_satisfying_the_pinned_frappe_engine() -> None:
+    node = section(load_environment_lock(), "node")
+    assert EXACT_VERSION.fullmatch(str(node["version"]))
+    assert satisfies(str(node["version"]), str(node["requirement"]))
+    assert node["requirement"] == ">=24"
+    tarball = node["tarball"]
+    assert isinstance(tarball, dict)
+    assert str(tarball["name"]).endswith(f"node-v{node['version']}-linux-x64.tar.xz")
+    assert DIGEST.fullmatch(f"sha256:{tarball['sha256']}")
+    assert node["verified_at"] and node["verification"]
+
+
+def test_the_javascript_lockfiles_belong_to_the_pinned_application_commits() -> None:
+    environment = load_environment_lock()
+    manager = section(environment, "javascript_package_manager")
+    assert manager["name"] == "yarn"
+    assert EXACT_VERSION.fullmatch(str(manager["version"]))
+    assert str(manager["version"]).startswith("1."), "the pinned apps ship v1 lockfiles"
+    assert "frozen-lockfile" in str(manager["install_mode"])
+
+    app_lock = load_app_lock()
+    apps = app_lock["apps"]
+    assert isinstance(apps, list)
+    pinned = {str(app["name"]): str(app["sha"]) for app in apps if isinstance(app, dict)}
+    pinned["frappe"] = str(section(section(app_lock, "bench"), "frappe")["sha"])
+
+    lockfiles = manager["lockfiles"]
+    assert isinstance(lockfiles, list) and len(lockfiles) == 3
+    recorded: dict[str, str] = {}
+    for entry in lockfiles:
+        assert isinstance(entry, dict)
+        recorded[str(entry["app"])] = str(entry["commit"])
+        assert entry["path"] == "yarn.lock"
+        assert entry["format"] == "yarn lockfile v1"
+    assert recorded == pinned, "every pinned app must have its lockfile recorded at the pinned commit"
+
+
+def test_every_remaining_floating_dependency_is_declared_with_its_effect() -> None:
+    environment = load_environment_lock()
+    assert environment["reproducibility"] == "partially_locked"
+    unresolved = environment["unresolved"]
+    assert isinstance(unresolved, list) and unresolved
+    identifiers: set[str] = set()
+    for entry in unresolved:
+        assert isinstance(entry, dict)
+        for field in ("id", "what", "why", "effect"):
+            assert str(entry[field]).strip(), f"unresolved entry {entry.get('id')!r} lacks {field}"
+        identifiers.add(str(entry["id"]))
+    assert {
+        "python-app-dependencies",
+        "uv-version",
+        "yarn-version-upstream",
+        "base-image-digest",
+        "system-package-versions",
+    } <= identifiers
+
+    resolution = section(section(environment, "bench_runtime"), "python_dependency_resolution")
+    assert resolution["lock"] is None
+    assert "python-app-dependencies" in identifiers
+    operating_system = section(environment, "operating_system")
+    assert operating_system["base_image_digest"] is None
+
+
+def test_the_readme_documents_the_environment_lock_and_how_to_verify_it() -> None:
+    readme = README_PATH.read_text(encoding="utf-8")
+    assert "environment.lock.json" in readme
+    for expected in (
+        "python3 --version",
+        "bench --version",
+        "mariadb --version",
+        "redis-server --version",
+        "node --version",
+        "yarn --version",
+        "yarn lockfile v1",
+        "frozen-lockfile",
+    ):
+        assert expected in readme, f"the README must show how to verify {expected!r}"
+    assert "What is not locked" in readme
+    assert "fully reproducible" in readme, "the README must warn against claiming full reproducibility"
+    for gap in ("ship no lockfile", "uv~=0.13.5", "Yarn without a version", "Debian base image"):
+        assert gap in readme, f"the README must name the floating dependency: {gap!r}"
+    assert "separate deployable runtime" in readme

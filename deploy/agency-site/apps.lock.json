@@ -1,6 +1,7 @@
 {
   "schema_version": 1,
   "scope": "agency-site-only",
+  "environment_lock": "environment.lock.json",
   "bench": {
     "python": "3.14",
     "python_requirement": ">=3.14,<3.15",
