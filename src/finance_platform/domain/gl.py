@@ -37,7 +37,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Any, Mapping
+from typing import Any, Mapping, cast
 
 from finance_platform.domain.precision import CurrencyPrecision
 

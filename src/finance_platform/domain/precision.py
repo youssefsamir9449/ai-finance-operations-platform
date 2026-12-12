@@ -37,7 +37,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
-from typing import Any, Mapping
+from typing import Any, Mapping, cast
 
 #: frappe/utils/number_format.py::NUMBER_FORMAT_MAP at the pinned commit: format -> precision.
 NUMBER_FORMAT_PRECISION: dict[str, int] = {

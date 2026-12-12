@@ -33,7 +33,7 @@ import binascii
 import json
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Any, Callable, Mapping, Protocol
+from typing import Any, Callable, Mapping, Protocol, cast
 
 from finance_platform.domain.ids import utcnow
 from finance_platform.security.context import ActorKind, Permission

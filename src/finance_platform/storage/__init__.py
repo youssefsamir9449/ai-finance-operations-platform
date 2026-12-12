@@ -7,7 +7,7 @@ document bytes in its own database, and never overwrites an object: a correction
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Protocol
+from typing import Protocol, cast
 
 from finance_platform.domain.ids import sha256_of
 
