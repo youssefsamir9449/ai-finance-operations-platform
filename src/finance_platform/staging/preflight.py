@@ -172,8 +172,8 @@ def _answer_is_usable(name: str, answer: object, config: StagingConfig) -> tuple
     expected_users = {user.name for user in config.users}
     expected_companies = {company.name for company in config.companies}
     if name == "version":
-        if not isinstance(answer, Mapping):
-            return False, "the version method answered without an object"
+        if not isinstance(answer, Mapping) or set(answer) != {"app", "version"}:
+            return False, "the version method answered without the exact app/version object"
         version = answer.get("version")
         if not isinstance(version, str) or not version.strip():
             return False, "the version method answered without a version"
@@ -197,8 +197,8 @@ def _answer_is_usable(name: str, answer: object, config: StagingConfig) -> tuple
         details = []
         for user in config.users:
             state = answer[user.name]
-            if not isinstance(state, Mapping):
-                details.append(f"{user.name}: state is not an object")
+            if not isinstance(state, Mapping) or set(state) != {"roles", "company_permissions"}:
+                details.append(f"{user.name}: state has an invalid response schema")
                 continue
             roles = state.get("roles")
             if not isinstance(roles, list) or not all(isinstance(role, str) for role in roles):
@@ -212,8 +212,12 @@ def _answer_is_usable(name: str, answer: object, config: StagingConfig) -> tuple
                 details.append(f"{user.name}: {detail}")
         return not details, "; ".join(details) if details else "complete roles and permissions for every user"
     if name == "isolation":
-        if not isinstance(answer, Mapping) or not isinstance(answer.get("isolated"), bool):
-            return False, "isolation did not return a boolean result"
+        if (
+            not isinstance(answer, Mapping)
+            or set(answer) != {"isolated", "per_user"}
+            or not isinstance(answer.get("isolated"), bool)
+        ):
+            return False, "isolation did not return the exact boolean/per-user object"
         per_user = answer.get("per_user")
         if not isinstance(per_user, Mapping) or set(per_user) != expected_users:
             return False, "isolation omitted or added per-user results"
@@ -221,12 +225,15 @@ def _answer_is_usable(name: str, answer: object, config: StagingConfig) -> tuple
         for user in config.users:
             item = per_user[user.name]
             required = {"ok", "expected", "actual", "missing", "unexpected", "duplicates", "invalid"}
-            if not isinstance(item, Mapping) or not required.issubset(item):
+            if not isinstance(item, Mapping) or set(item) != required:
                 details.append(f"{user.name}: isolation response is incomplete")
                 continue
             if not isinstance(item.get("ok"), bool) or any(
                 not isinstance(item.get(field), list)
                 for field in ("expected", "actual", "missing", "unexpected", "duplicates", "invalid")
+            ) or any(
+                not all(isinstance(value, str) for value in item[field])
+                for field in ("missing", "unexpected", "duplicates", "invalid")
             ):
                 details.append(f"{user.name}: isolation response has invalid field types")
                 continue
