@@ -126,15 +126,22 @@ A test-double or offline report cannot claim a Site-origin gate result. A skippe
 
 All staging callers use the fully qualified `finance_platform_staging.api` methods. The arguments are:
 
-| Method | Arguments | Response |
-| --- | --- | --- |
-| `version` | none | `{app, version}`; readable by authenticated non-Guest users. |
-| `user_roles` | `user` | Exact role-name list for one registered integration account. |
-| `company_permissions` | `users` | Exact username map to complete Company permission rows. |
-| `isolation` | `users` | `{isolated, per_user}`, including expected/actual rows and missing, unexpected, duplicate and invalid details. |
-| `user_state` | `users` | Exact username map to `{roles, company_permissions}`. |
-| `apply_permissions` | `users` | Mutates roles and Company permissions for the registered target set only. |
-| `restore_state` | `state` | Restores complete versioned Company permission state and roles for the registered target set only. |
+The single caller-side contract is `EXTENSION_API_CONTRACT` in
+`src/finance_platform/staging/config.py`. It records every fully qualified method, argument list,
+response shape, authorization requirement, and whether the method mutates. Configuration loading rejects
+missing, duplicate or stale endpoint names; preflight derives its read-only methods from that contract,
+and deployment/verification build method names through the same helper. Contract tests compare the live
+extension function signatures with the declared argument lists.
+
+| Method | Arguments | Response | Authorization | Behavior |
+| --- | --- | --- | --- | --- |
+| `version` | none | `{app, version}` | Authenticated non-Guest user | Read-only |
+| `user_roles` | `user` | Role-name list | Deployment principal; target allowlisted | Read-only |
+| `company_permissions` | `users` | Exact user map of full Company permission rows | Deployment principal; exact integration target set | Read-only |
+| `isolation` | `users` | `{isolated, per_user}` with full comparison details | Deployment principal; exact integration target set | Read-only |
+| `user_state` | `users` | Exact user map of `{roles, company_permissions}` | Deployment principal; exact integration target set | Read-only |
+| `apply_permissions` | `users` | `{applied, state}` | Deployment principal; exact integration target set | Mutating |
+| `restore_state` | `state` | `{restored}` | Deployment principal; exact integration target set | Mutating |
 
 The `users` argument is a JSON list of objects:
 
