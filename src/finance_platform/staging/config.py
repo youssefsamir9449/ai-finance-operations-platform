@@ -253,7 +253,7 @@ def from_mapping(raw: Mapping[str, Any]) -> StagingConfig:
             raise StagingConfigError(
                 f"posting Company {posting.company!r} is not in the configured Company set"
             )
-        if posting.currency.upper() != company.currency.upper():
+        if posting.currency != company.currency:
             raise StagingConfigError(
                 f"posting currency {posting.currency!r} does not match {company.name!r} currency "
                 f"{company.currency!r}"
