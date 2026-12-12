@@ -1048,6 +1048,12 @@ def test_frappe15_rollback_preserves_user_permission_names_and_uses_narrow_autho
     assert 'set(row) != set(PERMISSION_FIELDS)' in restore
 
 
+def test_mutating_extension_endpoints_are_post_only():
+    source = (EXTENSION / "api.py").read_text(encoding="utf-8")
+    assert '@frappe.whitelist(methods=["POST"])\\ndef apply_permissions' in source
+    assert '@frappe.whitelist(methods=["POST"])\\ndef restore_state' in source
+
+
 def test_the_deployment_authority_requires_a_frappe_desk_user():
     source = (EXTENSION / "api.py").read_text(encoding="utf-8")
     authority = source.split("def _require_authority():", 1)[1].split("\ndef ", 1)[0]
