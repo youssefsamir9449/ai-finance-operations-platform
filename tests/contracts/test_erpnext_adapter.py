@@ -707,7 +707,7 @@ def test_missing_unauthorized_or_unavailable_complete_match_capability_never_cre
         (_match_message(authorized=False), "authorised"),
         (_match_message(company="Other Company"), "different Company"),
         (_match_message(identity={"bill_no": "OTHER", "supplier": "SUP-1"}), "different invoice identity"),
-        (_match_message(match_count=1), "complete result set"),
+        (_match_message(match_count=1), "matching result is complete"),
     ],
     ids=[
         "malformed-envelope", "incomplete", "missing-completeness-evidence",
