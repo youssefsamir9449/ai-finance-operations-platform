@@ -218,6 +218,25 @@ class FakeSite:
         if name == "company_permissions":
             users = json.loads(params.get("users") or "[]")
             return {entry["user"]: self._permission_rows(entry["user"]) for entry in users}
+        if name == "non_company_permissions":
+            users = json.loads(params.get("users") or "[]")
+            return {entry["user"]: [] for entry in users}
+        if name == "mariadb_runtime":
+            return {
+                "db_type": "mariadb",
+                "server_version": "10.11.8-MariaDB",
+                "transaction_isolation": "REPEATABLE-READ",
+                "table_engines": {
+                    "tabUser": "INNODB",
+                    "tabHas Role": "INNODB",
+                    "tabUser Permission": "INNODB",
+                },
+                "user_permission_index": {
+                    "index_name": "user",
+                    "index_type": "BTREE",
+                    "columns": ["user"],
+                },
+            }
         if name == "user_state":
             users = json.loads(params.get("users") or "[]")
             return {entry["user"]: self._user_state(entry["user"]) for entry in users}
@@ -591,6 +610,8 @@ def test_preflight_sends_only_arguments_the_methods_take():
     assert set(sent["company_permissions"]) == {"users"}
     assert set(sent["isolation"]) == {"users"}
     assert set(sent["user_state"]) == {"users"}
+    assert set(sent["non_company_permissions"]) == {"users"}
+    assert sent["mariadb_runtime"] == {}
     supplied = json.loads(sent["isolation"]["users"])
     assert supplied == deploy_module.users_argument(config())
     assert all(isinstance(user, dict) and {"user", "roles", "companies"} <= set(user) for user in supplied)
