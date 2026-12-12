@@ -18,6 +18,7 @@ unique index, the CRM's own hooks and the Quotation/Sales Order paths have not r
 
 from __future__ import annotations
 
+import json
 import threading
 from dataclasses import replace
 from typing import Any
@@ -66,6 +67,24 @@ OTHER_ORGANIZATION = "Another Org"
 DEAL = "CRM-DEAL-0001"
 OTHER_DEAL = "CRM-DEAL-0002"
 CUSTOMER_NAME = "Acme Trading LLC"
+
+def frappe_metadata_missing_field_response(fieldname: str) -> httpx.Response:
+    """Frappe 16 REST v1 DataError envelope from report_error() and _make_logs_v1()."""
+    message = f"Field not permitted in query: {fieldname}"
+    message_log_entry = {
+        "message": message,
+        "title": "Message",
+        "indicator": "red",
+        "raise_exception": 1,
+        "__frappe_exc_id": "customer-lifecycle-regression",
+    }
+    return httpx.Response(
+        417,
+        json={
+            "exc_type": "DataError",
+            "_server_messages": json.dumps([json.dumps(message_log_entry)]),
+        },
+    )
 
 
 def authorizer() -> AgencyAuthorizer:
@@ -735,36 +754,54 @@ def test_a_permission_refusal_on_the_deal_probe_stops_provisioning_before_any_wr
 
 
 class _LacksTheDealField(FakeFrappeSite):
-    """A Site whose Customer has no `crm_deal` field, answered the way Frappe answers it."""
+    """A Site whose metadata validator rejects the absent Customer.crm_deal field."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.missing_field_probes: list[str] = []
 
     def handle(self, request: Any) -> Any:
         fields = str(request.url.params.get("fields") or "")
         if request.url.path == f"/api/resource/{CUSTOMER}" and "crm_deal" in fields:
             self.requests.append((request.method, request.url.path, dict(request.url.params), None))
-            return httpx.Response(
-                500,
-                json={
-                    "exc_type": "OperationalError",
-                    "exception": "(1054, \"Unknown column 'tabCustomer.crm_deal' in 'field list'\")",
-                },
-            )
+            self.missing_field_probes.append(fields)
+            return frappe_metadata_missing_field_response("crm_deal")
         return super().handle(request)
 
 
 def test_a_site_that_lacks_the_deal_field_still_onboards_by_organization_identity(tmp_path):
-    """A genuinely absent field is a capability limitation, not a reason to refuse the customer."""
+    """An existing Customer is adopted when Frappe rejects only the crm_deal metadata field."""
     fake = _populate(_LacksTheDealField())
+    fake.rows[CUSTOMER].append(
+        {
+            "name": "CUST-NEW",
+            "customer_name": CUSTOMER_NAME,
+            CUSTOMER_ORGANIZATION_FIELD: ORGANIZATION,
+        }
+    )
     registry = registry_with_customer(tmp_path)
 
     returned = provision(fake, registry)
 
     rows = customer_rows(fake)
     assert len(rows) == 1
+    assert rows[0]["name"] == "CUST-NEW"
     assert rows[0][CUSTOMER_ORGANIZATION_FIELD] == ORGANIZATION
-    assert returned.agency.erpnext_customer == str(rows[0]["name"])
-    # The reverse link is not written, because the Site has nowhere to put it.
+    assert returned.agency.erpnext_customer == "CUST-NEW"
+    assert fake.missing_field_probes
+    assert all(json.loads(fields) == ["name", "crm_deal"] for fields in fake.missing_field_probes)
+    assert any(CUSTOMER_ORGANIZATION_FIELD in read for read in identity_reads(fake))
+    # No reverse Customer.crm_deal field exists, so no Customer-side write is attempted.
     assert rows[0].get("crm_deal") in (None, "")
-    assert deal_row(fake)[ERP_NEXT_CUSTOMER_FIELD] == returned.agency.erpnext_customer
+    assert not any(
+        method == "PUT" and path.startswith(f"/api/resource/{CUSTOMER}/")
+        for method, path, _params, _payload in fake.requests
+    )
+    assert deal_row(fake)[ERP_NEXT_CUSTOMER_FIELD] == "CUST-NEW"
+    # The Deal and persistent registry agree on the adopted Customer.
+    assert registry.get(CUSTOMER_ID) == returned
+    assert registry.get(CUSTOMER_ID).agency.erpnext_customer == "CUST-NEW"
+    assert registry.get(CUSTOMER_ID).agency.crm_deal == DEAL
 
 
 # -- 11: the competing CRM hook is refused -----------------------------
@@ -797,14 +834,9 @@ def test_a_site_without_the_organization_identity_field_refuses_to_identify_a_cu
     fake = site()
     bound = agency(fake)
     assert bound.customer_organization_identity_supported() is True
-    # The Site's own missing-column answer: MariaDB 1054, returned by Frappe as an OperationalError.
-    fake.overrides["/api/resource/Customer"] = lambda _request: httpx.Response(
-        500,
-        json={
-            "exc_type": "OperationalError",
-            "exception": "(1054, \"Unknown column 'tabCustomer.platform_crm_organization' in "
-            "'field list'\")",
-        },
+    # Frappe rejects the Organization identity field during metadata validation.
+    fake.overrides["/api/resource/Customer"] = lambda _request: frappe_metadata_missing_field_response(
+        CUSTOMER_ORGANIZATION_FIELD
     )
     assert bound.customer_organization_identity_supported() is False
     with pytest.raises(AgencyRequestRefused):

@@ -496,33 +496,33 @@ class FrappeClient(HttpAdapter):
                 doctype, [], fields=["name", fieldname], limit=1, order_by="modified desc"
             )
         except ExternalServiceError as exc:
-            if _names_a_missing_field(exc):
+            if _names_a_missing_field(exc, fieldname):
                 return False
             raise
         return True
 
 
-#: What a Site says when a query names a column the DocType's table does not have.
-#:
-#: Frappe does not check list fields against the DocType: the query reaches the database, and MariaDB
-#: answers with error 1054, "Unknown column 'tabCustomer.field' in 'field list'", which Frappe returns
-#: as an OperationalError - a 5xx, so it arrives here as a transient failure rather than a validation
-#: one. Nothing else in the adapters' error mapping produces that text, and the other ways a probe can
-#: fail do not: a missing DocType is a 404, a refused credential a 401 or 403, an unreadable answer a
-#: MalformedResponse. That makes it the one signal a field-absence answer can be read from.
-MISSING_FIELD_SIGNATURES: tuple[str, ...] = ("Unknown column", "1054")
+def _names_a_missing_field(error: ExternalServiceError, fieldname: str) -> bool:
+    """Whether Frappe metadata validation rejected exactly the requested field.
 
+    GET /api/resource/<doctype> reaches frappe.client.get_list(), whose validate_args() calls
+    reportview.validate_fields(). A field absent from DocType metadata is raised as DataError
+    (HTTP 417). The REST v1 response carries exc_type="DataError" and its message in
+    _server_messages; when traceback disclosure is enabled, exception contains the final
+    DataError line instead. Accept only those exact structured signatures.
 
-def _names_a_missing_field(error: ExternalServiceError) -> bool:
-    """Whether the Site positively said the queried field is not on the DocType."""
-    if error.status_code == 404:
-        # A 404 is the DocType missing, not the field. That is a different answer, and not one this
-        # probe may read as "the field is absent".
+    MariaDB OperationalError 1054 is deliberately not treated as field absence: it means
+    metadata accepted the field but the physical table column is missing, a separate schema
+    failure that must propagate.
+    """
+    if error.status_code != 417 or error.code != "DataError":
         return False
-    message = str(error)
-    return any(signature in message for signature in MISSING_FIELD_SIGNATURES)
 
-
+    expected = f"Field not permitted in query: {fieldname}"
+    return error.message in {
+        f"417: {expected}",
+        f"417: frappe.exceptions.DataError: {expected}",
+    }
 def _same_authority(left: OperationAuthorizer, right: OperationAuthorizer) -> bool:
     """Whether two authorizers describe the same boundary, Site and subject."""
     if left is right:
