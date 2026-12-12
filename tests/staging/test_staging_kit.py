@@ -265,12 +265,44 @@ class FakeSite:
                     roles = sorted(set(roles) | {"Stock User"})
                 if self.missing_role_remains and roles:
                     roles = roles[:-1]
-                companies = (
-                    sorted(current.get("companies") or [])
-                    if self.ignore_company_update
-                    else sorted(entry["companies"])
-                )
-                self.state[entry["user"]] = {"roles": roles, "companies": companies}
+                previous_rows = self._permission_rows(entry["user"])
+                if self.ignore_company_update:
+                    permission_rows = previous_rows
+                else:
+                    by_company = {}
+                    for row in previous_rows:
+                        by_company.setdefault(str(row.get("for_value") or ""), []).append(dict(row))
+                    permission_rows = []
+                    for index, company in enumerate(sorted(entry["companies"])):
+                        existing = by_company.get(company, [])
+                        if existing:
+                            row = existing.pop(0)
+                            row.update({
+                                "user": entry["user"],
+                                "allow": "Company",
+                                "for_value": company,
+                                "apply_to_all_doctypes": 1,
+                                "applicable_for": None,
+                                "is_default": 0,
+                                "hide_descendants": 1,
+                            })
+                        else:
+                            row = {
+                                "name": f"UP-{entry['user']}-{index}",
+                                "user": entry["user"],
+                                "allow": "Company",
+                                "for_value": company,
+                                "apply_to_all_doctypes": 1,
+                                "applicable_for": None,
+                                "is_default": 0,
+                                "hide_descendants": 1,
+                            }
+                        permission_rows.append(row)
+                self.state[entry["user"]] = {
+                    "roles": roles,
+                    "company_permissions": permission_rows,
+                    "companies": sorted(row["for_value"] for row in permission_rows),
+                }
             self.apply_called = True
             response = {
                 "applied": [entry["user"] for entry in entries],
@@ -661,13 +693,22 @@ def test_deploy_captures_the_previous_state_before_it_changes_anything(tmp_path)
 
 def test_a_step_is_journalled_before_it_is_sent_and_confirmed_after(tmp_path):
     fake = FakeSite(state={})
-    journal = deploy_module.deploy(config(), operator=fake, journal_path=tmp_path / "journal.json")
-    assert journal.entries[0].state == deploy_module.CONFIRMED
-    assert journal.entries[0].verified_by == "user_state + isolation read-back"
+    journal_path = tmp_path / "journal.json"
+    journal = deploy_module.deploy(config(), operator=fake, journal_path=journal_path)
+    entry = journal.entries[0]
+    assert entry.state == deploy_module.CONFIRMED
+    assert entry.verified_by == "user_state + isolation read-back"
     assert fake.state["finplat-agency@staging.example.test"]["companies"] == [
         "Acme Trading LLC",
         "Beta Logistics LLC",
     ]
+    user = "finplat-agency@staging.example.test"
+    assert set(entry.readback) == set(journal.snapshot)
+    assert entry.changes[user]["roles"]["added"] == ["Accounts User", "Sales User"]
+    assert len(entry.changes[user]["company_permissions"]["created"]) == 2
+    written = json.loads(journal_path.read_text(encoding="utf-8"))
+    assert written["entries"][0]["readback"] == entry.readback
+    assert written["entries"][0]["changes"] == entry.changes
 
 
 @pytest.mark.parametrize(
@@ -748,6 +789,20 @@ def test_rollback_round_trips_every_company_permission_attribute(tmp_path):
     journal = deploy_module.deploy(config(), operator=fake)
     captured = journal.snapshot[user]["company_permissions"]
     assert captured == [permission]
+    changes = journal.entries[0].changes[user]["company_permissions"]
+    assert changes["changed"] == [{
+        "before": permission,
+        "after": {
+            **permission,
+            "apply_to_all_doctypes": 1,
+            "applicable_for": None,
+            "is_default": 0,
+            "hide_descendants": 1,
+        },
+    }]
+    assert len(changes["created"]) == 1
+    assert changes["created"][0]["for_value"] == "Beta Logistics LLC"
+    assert changes["removed"] == []
     deploy_module.rollback(journal, operator=fake)
     assert fake._user_state(user) == {
         "roles": ["Accounts User"],
