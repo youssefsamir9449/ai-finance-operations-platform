@@ -294,7 +294,7 @@ class FakeFrappeSite:
         return [
             (method, path, payload)
             for method, path, _params, payload in self.requests
-            if method in {"POST", "PUT", "DELETE"}
+            if method in {"POST", "PUT", "DELETE"} and path != COMPLETE_READ_PATH
         ]
 
     def created(self, doctype: str) -> list[dict[str, Any]]:
