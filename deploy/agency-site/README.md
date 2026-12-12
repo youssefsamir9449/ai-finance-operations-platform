@@ -130,9 +130,13 @@ export AGENCY_BASE_URL=http://127.0.0.1:8000
 bash deploy/agency-site/validate.sh
 ```
 
-The validator checks the actual app Git SHAs, Bench-installed app list, required CRM DocTypes,
-Python imports, CRM Deal event registration, the `/crm` route rule, the exact approved
-`ERPNext CRM Settings` values, and an HTTP response from the running CRM route. It is read-only.
+The validator first verifies that the Bench path is outside this repository and has the expected
+Bench structure. It checks the exact host and Bench Python patches, Bench CLI, Node, Yarn, MariaDB
+client and Redis versions, then verifies all three app Git SHAs and the Agency Site's installed-app
+list. Through the live Site database connection it also verifies the MariaDB server version and its
+required charset, collation and server settings. It then checks the required CRM DocTypes, Python
+imports, CRM Deal event registration, the `/crm` route rule, the exact approved `ERPNext CRM Settings`
+values, and an HTTP response from the running CRM route. It is read-only.
 It does not create CRM records or mutate customer data.
 
 ### What is not locked
