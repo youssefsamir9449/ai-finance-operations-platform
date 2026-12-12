@@ -683,8 +683,13 @@ def test_the_extension_is_a_complete_app_package():
     assert (EXTENSION / "patches.txt").is_file()
     hooks = (EXTENSION / "hooks.py").read_text(encoding="utf-8")
     assert "app_version" in hooks
+    assert "app_description" in hooks
+    assert "app_title" in hooks
     init = (EXTENSION / "__init__.py").read_text(encoding="utf-8")
     assert '__version__ = "0.2.0"' in init
+    package = (root / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'dynamic = ["version", "dependencies"]' in package
+    assert 'version = {attr = "finance_platform_staging.__version__"}' in package
 
 
 def test_the_extension_hooks_install_no_fixtures_and_no_scheduler():
@@ -696,7 +701,7 @@ def test_the_extension_hooks_install_no_fixtures_and_no_scheduler():
         for target in node.targets
         if isinstance(target, ast.Name)
     }
-    assert assigned == {"app_name", "app_title", "app_version"}
+    assert assigned == {"app_name", "app_title", "app_description", "app_version"}
 
 
 # -- C11 and C12 from real evidence ------------------------------------
