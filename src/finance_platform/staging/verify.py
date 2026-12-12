@@ -1,20 +1,12 @@
-"""Verify: the Site-dependent gates, and the only statuses they can honestly report.
-
-Each gate is a list of checks that have to be taken *on the Site*. When the Site cannot be reached the
-gate is `BLOCKED`; when a check was taken and failed the gate is `OPEN`; when every check was taken and
-passed the gate is `CLOSED`. Nothing here can turn an unreachable Site into a pass, and the gates that
-are not Site verifications are refused rather than guessed at.
-"""
+"""Site-dependent release gates with strict response and provenance semantics."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Callable, Mapping
-
 import json
-from pathlib import Path
+from dataclasses import dataclass
+from typing import Mapping
 
-from finance_platform.domain.gl import GL_ENTRY_FIELDS, UnsupportedTreatment, expected_gl, verify_gl
+from finance_platform.domain.gl import GL_ENTRY_FIELDS
 from finance_platform.domain.precision import (
     CurrencyPrecision,
     PrecisionConfiguration,
@@ -22,13 +14,14 @@ from finance_platform.domain.precision import (
     resolve_gl_entry_precision,
 )
 from finance_platform.staging.config import NON_SITE_GATES, StagingConfig
-from finance_platform.staging.site import SiteOperator, SiteUnavailable
+from finance_platform.staging.site import (
+    HttpSiteOperator,
+    SiteOperator,
+    SiteUnavailable,
+    is_authenticated_live_site,
+)
 
-#: The documented precision contract. The kit asks the Site the question the platform asks it, for each
-#: GL Entry amount field, and re-derives the answer rather than reading a field it hopes is there.
 PRECISION_METHOD = "finance_platform.api.get_company_gl_precision"
-
-#: The GL rows are read with every field the expected-effect contract uses, in a stable order.
 GL_ENTRY = "GL Entry"
 GL_FIELDS = list(GL_ENTRY_FIELDS)
 GL_PAGE_SIZE = 100
@@ -38,6 +31,17 @@ CLOSED = "CLOSED"
 OPEN = "OPEN"
 BLOCKED = "BLOCKED"
 IMPLEMENTED_NOT_VERIFIED = "IMPLEMENTED_NOT_VERIFIED"
+
+_PERMISSION_FIELDS = (
+    "name",
+    "user",
+    "allow",
+    "for_value",
+    "apply_to_all_doctypes",
+    "applicable_for",
+    "is_default",
+    "hide_descendants",
+)
 
 
 @dataclass(frozen=True)
@@ -53,77 +57,185 @@ class GateResult:
     status: str
     checks: tuple[GateCheck, ...]
     reason: str = ""
+    origin: str = "no-site"
 
     @property
     def closed(self) -> bool:
         return self.status == CLOSED
 
 
-def _site_read(
-    operator: SiteOperator, doctype: str, *, filters: list[list], fields: list[str]
-) -> list[dict]:
-    return operator.read(doctype, filters=filters, fields=fields)
+def _users_argument(config: StagingConfig) -> str:
+    from finance_platform.staging.deploy import users_argument
+
+    return json.dumps(users_argument(config), sort_keys=True)
+
+
+def _roles_answer(answer: object, *, user: str) -> list[str]:
+    if not isinstance(answer, list) or not all(isinstance(role, str) and role for role in answer):
+        raise SiteUnavailable(f"user_roles for {user} did not return a list of role names")
+    if len(answer) != len(set(answer)):
+        raise SiteUnavailable(f"user_roles for {user} returned duplicate role names")
+    return answer
+
+
+def _permission_contract(user: str, expected_companies: set[str], answer: object) -> tuple[bool, str]:
+    if not isinstance(answer, list):
+        raise SiteUnavailable(f"company_permissions for {user} did not return a list")
+    actual_companies: list[str] = []
+    invalid: list[str] = []
+    for index, row in enumerate(answer):
+        if not isinstance(row, Mapping) or any(field not in row for field in _PERMISSION_FIELDS):
+            raise SiteUnavailable(
+                f"company_permissions for {user} returned an incomplete permission row at index {index}"
+            )
+        value = str(row.get("for_value") or "")
+        actual_companies.append(value)
+        if row.get("user") != user or row.get("allow") != "Company":
+            invalid.append(f"{value or index}: wrong permission identity")
+        if row.get("apply_to_all_doctypes") not in (1, True):
+            invalid.append(f"{value}: not global across DocTypes")
+        if row.get("applicable_for") not in (None, ""):
+            invalid.append(f"{value}: scoped to {row.get('applicable_for')}")
+        if row.get("is_default") not in (0, False):
+            invalid.append(f"{value}: marked default")
+        if row.get("hide_descendants") not in (1, True):
+            invalid.append(f"{value}: descendants are visible")
+        if not isinstance(row.get("name"), str) or not row.get("name"):
+            invalid.append(f"{value}: missing permission identity")
+    missing = sorted(expected_companies - set(actual_companies))
+    unexpected = sorted(set(actual_companies) - expected_companies)
+    duplicates = sorted(value for value in set(actual_companies) if actual_companies.count(value) > 1)
+    ok = not (missing or unexpected or duplicates or invalid) and len(actual_companies) == len(expected_companies)
+    detail = (
+        "exact global Company permissions verified"
+        if ok
+        else f"missing {missing}, unexpected {unexpected}, duplicates {duplicates}, invalid {sorted(invalid)}"
+    )
+    return ok, detail
 
 
 def a18(config: StagingConfig, operator: SiteOperator) -> list[GateCheck]:
-    """A18: the integration users' roles, Company isolation and the absence of privileged grants."""
+    """A18: exact integration roles, exact global Company permissions and safe read-back."""
     checks: list[GateCheck] = []
+    users_json = _users_argument(config)
+    expected_users = {user.name for user in config.users}
+    expected_companies = {company.name for company in config.companies}
+
     for user in config.users:
-        roles = operator.call(
-            f"{config.extension.name}.user_roles", params={"user": user.name}
+        answer = operator.call(
+            f"{config.extension.name}.api.user_roles",
+            params={"user": user.name},
         )
-        held = {str(role) for role in (roles or [])}
+        roles = _roles_answer(answer, user=user.name)
+        held = set(roles)
         missing = sorted(set(user.roles) - held)
         extra = sorted(held - set(user.roles))
+        privileged = sorted(held & {"System Manager", "Administrator"})
         checks.append(
             GateCheck(
                 f"roles:{user.name}",
-                not missing and not extra,
-                "roles match the configuration"
-                if not missing and not extra
-                else f"missing {missing}, unexpected {extra}",
+                not missing and not extra and not privileged,
+                "roles exactly match the configured set"
+                if not missing and not extra and not privileged
+                else f"missing {missing}, unexpected {extra}, privileged {privileged}",
             )
         )
-    isolation = operator.call(
-        f"{config.extension.name}.company_isolation",
-        params={"users": [user.name for user in config.users]},
+
+    permissions = operator.call(
+        f"{config.extension.name}.api.company_permissions",
+        params={"users": users_json},
     )
-    checks.append(
-        GateCheck(
-            "company_isolation",
-            bool(isolation and isolation.get("isolated")),
-            "each integration user is restricted to its Company"
-            if isolation and isolation.get("isolated")
-            else f"not isolated: {isolation!r}",
+    if not isinstance(permissions, Mapping) or set(permissions) != expected_users:
+        raise SiteUnavailable("company_permissions returned missing or unexpected integration users")
+    for user in config.users:
+        ok, detail = _permission_contract(
+            user.name, expected_companies, permissions[user.name]
         )
+        checks.append(GateCheck(f"company_permissions:{user.name}", ok, detail))
+
+    isolation = operator.call(
+        f"{config.extension.name}.api.isolation",
+        params={"users": users_json},
     )
+    if not isinstance(isolation, Mapping):
+        raise SiteUnavailable("isolation did not return an object")
+    if not isinstance(isolation.get("isolated"), bool):
+        raise SiteUnavailable("isolation did not return a boolean isolated value")
+    per_user = isolation.get("per_user")
+    if not isinstance(per_user, Mapping) or set(per_user) != expected_users:
+        raise SiteUnavailable("isolation returned missing or unexpected per-user results")
+    for user in config.users:
+        item = per_user[user.name]
+        if not isinstance(item, Mapping):
+            raise SiteUnavailable(f"isolation for {user.name} is not an object")
+        required = {"ok", "expected", "actual", "missing", "unexpected", "duplicates", "invalid"}
+        if not required.issubset(item) or not isinstance(item.get("ok"), bool):
+            raise SiteUnavailable(f"isolation for {user.name} has an invalid response schema")
+        for field in ("expected", "actual", "missing", "unexpected", "duplicates", "invalid"):
+            if not isinstance(item.get(field), list):
+                raise SiteUnavailable(f"isolation for {user.name} returned malformed {field}")
+        if not all(isinstance(row, Mapping) for row in item["expected"] + item["actual"]):
+            raise SiteUnavailable(f"isolation for {user.name} returned malformed permission objects")
+        checks.append(
+            GateCheck(
+                f"isolation:{user.name}",
+                item["ok"],
+                "the extension confirms exact Company isolation"
+                if item["ok"]
+                else f"missing {item['missing']}, unexpected {item['unexpected']}, "
+                     f"duplicates {item['duplicates']}, invalid {item['invalid']}",
+            )
+        )
+    if isolation["isolated"] != all(item["ok"] for item in per_user.values()):
+        raise SiteUnavailable("isolation summary contradicts its per-user results")
+
+    state = operator.call(
+        f"{config.extension.name}.api.user_state",
+        params={"users": users_json},
+    )
+    if not isinstance(state, Mapping) or set(state) != expected_users:
+        raise SiteUnavailable("user_state returned missing or unexpected integration users")
+    for user in config.users:
+        item = state[user.name]
+        if not isinstance(item, Mapping):
+            raise SiteUnavailable(f"user_state for {user.name} is not an object")
+        roles = _roles_answer(item.get("roles"), user=user.name)
+        role_ok = set(roles) == set(user.roles)
+        state_permissions_ok, state_permissions_detail = _permission_contract(
+            user.name, expected_companies, item.get("company_permissions")
+        )
+        checks.append(
+            GateCheck(
+                f"user_state:{user.name}",
+                role_ok and state_permissions_ok,
+                "roles and permission state read back exactly"
+                if role_ok and state_permissions_ok
+                else f"roles {roles!r}; {state_permissions_detail}",
+            )
+        )
+        if item["company_permissions"] != permissions[user.name]:
+            raise SiteUnavailable(f"user_state and company_permissions disagree for {user.name}")
     return checks
 
 
 def c10(config: StagingConfig, operator: SiteOperator) -> list[GateCheck]:
-    """C10 is not verified by this kit, and says so instead of answering.
-
-    A single-use claim, a refused replay and one winner out of concurrent claims are properties of the
-    platform's approval store and the Site's posting path together. This kit has neither a durable
-    approval store to claim in nor a posting it may make, so the check cannot be taken here.
-    """
     raise SiteUnavailable(
-        "C10 needs the platform's durable approval store and a posted document on a real Site; this "
-        "kit can read a Site but cannot exercise either, so the check cannot be taken"
+        "C10 is BLOCKED: the durable approval store and atomic posting-claim path are not available "
+        "to this staging kit"
     )
 
 
-def _posting(config: StagingConfig):  # type: ignore[no-untyped-def]
+def _posting(config: StagingConfig):
     if config.posting is None:
         raise SiteUnavailable(
-            "no posting under test is configured, so there is no voucher whose ledger effect could be "
-            "verified"
+            "no posting under test is configured, so there is no voucher whose ledger effect could be verified"
         )
     return config.posting
 
 
-def _precision(operator: SiteOperator, posting) -> tuple[CurrencyPrecision, Mapping, Mapping]:  # type: ignore[no-untyped-def]
-    """The Site's own answer for both GL Entry amount fields, re-derived and required to agree."""
+def _precision(
+    operator: SiteOperator, posting
+) -> tuple[CurrencyPrecision, Mapping, Mapping]:
     answers = {}
     for field_name in ("debit", "credit"):
         answer = operator.call(
@@ -152,7 +264,7 @@ def _precision(operator: SiteOperator, posting) -> tuple[CurrencyPrecision, Mapp
     return resolved, answers["debit"], answers["credit"]
 
 
-def _gl_filters(posting) -> list[list]:  # type: ignore[no-untyped-def]
+def _gl_filters(posting) -> list[list]:
     return [
         ["voucher_type", "=", posting.voucher_type],
         ["voucher_no", "=", posting.voucher_no],
@@ -160,35 +272,93 @@ def _gl_filters(posting) -> list[list]:  # type: ignore[no-untyped-def]
     ]
 
 
-def _complete_gl(operator: SiteOperator, posting) -> tuple[list[dict], int, bool, int]:  # type: ignore[no-untyped-def]
-    """Every GL row for the voucher, with the count before, the probe after, and the count again.
+def _voucher_state(operator: SiteOperator, posting) -> GateCheck:
+    rows = operator.read(
+        posting.voucher_type,
+        filters=[["name", "=", posting.voucher_no]],
+        fields=["name", "company", "docstatus"],
+        limit=2,
+    )
+    if not rows:
+        raise SiteUnavailable(
+            f"{posting.voucher_type} {posting.voucher_no} is not available on the Site"
+        )
+    if len(rows) != 1 or not isinstance(rows[0], Mapping):
+        raise SiteUnavailable(
+            f"{posting.voucher_type} {posting.voucher_no} did not resolve to exactly one voucher"
+        )
+    voucher = rows[0]
+    if not all(field in voucher for field in ("name", "company", "docstatus")):
+        raise SiteUnavailable("the voucher response lacks name, Company or docstatus")
+    problems = []
+    if voucher["name"] != posting.voucher_no:
+        problems.append(f"returned voucher name {voucher['name']!r}")
+    if voucher["company"] != posting.company:
+        problems.append(f"Company {voucher['company']!r}, expected {posting.company!r}")
+    docstatus = voucher["docstatus"]
+    if isinstance(docstatus, bool) or docstatus not in (1, "1"):
+        problems.append(f"docstatus {docstatus!r}, expected Submitted (1)")
+    return GateCheck(
+        "voucher:identity_and_submitted",
+        not problems,
+        "the configured voucher is submitted for the configured Company and DocType"
+        if not problems
+        else "; ".join(problems),
+    )
 
-    A single read cannot prove a set is complete, so the walk is the one the platform's GL reader does:
-    count, pages in a stable order, one row probed past the count, and the count re-read.
-    """
+
+def _complete_gl(
+    operator: SiteOperator, posting
+) -> tuple[list[dict], int, bool, int]:
+    """Count, read every bounded page, probe beyond the end, then re-count."""
     filters = _gl_filters(posting)
     initial = operator.count(GL_ENTRY, filters=filters)
+    if isinstance(initial, bool) or not isinstance(initial, int) or initial < 0:
+        raise SiteUnavailable(f"the Site returned an invalid GL count {initial!r}")
+    if initial == 0:
+        raise SiteUnavailable(
+            f"{posting.voucher_type} {posting.voucher_no} has zero GL Entry rows; "
+            "an empty set is not posting evidence"
+        )
     if initial > GL_MAX_ROWS:
         raise SiteUnavailable(
             f"the Site reports {initial} GL rows for {posting.voucher_no}, beyond the {GL_MAX_ROWS} "
-            "this contract reads in full"
+            "row verification limit"
         )
+
     rows: list[dict] = []
+    names: set[str] = set()
     while len(rows) < initial:
+        requested = min(GL_PAGE_SIZE, initial - len(rows))
         page = operator.read(
             GL_ENTRY,
             filters=filters,
             fields=GL_FIELDS,
-            limit=min(GL_PAGE_SIZE, initial - len(rows)),
+            limit=requested,
             limit_start=len(rows),
             order_by="name asc",
         )
+        if not isinstance(page, list) or not all(isinstance(row, Mapping) for row in page):
+            raise SiteUnavailable("the GL paged read returned a malformed page")
         if not page:
             raise SiteUnavailable(
-                f"the Site reported {initial} GL rows for {posting.voucher_no} and returned "
-                f"{len(rows)}; the set is incomplete"
+                f"the Site reported {initial} GL rows for {posting.voucher_no} but the paged read "
+                f"stopped at {len(rows)}"
             )
+        if len(page) > requested:
+            raise SiteUnavailable(
+                f"the GL page returned {len(page)} rows when at most {requested} were requested"
+            )
+        for row in page:
+            if not row.get("name") or str(row["name"]) in names:
+                raise SiteUnavailable("the GL paged read returned a row with no identity or a duplicate")
+            names.add(str(row["name"]))
+            if row.get("voucher_type") != posting.voucher_type:
+                raise SiteUnavailable("a returned GL row belongs to a different voucher type")
+            if row.get("voucher_no") != posting.voucher_no:
+                raise SiteUnavailable("a returned GL row belongs to a different voucher")
         rows.extend(dict(row) for row in page)
+
     beyond = operator.read(
         GL_ENTRY,
         filters=filters,
@@ -197,88 +367,48 @@ def _complete_gl(operator: SiteOperator, posting) -> tuple[list[dict], int, bool
         limit_start=initial,
         order_by="name asc",
     )
+    if not isinstance(beyond, list) or not all(isinstance(row, Mapping) for row in beyond):
+        raise SiteUnavailable("the GL extra-row probe returned a malformed response")
+    if len(beyond) > 1:
+        raise SiteUnavailable("the GL extra-row probe exceeded its one-row limit")
     final = operator.count(GL_ENTRY, filters=filters)
+    if isinstance(final, bool) or not isinstance(final, int) or final < 0:
+        raise SiteUnavailable(f"the Site returned an invalid final GL count {final!r}")
     return rows, initial, bool(beyond), final
 
 
-def _snapshot(posting) -> Mapping:  # type: ignore[no-untyped-def]
-    path = Path(posting.snapshot_path)
-    if not path.is_file():
-        raise SiteUnavailable(
-            f"the approved snapshot at {path} is not available, so the expected effect cannot be "
-            "established"
-        )
-    try:
-        snapshot = json.loads(path.read_text(encoding="utf-8"))
-    except ValueError as exc:
-        raise SiteUnavailable(f"the approved snapshot at {path} is not valid JSON: {exc}") from exc
-    if not isinstance(snapshot, Mapping):
-        raise SiteUnavailable(f"the approved snapshot at {path} is not an object")
-    return snapshot
-
-
 def c11(config: StagingConfig, operator: SiteOperator) -> list[GateCheck]:
-    """C11: the ledger holds the effect the approved snapshot implies, on this Site."""
-    posting = _posting(config)
-    precision, _debit, _credit = _precision(operator, posting)
-    snapshot = _snapshot(posting)
-    checks = [
-        GateCheck(
-            "precision:resolved",
-            True,
-            f"{precision.decimals} decimals from {precision.source}",
-        )
-    ]
-    try:
-        expected = expected_gl(snapshot, precision=precision)
-    except UnsupportedTreatment as exc:
-        raise SiteUnavailable(f"the approved snapshot is not a document this contract models: {exc}") from exc
-    checks.append(GateCheck("expected:computed", True, f"{len(expected)} expected postings"))
+    """C11 cannot be closed without an authoritative durable approval record.
 
-    voucher = operator.read(
-        posting.voucher_type,
-        filters=[["name", "=", posting.voucher_no], ["company", "=", posting.company]],
-        fields=["name", "docstatus"],
+    domain.approvals currently exposes only InMemoryApprovalStore (durable=False). A file path, valid
+    accounting JSON, payload hash computed at verification time, or a Site voucher is not an approval.
+    """
+    _posting(config)
+    raise SiteUnavailable(
+        "C11 is BLOCKED: no authoritative durable ApprovalStore record is available to bind the "
+        "approved snapshot, approval identity, payload hash, customer, Company, voucher and posting claim"
     )
-    if not voucher:
-        raise SiteUnavailable(
-            f"{posting.voucher_type} {posting.voucher_no} is not on the Site in {posting.company}"
-        )
-    docstatus = voucher[0].get("docstatus")
-    checks.append(
-        GateCheck(
-            "posted",
-            str(docstatus) == "1",
-            f"docstatus {docstatus!r} on {posting.voucher_type} {posting.voucher_no}",
-        )
-    )
-
-    rows, initial, probe, final = _complete_gl(operator, posting)
-    checks.append(
-        GateCheck(
-            "gl:complete",
-            len(rows) == initial == final and not probe,
-            f"{len(rows)} row(s) read, count {initial} -> {final}, row past the count: {probe}",
-        )
-    )
-    verification = verify_gl(
-        rows,
-        expected,
-        company=posting.company,
-        voucher_no=posting.voucher_no,
-        precision=precision,
-        voucher_type=posting.voucher_type,
-    )
-    checks.append(GateCheck("gl:matches_expected_effect", verification.verified, verification.detail))
-    return checks
 
 
 def c12(config: StagingConfig, operator: SiteOperator) -> list[GateCheck]:
-    """C12: the precision came from the Site and reproduces, and the GL set is complete for the Company."""
+    """C12: submitted voucher, Site precision, and a non-empty stable complete GL set."""
     posting = _posting(config)
     precision, debit_answer, credit_answer = _precision(operator, posting)
-    checks = [
-        GateCheck("precision:from_site", bool(precision.source), precision.source),
+    voucher_check = _voucher_state(operator, posting)
+    rows, initial, probe, final = _complete_gl(operator, posting)
+
+    foreign = [
+        row for row in rows
+        if str(row.get("company") or "") != posting.company
+        or row.get("voucher_type") != posting.voucher_type
+        or row.get("voucher_no") != posting.voucher_no
+    ]
+    return [
+        GateCheck(
+            "precision:from_site",
+            bool(precision.source),
+            precision.source,
+        ),
         GateCheck(
             "precision:both_fields_agree",
             True,
@@ -291,58 +421,71 @@ def c12(config: StagingConfig, operator: SiteOperator) -> list[GateCheck]:
             f"the Site reported {debit_answer.get('effective_precision')!r} and "
             f"{credit_answer.get('effective_precision')!r}, re-derived {precision.decimals}",
         ),
-    ]
-    rows, initial, probe, final = _complete_gl(operator, posting)
-    foreign = [row for row in rows if str(row.get("company") or "") != posting.company]
-    checks.append(
+        voucher_check,
         GateCheck(
-            "company:every_row_attributed",
+            "company_and_voucher:every_row_attributed",
             not foreign,
-            "every GL row belongs to the Company"
+            "every GL row belongs to the exact configured voucher and Company"
             if not foreign
-            else f"{len(foreign)} row(s) belong to another Company",
-        )
-    )
-    checks.append(
+            else f"{len(foreign)} GL row(s) have incorrect voucher or Company attribution",
+        ),
         GateCheck(
             "count:stable",
             initial == final,
             f"count {initial} -> {final} while the set was read",
-        )
-    )
-    checks.append(
+        ),
         GateCheck(
             "count:complete",
-            len(rows) == final and not probe,
-            f"{len(rows)} row(s) read for a reported {final}, row past the count: {probe}",
-        )
-    )
-    return checks
+            len(rows) == initial == final and not probe,
+            f"{len(rows)} row(s) read, count {initial} -> {final}, extra row: {probe}",
+        ),
+    ]
 
 
-#: The gate profiles this kit can run. C10, C11 and C12 are here so that asking for them says why
-#: they cannot be taken, rather than falling through to "no profile".
 PROFILES = {"A18": a18, "C10": c10, "C11": c11, "C12": c12}
-
-#: Every gate this kit knows by name. A gate outside this set is a usage error, not a BLOCKED gate:
-#: reporting an unknown name as blocked would let a typo look like a gate that exists and could not be
-#: taken.
 KNOWN_GATES = tuple(PROFILES) + tuple(NON_SITE_GATES)
+
+
+def _live_site(operator: SiteOperator, config: StagingConfig) -> bool:
+    if type(operator) is not HttpSiteOperator or operator._client is not None:
+        return False
+    facts = operator.probe()
+    if facts.site.rstrip("/") != config.site_url.rstrip("/"):
+        raise SiteUnavailable(
+            f"authenticated Site identity {facts.site!r} does not match configured {config.site_url!r}"
+        )
+    if facts.major != config.frappe_major:
+        raise SiteUnavailable(
+            f"the Site runs Frappe {facts.major}, expected {config.frappe_major}"
+        )
+    if facts.version_of(config.extension.name) != config.extension.version:
+        raise SiteUnavailable(
+            f"the Site does not report {config.extension.name} {config.extension.version}"
+        )
+    if not is_authenticated_live_site(
+        operator,
+        site_url=config.site_url,
+        frappe_major=config.frappe_major,
+        extension=config.extension.name,
+        extension_version=config.extension.version,
+    ):
+        raise SiteUnavailable("the Site transport did not establish an authenticated live Site identity")
+    return True
 
 
 def verify(
     gate: str, config: StagingConfig, *, operator: SiteOperator | None
 ) -> GateResult:
-    """Take the evidence for one gate, or say precisely why it could not be taken."""
     if gate in NON_SITE_GATES:
         return GateResult(
             gate=gate,
             status=IMPLEMENTED_NOT_VERIFIED,
             checks=(),
             reason=(
-                f"{gate} is not a Site verification: it is evidence about the platform's own stores and "
-                "identity provider, and this kit does not verify it"
+                f"{gate} is not a Site verification: it is evidence about platform stores and identity, "
+                "and this kit does not verify it"
             ),
+            origin="not-applicable",
         )
     profile = PROFILES.get(gate)
     if profile is None:
@@ -355,21 +498,42 @@ def verify(
             status=BLOCKED,
             checks=(),
             reason="no Site operator was configured, so no evidence could be taken",
+            origin="no-site",
         )
+
+    live = False
     try:
+        live = _live_site(operator, config)
         checks = profile(config, operator)
     except SiteUnavailable as exc:
-        return GateResult(gate=gate, status=BLOCKED, checks=(), reason=str(exc))
+        origin = "site" if live else ("test-double" if type(operator) is not HttpSiteOperator else "no-site")
+        reason = str(exc)
+        if origin == "test-double":
+            reason = f"untrusted test-double response; no Site evidence is established: {reason}"
+        return GateResult(
+            gate=gate, status=BLOCKED, checks=(), reason=reason, origin=origin
+        )
+
+    if not live:
+        return GateResult(
+            gate=gate,
+            status=BLOCKED,
+            checks=tuple(checks),
+            reason=(
+                "the checks were exercised against a test double; only the authenticated live Frappe "
+                "15 transport can attest a Site-dependent gate"
+            ),
+            origin="test-double",
+        )
     if checks and all(check.ok for check in checks):
-        return GateResult(gate=gate, status=CLOSED, checks=tuple(checks))
-    # A gate that ran and failed names what failed: an OPEN with no reason is a report an operator
-    # cannot act on, and a check that disappeared is worse than one that failed.
+        return GateResult(gate=gate, status=CLOSED, checks=tuple(checks), origin="site")
     failed = [check.name for check in checks if not check.ok]
     return GateResult(
         gate=gate,
         status=OPEN,
         checks=tuple(checks),
         reason="failing checks: " + ", ".join(failed) if failed else "no check was taken",
+        origin="site",
     )
 
 
