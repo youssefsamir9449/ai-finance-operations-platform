@@ -174,8 +174,34 @@ def a18(config: StagingConfig, operator: SiteOperator) -> list[GateCheck]:
         for field in ("expected", "actual", "missing", "unexpected", "duplicates", "invalid"):
             if not isinstance(item.get(field), list):
                 raise SiteUnavailable(f"isolation for {user.name} returned malformed {field}")
-        if not all(isinstance(row, Mapping) for row in item["expected"] + item["actual"]):
-            raise SiteUnavailable(f"isolation for {user.name} returned malformed permission objects")
+        expected_fields = {
+            "user", "allow", "for_value", "apply_to_all_doctypes",
+            "applicable_for", "is_default", "hide_descendants",
+        }
+        if not all(
+            isinstance(row, Mapping) and expected_fields.issubset(row)
+            for row in item["expected"]
+        ):
+            raise SiteUnavailable(f"isolation for {user.name} returned malformed expected permission objects")
+        if not all(
+            isinstance(row, Mapping) and set(_PERMISSION_FIELDS).issubset(row)
+            for row in item["actual"]
+        ):
+            raise SiteUnavailable(f"isolation for {user.name} returned malformed actual permission objects")
+        expected_values = {company.name for company in config.companies}
+        reported_expected = {str(row.get("for_value") or "") for row in item["expected"]}
+        reported_actual = {str(row.get("for_value") or "") for row in item["actual"]}
+        if reported_expected != expected_values or len(item["expected"]) != len(expected_values):
+            raise SiteUnavailable(f"isolation for {user.name} reported an unexpected expected Company set")
+        if item["actual"] != permissions[user.name]:
+            raise SiteUnavailable(f"isolation and company_permissions disagree for {user.name}")
+        calculated_ok = (
+            reported_actual == expected_values
+            and len(item["actual"]) == len(expected_values)
+            and not any(item[field] for field in ("missing", "unexpected", "duplicates", "invalid"))
+        )
+        if item["ok"] is not calculated_ok:
+            raise SiteUnavailable(f"isolation for {user.name} has a contradictory ok value")
         checks.append(
             GateCheck(
                 f"isolation:{user.name}",
