@@ -109,16 +109,16 @@ def find_purchase_invoice_matches(company=None, bill_no=None, supplier=None):
     company, bill_no, supplier = _match_identity(company, bill_no, supplier)
 
     filters = {"company": company, "bill_no": bill_no, "supplier": supplier}
-    # COUNT is an exact, bounded database aggregate. The document query remains capped at two rows;
-    # if the count says more exist, the response is explicitly overflowed and cannot be adopted.
-    exact_count = frappe.db.count("Purchase Invoice", filters=filters)
+    # One bounded query provides one coherent snapshot. The third row is only an overflow
+    # sentinel; no unbounded result or separate COUNT snapshot is exposed to the caller.
     rows = frappe.get_all(
         "Purchase Invoice",
         filters=filters,
         fields=list(MATCH_FIELDS),
         order_by="name asc",
-        limit_page_length=2,
+        limit_page_length=3,
     )
+    overflow = len(rows) > 2
     matches = [
         {
             "doctype": "Purchase Invoice",
@@ -126,18 +126,17 @@ def find_purchase_invoice_matches(company=None, bill_no=None, supplier=None):
             "company": row.get("company"),
             "docstatus": row.get("docstatus"),
         }
-        for row in rows
+        for row in rows[:2]
     ]
-    overflow = exact_count > 2
-    complete = not overflow and exact_count == len(matches)
     return {
         "contract": MATCH_CONTRACT,
         "authorized": True,
         "company": company,
         "identity": {"bill_no": bill_no, "supplier": supplier},
-        "complete": complete,
+        "complete": not overflow,
         "overflow": overflow,
-        "match_count": exact_count,
+        "match_count": None if overflow else len(matches),
+        "match_count_lower_bound": 3 if overflow else None,
         "matches": matches,
     }
 
@@ -393,6 +392,13 @@ def _database_facts(frappe_major: int) -> tuple[str, str, str]:
         "read uncommitted", "read committed", "repeatable read", "serializable"
     }:
         raise frappe.ValidationError("the active database did not report a recognized transaction isolation level")
+    # PostgreSQL's REPEATABLE READ keeps the transaction snapshot fixed; FOR UPDATE cannot
+    # turn it into a MariaDB-style current read of a row committed after that snapshot. The
+    # duplicate-recovery contract therefore requires statement-level READ COMMITTED on PostgreSQL.
+    if database == "postgres" and normalized_isolation != "read committed":
+        raise frappe.ValidationError(
+            "PostgreSQL identity recovery requires READ COMMITTED transaction isolation"
+        )
     return database, database_version, isolation
 
 
