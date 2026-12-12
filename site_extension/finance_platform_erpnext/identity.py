@@ -81,7 +81,7 @@ def reservation_row(key: str, *, for_update: bool = False) -> dict[str, Any] | N
     The normal preflight lookup remains a consistent read. Duplicate-key recovery must instead use
     for_update=True: MariaDB/InnoDB REPEATABLE READ can otherwise keep this transaction on the
     snapshot established by an earlier read, even though the unique insert has waited for and lost
-    to a committed row. Frappe v15 and v16 expose this option on both supported database adapters.
+    to a committed row. Frappe v15 and v16 expose this option through the database API; the supported ERPNext v15/v16 Site backend is MariaDB.
     """
     row = frappe.db.get_value(
         DOCTYPE,
@@ -162,8 +162,7 @@ def claim(
         # The database rejected the second insert. Recover the transaction, then read the winner.
         frappe.db.rollback(save_point=marker)
         # Roll back before this locking read: PostgreSQL rejects further statements after a
-        # unique violation until the transaction is rolled back to a savepoint. On MariaDB it also
-        # bypasses an older REPEATABLE READ snapshot.
+        # unique violation until the transaction is rolled back to a savepoint. On MariaDB it also bypasses an older REPEATABLE READ snapshot.
         winner = reservation_row(key, for_update=True)
         if winner is None:
             raise ReservationCorrupt(
