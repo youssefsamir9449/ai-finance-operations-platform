@@ -161,10 +161,10 @@ def _restore_original_from_known_test_states(
     known_test_states: list[dict],
     non_company_original: dict,
     *,
-    test_name: str,
+    test_name: str | None = None,
 ) -> None:
     """Restore only when both live permission domains still match a recorded test outcome."""
-    if test_name not in MUTATING_TESTS:
+    if test_name is not None and test_name not in MUTATING_TESTS:
         raise SiteUnavailable("cleanup refused: unknown mutating-test identity")
     expected_users = set(original)
 
@@ -214,7 +214,8 @@ def _restore_original_from_known_test_states(
         )
 
     if current == original_state:
-        _record_live_acceptance_evidence("cleanup", {"test": test_name, "outcome": "original-state-noop", "non_company_baseline_verified": True}, append=True)
+        if test_name is not None:
+            _record_live_acceptance_evidence("cleanup", {"test": test_name, "outcome": "original-state-noop", "non_company_baseline_verified": True}, append=True)
         return
 
     if not any(current == allowed for allowed in allowed_states):
@@ -274,7 +275,8 @@ def _restore_original_from_known_test_states(
             "cleanup could not confirm both the original Company state and original "
             "non-Company User Permission records; manual reconciliation is required"
         )
-    _record_live_acceptance_evidence("cleanup", {"test": test_name, "outcome": "restored-and-independently-verified", "non_company_baseline_verified": True}, append=True)
+    if test_name is not None:
+        _record_live_acceptance_evidence("cleanup", {"test": test_name, "outcome": "restored-and-independently-verified", "non_company_baseline_verified": True}, append=True)
 
 
 def _validate_live_baseline(site: HttpSiteOperator, users_json: str) -> dict:
