@@ -62,21 +62,63 @@ Two things must be verified on a real Site rather than assumed from the setting:
 The second is the one that matters: the platform's own refusal is already tested, and a control that
 only works when the platform is correct is not a control.
 
-## The conditional update, and why the Site owns it
+## Company-scoped conditional update
 
-`finance_platform_staging.company_update.conditional_update` is the only way a Company-scoped document
-is updated. It takes a row lock, reads the Company the lock protects, refuses a foreign or
-unattributed document, refuses a Company reassignment, checks the calling user's own write permission,
-applies an allowlisted field set and answers with the Company it validated - all inside one
-transaction.
+`finance_platform_staging.company_update.conditional_update` is the only way a Company-scoped
+document is updated. On Frappe 15, the method first verifies that the DocType table is InnoDB, then
+loads the document with `frappe.get_doc(doctype, name, for_update=True)`. Frappe's
+`Document.load_from_db()` passes that flag to the database read, so the document object used by the
+operation is loaded by the locking read, not by an ordinary read before or after a separate lock.
 
-It refuses to run on storage whose row locks it cannot establish: it asks the database for the
-DocType's table engine and refuses anything that is not transactional, and it refuses when that
-question cannot be answered. A lock on a MyISAM table is not a lock, and the method says so instead of
-proceeding.
+The Company is checked on that locked object. The Site then checks
+`frappe.has_permission(doctype, "write", doc=document)` against that same object, applies only the
+existing allowlisted fields, and calls normal `document.save()` without bypassing permissions. After
+save, the Company is verified with a second `SELECT ... FOR UPDATE` current read while the first row
+lock is still held. There is no name-only permission check before lock, no ordinary stale reload, and no
+manual commit in the endpoint. An exception leaves Frappe's POST request lifecycle to roll the
+transaction back.
 
-The method has never run on a Site. Until it has, the platform treats it as absent and refuses
-Company-scoped updates.
+The endpoint refuses non-MariaDB storage and any table engine other than InnoDB. Frappe 15's REST v2
+update implementation also uses `frappe.get_doc(..., for_update=True)`; this is the supported locking
+load mechanism, not an assumption that a separate raw lock protects a later ordinary document read.
+
+## Snapshot-consistent complete agency reads
+
+`finance_platform_staging.agency_reads.complete_read` is the one named POST operation used by every
+completeness-required agency pre-read and operation-key reconciliation. It is not a generic RPC. It
+validates the fixed DocType allowlist, field/filter shapes and the 500-row maximum, then reads through
+Frappe's permission-aware `frappe.get_list()` in deterministic `name asc` order. It does not use
+`frappe.get_all()` or unrestricted SQL to retrieve document rows. Frappe's role permissions, User
+Permissions, shares and permission-query hooks therefore remain part of every page query.
+
+The entire walk runs inside that one Frappe POST request and uses one database connection and request
+transaction. The endpoint verifies, at runtime, that:
+
+- the database is MariaDB;
+- the current session isolation is exactly `REPEATABLE READ`;
+- autocommit is disabled and the Frappe request transaction is already active;
+- the requested DocType table and the permission-related tables used by the list query are InnoDB.
+
+Only after all prerequisites are verified does the endpoint read pages. Each page uses the same
+`frappe.get_list()` filters, requested fields and stable `name asc` ordering. Offset pagination is
+safe for this operation because the InnoDB consistent reads in the active Repeatable Read transaction
+observe the same transaction-level snapshot; concurrent inserts and deletes committed after that
+snapshot do not move rows between pages. The endpoint accepts short non-empty pages and advances by
+the number actually returned, but it stops only on an empty page in that same snapshot. It reads one
+row beyond the 500-row cap to refuse an oversized set. Duplicate or missing identities, missing
+requested fields, foreign Company rows, malformed responses, and any unverifiable transaction or
+engine cause the entire operation to refuse. It never returns a partial result as complete.
+
+For Company-scoped DocTypes, the Site independently requires
+`frappe.conf["finance_platform_staging_agency_company"]` to name the agency Company and checks the
+request's Company equality filter against that value. The transport also injects its own bound Company.
+This setting does not replace Frappe User Permissions; the permission-aware list query must still
+enforce the integration user's effective access.
+
+These are the code's required runtime preconditions and intended guarantees, not evidence that a live
+Site satisfies them. No Frappe 15 Site or MariaDB instance has been tested in this PR. A Site whose
+isolation, transaction state or engines cannot be established refuses the complete read. The platform
+does not fall back to separate HTTP count/page calls.
 
 ## Network policy
 
