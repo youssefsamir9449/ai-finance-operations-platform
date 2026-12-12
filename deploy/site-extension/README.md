@@ -25,6 +25,7 @@ The app requires two independent lists in the Site configuration:
 
 ```json
 {
+  "finance_platform_staging_agency_company": "Agency Legal Company",
   "finance_platform_staging_deployment_users": [
     "staging-deployer@example.test"
   ],
@@ -79,11 +80,48 @@ Callers must use these fully qualified method names and arguments:
 | `finance_platform_staging.api.non_company_permissions` | `users` | Complete, identity-preserving non-Company User Permission rows for the exact allowlisted targets. |
 | `finance_platform_staging.api.mariadb_runtime` | none | Fixed MariaDB version, session isolation, locking-table engines and selected User Permission BTREE index metadata. Refuses non-MariaDB Sites. |
 | `finance_platform_staging.api.apply_permissions` | `users` | Converges roles and Company User Permission rows. |
+| `finance_platform_staging.company_update.conditional_update` | `doctype`, `name`, `values`, `company` | POST-only, lock-first update of one allowlisted Company-scoped document; checks permission against the locked document and verifies Company with a locking current read. |
+| `finance_platform_staging.agency_reads.complete_read` | `doctype`, `filters`, `fields`, `company`, `max_rows`, `page_size` | POST-only permission-aware complete read; returns all matching rows from one verified MariaDB InnoDB Repeatable Read snapshot or refuses. |
 | `finance_platform_staging.api.restore_state` | `state`, `expected_current` | POST-only compare-and-swap restore; returns `{restored}` or HTTP 409 without mutation. |
 
 The `users` value is a JSON list of structured objects with `user`, `roles` and `companies`. Every
 method that accepts target users verifies the requested set against the Site-side allowlist. The restore
 method independently validates that its snapshot covers exactly that same target set.
+
+The `finance_platform_staging_agency_company` setting is a separate Site-side authority for
+Company-scoped agency operations. It must be one non-empty Company name and must match the agency's
+transport binding. The complete-read endpoint refuses when the setting is missing or differs; it does
+not trust a Company supplied only by the client.
+
+## Agency complete reads and conditional updates
+
+The agency's completeness-required pre-reads use only
+`finance_platform_staging.agency_reads.complete_read`. This endpoint accepts the fixed agency DocType
+allowlist and bounded equality/like filters and fields validated against Frappe metadata. It uses
+`frappe.get_list()`, not `frappe.get_all()`, so document permissions, User Permissions, shares and
+permission-query hooks remain active. It returns at most 500 rows in `name asc` order or refuses. It
+does not expose arbitrary RPC, arbitrary SQL or caller-controlled ordering.
+
+The complete-read endpoint proves its own prerequisites on the active request connection before
+reading document rows: MariaDB, session `REPEATABLE READ`, autocommit disabled, an already-active
+Frappe request transaction, and InnoDB for the DocType and permission tables. It then executes every
+page through `frappe.get_list()` in that same request transaction. The stable InnoDB consistent-read
+snapshot is the basis for the completeness guarantee; a separate count or a new HTTP request is not.
+A short non-empty page advances by the number of rows actually returned. Only an empty page in the
+same snapshot completes the walk. Any unavailable or malformed prerequisite, foreign Company row,
+duplicate/missing identity, omitted requested field or result over 500 rows refuses the entire call.
+
+The conditional-update endpoint uses Frappe 15's supported
+`frappe.get_doc(doctype, name, for_update=True)` locking load. It checks Company and document-level
+write permission against that same locked object, applies only the existing field allowlist, calls
+normal `save()`, then verifies Company with a `SELECT ... FOR UPDATE` current read. It does not load
+the save object before the lock, bypass permissions, reload through an ordinary consistent read, or
+commit manually. Both endpoints rely on the Frappe POST request lifecycle to commit on success and roll
+back on an uncaught failure.
+
+These are code-level requirements and fail-closed checks, not a claim that a real Site has passed them.
+The complete-read and conditional-update methods must be exercised on a real Frappe 15 / MariaDB InnoDB
+Site before Gate A18 can close.
 
 ## Frappe 15 Company User Permissions
 
