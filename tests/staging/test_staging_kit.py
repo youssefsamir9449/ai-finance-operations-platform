@@ -1484,6 +1484,8 @@ def _load_site_extension_api(
             values = tuple(values or ())
             normalized = " ".join(query.split())
             events.append(("sql", normalized))
+            if "VERSION()" in normalized:
+                return [{"server_version": "10.11.8-MariaDB", "isolation": isolation}]
             if "@@transaction_isolation" in normalized:
                 return [{"isolation": isolation}]
             if "information_schema.STATISTICS" in normalized:
@@ -2544,3 +2546,119 @@ def test_evidence_rejects_an_offline_result_paired_with_a_test_double():
             config(), (result,), operator=FakeSite(state=converged_state())
         )
 
+
+
+def test_site_extension_mariadb_diagnostic_reuses_the_validated_index_selection(monkeypatch):
+    original, expected_current = _cas_fixture_states()
+    api, _, events = _load_site_extension_api(monkeypatch, expected_current)
+    answer = api.mariadb_runtime()
+
+    assert answer == {
+        "db_type": "mariadb",
+        "server_version": "10.11.8-MariaDB",
+        "transaction_isolation": "REPEATABLE-READ",
+        "table_engines": {
+            "tabUser": "INNODB",
+            "tabHas Role": "INNODB",
+            "tabUser Permission": "INNODB",
+        },
+        "user_permission_index": {
+            "index_name": "user",
+            "index_type": "BTREE",
+            "columns": ["user"],
+        },
+    }
+    metadata_reads = [
+        event[1] for event in events
+        if event[0] == "sql" and "information_schema.STATISTICS" in event[1]
+    ]
+    assert len(metadata_reads) == 1
+    assert "TABLE_SCHEMA = DATABASE()" in metadata_reads[0]
+    assert "TABLE_NAME = 'tabUser Permission'" in metadata_reads[0]
+
+
+def test_site_extension_mariadb_diagnostic_refuses_other_database_engines(monkeypatch):
+    _, expected_current = _cas_fixture_states()
+    api, _, events = _load_site_extension_api(
+        monkeypatch, expected_current, db_type="postgres", isolation="read committed"
+    )
+
+    with pytest.raises(api.frappe.ValidationError, match="unavailable on database engine postgres"):
+        api.mariadb_runtime()
+
+    assert not any(
+        event[0] == "sql" and ("VERSION()" in event[1] or "information_schema.STATISTICS" in event[1])
+        for event in events
+    )
+
+
+def test_site_extension_non_company_permission_read_is_allowlisted_and_complete(monkeypatch):
+    _, expected_current = _cas_fixture_states()
+    api, _, _ = _load_site_extension_api(monkeypatch, expected_current)
+    agency = "finplat-agency@staging.example.test"
+    customer = "finplat-customer@staging.example.test"
+    users = [
+        {"user": agency, "roles": ["Accounts User"], "companies": ["Acme Trading LLC"]},
+        {"user": customer, "roles": ["Sales User"], "companies": ["Beta Logistics LLC"]},
+    ]
+    rows = {
+        agency: [{
+            "name": "UP-TERRITORY-AGENCY",
+            "user": agency,
+            "allow": "Territory",
+            "for_value": "North",
+            "apply_to_all_doctypes": 1,
+            "applicable_for": None,
+            "is_default": 0,
+            "hide_descendants": 1,
+        }],
+        customer: [],
+    }
+    calls = []
+
+    def fake_get_all(doctype, *, filters, fields, order_by):
+        calls.append((doctype, filters, fields, order_by))
+        return rows[filters["user"]]
+
+    api.frappe.get_all = fake_get_all
+    answer = api.non_company_permissions(users=json.dumps(users))
+
+    assert answer == rows
+    assert calls == [
+        (
+            "User Permission",
+            {"user": user, "allow": ["!=", "Company"]},
+            [
+                "name", "user", "allow", "for_value", "apply_to_all_doctypes",
+                "applicable_for", "is_default", "hide_descendants",
+            ],
+            "name asc",
+        )
+        for user in (agency, customer)
+    ]
+
+
+@pytest.mark.parametrize("endpoint", ["mariadb_runtime", "non_company_permissions"])
+def test_new_live_read_endpoints_require_the_deployment_principal(monkeypatch, endpoint):
+    _, expected_current = _cas_fixture_states()
+    api, _, events = _load_site_extension_api(monkeypatch, expected_current)
+    api.frappe.session.user = "ordinary-user@example.test"
+
+    with pytest.raises(api.frappe.PermissionError):
+        if endpoint == "mariadb_runtime":
+            api.mariadb_runtime()
+        else:
+            api.non_company_permissions(users=json.dumps([
+                {
+                    "user": "finplat-agency@staging.example.test",
+                    "roles": ["Accounts User"],
+                    "companies": ["Acme Trading LLC"],
+                },
+                {
+                    "user": "finplat-customer@staging.example.test",
+                    "roles": ["Sales User"],
+                    "companies": ["Beta Logistics LLC"],
+                },
+            ]))
+
+    assert not any(event[0] in {"user.save", "permission.delete", "permission.insert"} for event in events)
