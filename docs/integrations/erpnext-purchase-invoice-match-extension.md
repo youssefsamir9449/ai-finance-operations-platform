@@ -149,8 +149,15 @@ List API to decide whether a new invoice can be created.
 - Zero matches plus a validated `complete: true` response is the only result that may proceed to the
   existing durable idempotent create path.
 - Exactly one match is eligible for adoption only if its row is Draft; the platform then re-reads the
-  exact document through the same authorized customer client and validates DocType, name, Company and
-  exact integer Draft status again.
+  exact document through the same authorized customer client and validates exact DocType, name,
+  immutable Company, `bill_no`, `supplier` and integer Draft status again. The endpoint's echoed
+  identity is not used as a substitute for checking those two fields on the actual fresh document.
+- A previously completed idempotency key also triggers a fresh read and the same exact
+  DocType/name/Company/`bill_no`/`supplier`/Draft checks against the current logical operation.
+- The create response is checked for DocType, valid document name, immutable Company, the exact
+  `bill_no` and `supplier`, and integer Draft status before a successful result is returned. A
+  response identity mismatch after POST leaves the idempotency outcome `uncertain`; it cannot be
+  retried as a fresh create.
 - Multiple matches, Submitted or Cancelled matches, malformed lifecycle states, or a candidate that
   changes before read-back are refused. No second invoice is created.
 - Missing method (404), denied method (403), server failure, malformed response, missing capability,
