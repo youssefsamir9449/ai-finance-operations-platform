@@ -12,7 +12,7 @@ import sys
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from datetime import datetime, timezone
-from typing import Any, Iterator, Mapping, cast
+from typing import Any, Iterator, Mapping, cast, Collection
 
 from finance_platform.domain.ids import new_correlation_id
 

@@ -21,7 +21,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from enum import Enum
-from typing import Any, Callable, Mapping, Protocol
+from typing import Any, Callable, Mapping, Protocol, cast
 
 from finance_platform.domain.canonical import (
     CANONICAL_VERSION,
@@ -884,7 +884,7 @@ def _money(value: Any) -> str:
 def _grand_total(financial: Mapping[str, Any]) -> Any:
     totals = financial.get("totals")
     if isinstance(totals, Mapping):
-        return totals.get("grand_total", "0")
+        return cast("Mapping[str, Any]", totals).get("grand_total", "0")
     return "0"
 
 
