@@ -157,8 +157,12 @@ The `users` argument is a JSON list of objects:
 
 The Site method accepts only the exact target set registered independently in Site configuration. It
 rejects missing, additional or unknown targets, protected identities, roles outside the extension's
-assignable-role allowlist, and Companies that do not exist. The caller's authority does not turn it into a
-general-purpose user-administration endpoint.
+assignable-role allowlist, and Companies that do not exist. The staging configuration uses the same
+`ASSIGNABLE_ROLES` set as the extension, and contract tests compare both sets. Before the first mutation,
+the extension also checks every target's baseline roles: if any current role is outside that allowlist,
+deployment is refused without changing any target. This ensures the captured role snapshot remains
+restorable through the same restricted API. The caller's authority does not turn it into a general-purpose
+user-administration endpoint.
 
 ## Site-side principals and target allowlist
 
