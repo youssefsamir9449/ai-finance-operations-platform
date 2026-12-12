@@ -16,6 +16,13 @@ on:
         description: "Run the database-backed concurrency tests on a self-hosted Frappe bench runner"
         type: boolean
         default: false
+      database_engine:
+        description: "Database engine configured on the selected Frappe Bench Site"
+        type: choice
+        options:
+          - mariadb
+          - postgres
+        default: mariadb
 
 permissions:
   contents: read
@@ -56,6 +63,7 @@ jobs:
     # race is closed, so it never runs on the hosted runner and it never reports a skip as success.
     if: github.event_name == 'workflow_dispatch' && inputs.run_concurrency
     runs-on: [self-hosted, frappe-bench]
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - name: Run the database-backed concurrency tests
@@ -65,6 +73,9 @@ jobs:
           FINPLAT_FRAPPE_COMPANY: ${{ vars.FINPLAT_FRAPPE_COMPANY }}
           FINPLAT_FRAPPE_SUPPLIER: ${{ vars.FINPLAT_FRAPPE_SUPPLIER }}
           FINPLAT_FRAPPE_INTEGRATION_USER: ${{ vars.FINPLAT_FRAPPE_INTEGRATION_USER }}
+          FINPLAT_EXPECTED_DB: ${{ inputs.database_engine }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_SHA: ${{ github.sha }}
         run: |
           python -m pytest tests/integration/test_purchase_invoice_identity_concurrency.py \
             -m live -q --junitxml=concurrency.xml
@@ -75,8 +86,15 @@ jobs:
           import sys
           import xml.etree.ElementTree as ET
 
-          root = ET.parse("concurrency.xml").getroot()
-          suite = root if root.tag == "testsuite" else root[0]
+          from pathlib import Path
+          report = Path("concurrency.xml")
+          if not report.is_file():
+              sys.exit("the requested Bench test run produced no JUnit report")
+          root = ET.parse(report).getroot()
+          suites = [root] if root.tag == "testsuite" else list(root.iter("testsuite"))
+          if not suites:
+              sys.exit("the requested Bench test run produced an empty JUnit report")
+          suite = suites[0]
           skipped = int(suite.get("skipped") or 0)
           failures = int(suite.get("failures") or 0) + int(suite.get("errors") or 0)
           print(f"tests={suite.get('tests')} failures={failures} skipped={skipped}")
@@ -84,7 +102,14 @@ jobs:
               sys.exit("the concurrency tests failed")
           if skipped:
               sys.exit(
-                  "the concurrency tests skipped: no bench was configured, so nothing about the race "
-                  "was proven. This gate stays open."
+                  "the concurrency tests skipped: the requested database-backed checks did not execute. "
+                  "This gate stays open."
               )
           PY
+      - name: Preserve real database evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: purchase-invoice-concurrency-${{ inputs.database_engine }}-${{ github.run_id }}
+          path: concurrency.xml
+          if-no-files-found: warn
