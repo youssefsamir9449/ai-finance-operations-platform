@@ -80,6 +80,18 @@ EXTENSION_API_CONTRACT: dict[str, ExtensionEndpoint] = {
         authorization="Authenticated Frappe Desk/System User in the deployment-principal list; targets must match the integration allowlist",
         mutating=False,
     ),
+    "non_company_permissions": ExtensionEndpoint(
+        arguments=("users",),
+        response="exact map[user, list[complete non-Company User Permission row]]",
+        authorization="Authenticated Frappe Desk/System User in the deployment-principal list; targets must match the integration allowlist",
+        mutating=False,
+    ),
+    "mariadb_runtime": ExtensionEndpoint(
+        arguments=(),
+        response="fixed MariaDB version, isolation, locking-table engines and selected User Permission BTREE index metadata",
+        authorization="Authenticated Frappe Desk/System User in the deployment-principal list",
+        mutating=False,
+    ),
     "apply_permissions": ExtensionEndpoint(
         arguments=("users",),
         response="{applied: list[user], state: exact read-back map}",
