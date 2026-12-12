@@ -363,21 +363,15 @@ def _reservation_schema() -> tuple[list[str], list[str]]:
 
 def _database_facts(frappe_major: int) -> tuple[str, str, str]:
     database = str(frappe.db.db_type or "").lower()
-    if database == "mariadb":
-        rows = frappe.db.sql(
-            "SELECT VERSION() AS database_version, @@transaction_isolation AS transaction_isolation",
-            as_dict=True,
+    if database != "mariadb":
+        raise frappe.ValidationError(
+            "ERPNext on Frappe v15/v16 requires the supported MariaDB database; PostgreSQL is not supported"
         )
-        minimum = (10, 6, 6) if frappe_major == 15 else (11, 8, 0)
-    elif database == "postgres":
-        rows = frappe.db.sql(
-            "SELECT current_setting('server_version') AS database_version, "
-            "current_setting('transaction_isolation') AS transaction_isolation",
-            as_dict=True,
-        )
-        minimum = (9, 0, 0)
-    else:
-        raise frappe.ValidationError("the active database engine is not supported by the identity contract")
+    rows = frappe.db.sql(
+        "SELECT VERSION() AS database_version, @@transaction_isolation AS transaction_isolation",
+        as_dict=True,
+    )
+    minimum = (10, 6, 6) if frappe_major == 15 else (11, 8, 0)
     if len(rows) != 1:
         raise frappe.ValidationError("the active database did not report its server version and isolation level")
     database_version = str(rows[0].get("database_version") or "")
@@ -392,13 +386,6 @@ def _database_facts(frappe_major: int) -> tuple[str, str, str]:
         "read uncommitted", "read committed", "repeatable read", "serializable"
     }:
         raise frappe.ValidationError("the active database did not report a recognized transaction isolation level")
-    # PostgreSQL's REPEATABLE READ keeps the transaction snapshot fixed; FOR UPDATE cannot
-    # turn it into a MariaDB-style current read of a row committed after that snapshot. The
-    # duplicate-recovery contract therefore requires statement-level READ COMMITTED on PostgreSQL.
-    if database == "postgres" and normalized_isolation != "read committed":
-        raise frappe.ValidationError(
-            "PostgreSQL identity recovery requires READ COMMITTED transaction isolation"
-        )
     return database, database_version, isolation
 
 
