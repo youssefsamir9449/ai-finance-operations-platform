@@ -56,7 +56,11 @@ from finance_platform.onboarding.customer_lifecycle import (
 )
 from finance_platform.security.authorization import AgencyAuthorizer, AgencyContext
 from finance_platform.storage.sql_registry import SqlClientRegistry
-from tests.frappe_fake import COMPLETE_READ_PATH, FakeFrappeSite
+from tests.frappe_fake import (
+    COMPLETE_READ_PATH,
+    FakeFrappeSite,
+    frappe_metadata_missing_field_response,
+)
 from tests.harness import agency_actor
 
 SITE = "https://agency.frappe.test"
@@ -67,25 +71,6 @@ OTHER_ORGANIZATION = "Another Org"
 DEAL = "CRM-DEAL-0001"
 OTHER_DEAL = "CRM-DEAL-0002"
 CUSTOMER_NAME = "Acme Trading LLC"
-
-def frappe_metadata_missing_field_response(fieldname: str) -> httpx.Response:
-    """Frappe 16 REST v1 DataError envelope from report_error() and _make_logs_v1()."""
-    message = f"Field not permitted in query: {fieldname}"
-    message_log_entry = {
-        "message": message,
-        "title": "Message",
-        "indicator": "red",
-        "raise_exception": 1,
-        "__frappe_exc_id": "customer-lifecycle-regression",
-    }
-    return httpx.Response(
-        417,
-        json={
-            "exc_type": "DataError",
-            "_server_messages": json.dumps([json.dumps(message_log_entry)]),
-        },
-    )
-
 
 def authorizer() -> AgencyAuthorizer:
     return AgencyAuthorizer(AgencyContext(actor=agency_actor(), site=SITE, company=AGENCY))

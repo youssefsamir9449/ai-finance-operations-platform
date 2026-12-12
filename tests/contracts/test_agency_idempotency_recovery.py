@@ -20,7 +20,7 @@ from finance_platform.integrations.erpnext.agency import (
     AgencyErpNext,
     AgencySiteTransport,
 )
-from tests.frappe_fake import FakeFrappeSite
+from tests.frappe_fake import FakeFrappeSite, frappe_metadata_missing_field_response
 from tests.harness import agency_actor
 
 AGENCY = "Agency Studio LLC"
@@ -37,9 +37,7 @@ def site_without_the_platform_key() -> FakeFrappeSite:
 
     def handle(request):  # type: ignore[no-untyped-def]
         if "platform_operation_key" in request.url.params.get("fields", ""):
-            return httpx.Response(
-                417, json={"exc_type": "ValidationError", "exception": "Unknown column"}
-            )
+            return frappe_metadata_missing_field_response("platform_operation_key")
         if request.method == "POST":
             posts.append(request.url.path)
             raise httpx.ReadTimeout("timed out", request=request)

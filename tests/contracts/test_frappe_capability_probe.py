@@ -23,7 +23,7 @@ from finance_platform.integrations.base import (
 )
 from finance_platform.integrations.erpnext.agency import AgencySiteTransport
 from finance_platform.security.authorization import AgencyAuthorizer, AgencyContext
-from tests.frappe_fake import FakeFrappeSite
+from tests.frappe_fake import FakeFrappeSite, frappe_metadata_missing_field_response
 from tests.harness import agency_actor
 
 SITE = "https://agency.frappe.test"
@@ -52,31 +52,6 @@ def transport(fake: FakeFrappeSite) -> AgencySiteTransport:
 
 def answering(fake: FakeFrappeSite, response: httpx.Response) -> None:
     fake.overrides["/api/resource/Customer"] = lambda _request: response
-
-
-def frappe_metadata_missing_field_response(
-    fieldname: str,
-    *,
-    include_exception: bool = False,
-    message: str | None = None,
-) -> httpx.Response:
-    """The v1 error envelope built by report_error() and _make_logs_v1() in Frappe 16."""
-    error_message = message if message is not None else f"Field not permitted in query: {fieldname}"
-    message_log_entry: dict[str, Any] = {
-        "message": error_message,
-        "title": "Message",
-        "indicator": "red",
-        "raise_exception": 1,
-        "__frappe_exc_id": "capability-probe-regression",
-    }
-    body: dict[str, Any] = {
-        "exc_type": "DataError",
-        "_server_messages": json.dumps([json.dumps(message_log_entry)]),
-    }
-    if include_exception:
-        # report_error() includes the final traceback line when disclosure is enabled.
-        body["exception"] = f"frappe.exceptions.DataError: {error_message}"
-    return httpx.Response(417, json=body)
 
 
 def operational_error_response(exception: str) -> httpx.Response:

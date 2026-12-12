@@ -31,7 +31,7 @@ from finance_platform.integrations.frappe_crm.client import (
     FrappeCrmClient,
 )
 from finance_platform.storage.sql_idempotency import SqlIdempotencyStore
-from tests.frappe_fake import FakeFrappeSite
+from tests.frappe_fake import FakeFrappeSite, frappe_metadata_missing_field_response
 from tests.harness import agency_actor
 
 AGENCY = "Agency Studio LLC"
@@ -181,9 +181,7 @@ def test_the_operation_key_is_not_sent_when_the_site_does_not_support_it():
     def handle(request):  # type: ignore[no-untyped-def]
         fields = request.url.params.get("fields", "")
         if "platform_operation_key" in fields:
-            return httpx.Response(
-                417, json={"exc_type": "ValidationError", "exception": "Unknown column"}
-            )
+            return frappe_metadata_missing_field_response("platform_operation_key")
         return original(request)
 
     site.handle = handle  # type: ignore[assignment]
