@@ -76,10 +76,10 @@ def redact(value: Any, _depth: int = 0) -> Any:
                 if str(key).lower() in REDACTED_KEYS
                 else redact(item, _depth + 1)
             )
-            for key, item in value.items()
+            for key, item in cast("Mapping[object, object]", value).items()
         }
     if isinstance(value, (list, tuple, set)):
-        return [redact(item, _depth + 1) for item in value]
+        return [redact(item, _depth + 1) for item in cast("Collection[object]", value)]
     return value
 
 

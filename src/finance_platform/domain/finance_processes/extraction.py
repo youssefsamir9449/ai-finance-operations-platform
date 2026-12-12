@@ -250,7 +250,7 @@ def _normalise_text(text: str) -> str:
 
 
 def _read_amounts(line: str) -> list[str]:
-    values = []
+    values: list[str] = []
     for match in _AMOUNT.finditer(line):
         token = match.group(0)
         if re.fullmatch(r"\d{1,2}[/.]\d{1,2}[/.]\d{2,4}", token):

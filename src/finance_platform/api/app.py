@@ -7,7 +7,7 @@ is a domain service today; its HTTP surface lands with the vertical slice (docs/
 from __future__ import annotations
 
 import uuid
-from typing import Callable
+from typing import Callable, cast
 
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
@@ -70,7 +70,7 @@ def create_app(
         correlation_id = incoming or f"fin-{uuid.uuid4().hex}"
         token = bind_correlation_id(correlation_id)
         try:
-            response: Response = await call_next(request)
+            response: Response = cast("Response", await call_next(request))
         finally:
             reset_correlation_id(token)
         response.headers[CORRELATION_HEADER] = correlation_id

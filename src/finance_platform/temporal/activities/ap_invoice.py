@@ -45,7 +45,6 @@ from finance_platform.domain.finance_processes.ap_invoice import (
     SupplierInvoicePayload,
     ValidationResult,
     ValidationSummary,
-    UnrepresentableDocument,
     approval_subject,
     draft_matches_snapshot,
     financial_projection_of_document,
@@ -117,7 +116,9 @@ class APInvoiceActivities:
     policy: ValidationPolicy = field(default_factory=ValidationPolicy)
     #: Keyed by (customer, process): a process id is not globally unique, so two customers' process
     #: 1 must not share one evidence chain.
-    _evidence: dict[tuple[str, str], EvidenceLog] = field(default_factory=dict)
+    _evidence: dict[tuple[str, str], EvidenceLog] = field(
+        default_factory=dict[tuple[str, str], EvidenceLog]
+    )
 
     # -- helpers ---------------------------------------------------------
     def _evidence_log(self, request: APInvoiceRequest) -> EvidenceLog:

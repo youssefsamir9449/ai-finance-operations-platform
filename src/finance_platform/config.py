@@ -209,13 +209,13 @@ class ReadinessReport:
     """
 
     environment: str
-    states: dict[str, str] = field(default_factory=dict)
+    states: dict[str, str] = field(default_factory=dict[str, str])
     required_missing: tuple[str, ...] = ()
-    capabilities: dict[str, str] = field(default_factory=dict)
-    capability_reasons: dict[str, str] = field(default_factory=dict)
-    capability_details: dict[str, str] = field(default_factory=dict)
+    capabilities: dict[str, str] = field(default_factory=dict[str, str])
+    capability_reasons: dict[str, str] = field(default_factory=dict[str, str])
+    capability_details: dict[str, str] = field(default_factory=dict[str, str])
     capability_missing: tuple[str, ...] = ()
-    dependencies: dict[str, str] = field(default_factory=dict)
+    dependencies: dict[str, str] = field(default_factory=dict[str, str])
     dependency_missing: tuple[str, ...] = ()
     probe: str = ReadinessState.NOT_PROBED.value
     capability_probe_required: bool = False
