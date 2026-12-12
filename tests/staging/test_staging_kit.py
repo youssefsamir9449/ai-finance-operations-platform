@@ -2781,3 +2781,161 @@ def test_preflight_validates_the_new_non_company_permission_and_mariadb_contract
     }
     usable, detail = preflight_module._answer_is_usable("mariadb_runtime", unsafe_index, cfg)
     assert not usable and "safe BTREE index" in detail
+
+def test_mariadb_runtime_prefers_transaction_isolation_when_both_names_exist(monkeypatch):
+    _, expected_current = _cas_fixture_states()
+    api, _, events = _load_site_extension_api(
+        monkeypatch,
+        expected_current,
+        isolation_vars={
+            "transaction_isolation": "REPEATABLE-READ",
+            "tx_isolation": "READ-COMMITTED",
+        },
+    )
+
+    result = api.mariadb_runtime()
+
+    assert result["transaction_isolation"] == "REPEATABLE-READ"
+    probes = [
+        query for kind, query in events
+        if kind == "sql" and "SHOW SESSION VARIABLES LIKE" in query
+    ]
+    assert probes == ["SHOW SESSION VARIABLES LIKE 'transaction_isolation'"]
+
+
+def test_mariadb_runtime_falls_back_to_tx_isolation_when_current_name_is_absent(monkeypatch):
+    _, expected_current = _cas_fixture_states()
+    api, _, events = _load_site_extension_api(
+        monkeypatch,
+        expected_current,
+        isolation_vars={"tx_isolation": "repeatable_read"},
+    )
+
+    result = api.mariadb_runtime()
+
+    assert result["transaction_isolation"] == "REPEATABLE-READ"
+    probes = [
+        query for kind, query in events
+        if kind == "sql" and "SHOW SESSION VARIABLES LIKE" in query
+    ]
+    assert probes == [
+        "SHOW SESSION VARIABLES LIKE 'transaction_isolation'",
+        "SHOW SESSION VARIABLES LIKE 'tx_isolation'",
+    ]
+
+
+def test_mariadb_runtime_refuses_when_neither_isolation_variable_exists(monkeypatch):
+    _, expected_current = _cas_fixture_states()
+    api, _, events = _load_site_extension_api(monkeypatch, expected_current, isolation_vars={})
+
+    with pytest.raises(api.frappe.ValidationError, match="exposes neither transaction_isolation nor tx_isolation"):
+        api.mariadb_runtime()
+
+    assert not any("VERSION()" in query or "information_schema.STATISTICS" in query
+                   for kind, query in events if kind == "sql")
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        [{"Variable_name": "transaction_isolation", "Value": ""}],
+        [{"Variable_name": "transaction_isolation"}],
+        [{}, {}],
+        "malformed",
+    ],
+)
+def test_mariadb_runtime_refuses_empty_or_malformed_isolation_metadata(monkeypatch, result):
+    _, expected_current = _cas_fixture_states()
+    api, _, events = _load_site_extension_api(
+        monkeypatch,
+        expected_current,
+        isolation_results={"transaction_isolation": result},
+        isolation_vars={"tx_isolation": "REPEATABLE-READ"},
+    )
+
+    with pytest.raises(api.frappe.ValidationError, match="malformed|ambiguous"):
+        api.mariadb_runtime()
+
+    probes = [
+        query for kind, query in events
+        if kind == "sql" and "SHOW SESSION VARIABLES LIKE" in query
+    ]
+    assert probes == ["SHOW SESSION VARIABLES LIKE 'transaction_isolation'"]
+
+
+def test_mariadb_runtime_does_not_fallback_after_a_variable_discovery_sql_error(monkeypatch):
+    _, expected_current = _cas_fixture_states()
+    api, _, events = _load_site_extension_api(
+        monkeypatch,
+        expected_current,
+        isolation_vars={"tx_isolation": "REPEATABLE-READ"},
+        isolation_query_errors={"transaction_isolation": RuntimeError("connection lost")},
+    )
+
+    with pytest.raises(api.frappe.ValidationError, match="discovery failed.*no compatibility fallback"):
+        api.mariadb_runtime()
+
+    probes = [
+        query for kind, query in events
+        if kind == "sql" and "SHOW SESSION VARIABLES LIKE" in query
+    ]
+    assert probes == ["SHOW SESSION VARIABLES LIKE 'transaction_isolation'"]
+
+
+def test_restore_locking_path_uses_the_same_legacy_isolation_discovery_helper(monkeypatch):
+    original, expected_current = _cas_fixture_states()
+    api, state, events = _load_site_extension_api(
+        monkeypatch,
+        expected_current,
+        isolation_vars={"tx_isolation": "REPEATABLE-READ"},
+    )
+
+    result = api.restore_state(
+        state=json.dumps(original),
+        expected_current=json.dumps(expected_current),
+    )
+
+    assert result == {"restored": original}
+    probes = [
+        query for kind, query in events
+        if kind == "sql" and "SHOW SESSION VARIABLES LIKE" in query
+    ]
+    assert probes == [
+        "SHOW SESSION VARIABLES LIKE 'transaction_isolation'",
+        "SHOW SESSION VARIABLES LIKE 'tx_isolation'",
+    ]
+    assert any(kind == "sql" and "FORCE INDEX" in query and "FOR UPDATE" in query
+               for kind, query in events)
+
+
+@pytest.mark.parametrize("isolation", ["READ-COMMITTED", "SNAPSHOT"])
+def test_restore_refuses_isolation_other_than_repeatable_read_before_any_mutation(monkeypatch, isolation):
+    original, expected_current = _cas_fixture_states()
+    api, state, events = _load_site_extension_api(
+        monkeypatch,
+        expected_current,
+        isolation_vars={"transaction_isolation": isolation},
+    )
+    before = json.loads(json.dumps(state))
+
+    with pytest.raises(api.frappe.ValidationError, match="requires MariaDB InnoDB REPEATABLE READ"):
+        api.restore_state(
+            state=json.dumps(original),
+            expected_current=json.dumps(expected_current),
+        )
+
+    assert state == before
+    assert not any(kind in {"user.save", "permission.delete", "permission.insert"}
+                   for kind, *rest in events)
+    assert not any("information_schema.TABLES" in query or "FORCE INDEX" in query
+                   for kind, query in events if kind == "sql")
+
+
+def test_mariadb_isolation_helper_refuses_non_mariadb_database_types(monkeypatch):
+    _, expected_current = _cas_fixture_states()
+    api, _, events = _load_site_extension_api(monkeypatch, expected_current, db_type="postgres")
+
+    with pytest.raises(api.frappe.ValidationError, match="unavailable on database engine postgres"):
+        api._mariadb_session_isolation()
+
+    assert not any(kind == "sql" for kind, *rest in events)
