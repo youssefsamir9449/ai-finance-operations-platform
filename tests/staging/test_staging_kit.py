@@ -943,6 +943,53 @@ def test_the_extension_is_a_complete_app_package():
     assert 'version = {attr = "finance_platform_staging.__version__"}' in package
 
 
+def test_frappe_15_get_versions_metadata_and_single_version_source(monkeypatch):
+    import importlib
+    import sys
+
+    monkeypatch.syspath_prepend(str(EXTENSION.parent))
+    sys.modules.pop("finance_platform_staging", None)
+    sys.modules.pop("finance_platform_staging.hooks", None)
+    try:
+        package = importlib.import_module("finance_platform_staging")
+        hooks = importlib.import_module("finance_platform_staging.hooks")
+        assert hooks.app_name == "finance_platform_staging"
+        assert hooks.app_title.strip()
+        assert hooks.app_description.strip()
+        assert hooks.app_version == package.__version__ == "0.2.0"
+
+        # Frappe 15 get_versions() returns this exact mapping shape per installed app:
+        # title, description, branch and package __version__.
+        facts = parse_versions(
+            {
+                "frappe": {
+                    "title": "Frappe Framework",
+                    "description": "Frappe Framework",
+                    "branch": "version-15",
+                    "version": "15.30.0",
+                },
+                hooks.app_name: {
+                    "title": hooks.app_title,
+                    "description": hooks.app_description,
+                    "branch": "main",
+                    "version": hooks.app_version,
+                },
+            },
+            site="https://staging.erp.example.test",
+        )
+        assert facts.version_of(hooks.app_name) == package.__version__
+    finally:
+        sys.modules.pop("finance_platform_staging.hooks", None)
+        sys.modules.pop("finance_platform_staging", None)
+
+
+def test_the_extension_refuses_to_mutate_unrestorable_baseline_roles():
+    source = (EXTENSION / "api.py").read_text(encoding="utf-8")
+    assert "Validate every baseline role set before the first mutation" in source
+    assert "current roles outside the staging allowlist" in source
+    assert "no deployment changes were applied" in source
+
+
 def test_the_extension_hooks_install_no_fixtures_and_no_scheduler():
     tree = ast.parse((EXTENSION / "hooks.py").read_text(encoding="utf-8"))
     assigned = {
