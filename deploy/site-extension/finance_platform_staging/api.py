@@ -67,7 +67,10 @@ def _integration_allowlist():
 
 
 def _require_authority():
-    """The deployment principal is separate from every integration account."""
+    """Require a Frappe Desk user separately from the Site-side deployment allowlist."""
+    from frappe.permissions import validate_desk_user
+
+    validate_desk_user()
     principal = _session_user()
     if not principal or principal == "Guest":
         _refuse("this method is not available to an unauthenticated caller")
@@ -229,10 +232,10 @@ def _converge_company_permissions(entry):
             doc.is_default = 0
             doc.hide_descendants = 1
             if (
-                int(keeper.get("apply_to_all_doctypes") or 0) != 1
+                not _flag_is(keeper.get("apply_to_all_doctypes"), 1)
                 or keeper.get("applicable_for") not in (None, "")
-                or int(keeper.get("is_default") or 0) != 0
-                or int(keeper.get("hide_descendants") or 0) != 1
+                or not _flag_is(keeper.get("is_default"), 0)
+                or not _flag_is(keeper.get("hide_descendants"), 1)
             ):
                 doc.save(ignore_permissions=True)
             for duplicate in existing[1:]:
