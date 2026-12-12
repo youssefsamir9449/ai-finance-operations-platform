@@ -96,6 +96,23 @@ jobs:
           observed = {item.get("scenario") for item in scenarios or []}
           if not required.issubset(observed):
               sys.exit(f"database evidence omitted required scenarios: {sorted(required - observed)}")
+          expected_counts = {
+              "platform_ensure_vs_platform_ensure": (1, 1),
+              "native_document_insert_vs_atomic_ensure": (1, 1),
+              "explicit_transaction_rollback": (0, 0),
+              "post_rollback_retry": (1, 1),
+          }
+          for name, counts in expected_counts.items():
+              matches = [item for item in scenarios if item.get("scenario") == name]
+              if len(matches) != 1:
+                  sys.exit(f"database evidence must contain one {name} record")
+              persisted = matches[0].get("persisted") or {}
+              actual = (
+                  persisted.get("purchase_invoice_count"),
+                  persisted.get("reservation_count"),
+              )
+              if actual != counts:
+                  sys.exit(f"{name} persisted {actual}, expected {counts}")
           for item in scenarios:
               if (
                   item.get("workflow_run_id") != "${{ github.run_id }}"
