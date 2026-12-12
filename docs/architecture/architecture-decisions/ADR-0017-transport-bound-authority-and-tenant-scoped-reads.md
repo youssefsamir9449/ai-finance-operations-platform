@@ -64,11 +64,14 @@ decision read the target document before the `PUT` and stated the residual: a re
 not a lock, and a Company change in between was closed only by the Site's role permissions. That is
 true and it is not good enough, so the path changed. A Company-scoped document is no longer written
 through the resource routes: the transport refuses that route and sends one named Site-side method,
-which locks the document, checks its Company, refuses a reassignment, checks the caller's write
-permission and applies an allowlisted field set in one transaction. The client validates the Company
-in the answer. A Site without the method refuses the update - fail closed - rather than falling back.
-The atomicity is the Site's transaction, and whether the Site provides it is Gate A18, which needs a
-real Site and is `BLOCKED`.
+which loads it first with Frappe 15's `frappe.get_doc(doctype, name, for_update=True)`,
+checks Company and document-level write permission against that same locked object, applies only the
+existing allowlisted fields and saves normally. It verifies the saved Company with a locking/current
+read while the row lock is still held. It does not check permission by name before locking, load a
+second ordinary document, bypass permissions or commit manually. The client validates the Company in
+the answer. A Site without the method refuses the update - fail closed - rather than falling back.
+The implementation verifies MariaDB and InnoDB; whether the Site actually provides the lock is Gate
+A18, which needs a real Site and is `BLOCKED`.
 
 **2c. The customer Company is derived from the registry, not the invoice.** The activity resolves
 the requested customer and legal-entity code through `ClientRegistry` to a `SiteBindingInfo` with
@@ -89,6 +92,21 @@ request and validate Company attribution. Malformed response shapes remain `GLRe
 a readable row with missing or foreign Company attribution is an isolation refusal surfaced as
 `GLResultIncomplete`; count/page disagreement and extra rows are also incomplete results. No
 malformed or unreadable response is converted to an empty set.
+
+**2e. A complete agency pre-read is one Site snapshot, not a client-side count.** The agency
+`list_complete`, its identity pre-reads and operation-key reconciliation call only the named POST
+operation `finance_platform_staging.agency_reads.complete_read`. That method validates its DocType,
+filters and fields, then pages with permission-aware `frappe.get_list()` inside one active Frappe
+request transaction. Before reading, it requires MariaDB, autocommit off, an already-active transaction,
+session `REPEATABLE READ`, and InnoDB for the DocType and permission tables. Deterministic
+`name asc` pages therefore observe one InnoDB consistent-read snapshot; concurrent inserts and
+deletes committed later cannot shift the set between pages. The method accepts short non-empty pages
+but only completes on an empty page in that same snapshot, and it refuses malformed identities,
+missing fields, foreign Company rows and results above 500. It has no count/page HTTP fallback.
+Company-scoped reads also require the Site-side
+`finance_platform_staging_agency_company` setting to match the transport Company. These are enforced
+runtime prerequisites, not live evidence: A18 remains `BLOCKED` until the methods and same-count
+concurrent-change scenarios pass on a real Frappe 15 / MariaDB Site.
 
 Submit routes are bound to the client's configured API version. V2 uses only the v2 document submit
 route and accepts no caller-supplied document body. V1 uses only `frappe.client.submit` with a
