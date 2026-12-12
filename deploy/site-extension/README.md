@@ -76,6 +76,8 @@ Callers must use these fully qualified method names and arguments:
 | `finance_platform_staging.api.company_permissions` | `users` | Exact user map to full Company User Permission rows. |
 | `finance_platform_staging.api.isolation` | `users` | Strict per-user comparison of expected and actual permission rows. |
 | `finance_platform_staging.api.user_state` | `users` | Exact user map to `{roles, company_permissions}`. |
+| `finance_platform_staging.api.non_company_permissions` | `users` | Complete, identity-preserving non-Company User Permission rows for the exact allowlisted targets. |
+| `finance_platform_staging.api.mariadb_runtime` | none | Fixed MariaDB version, session isolation, locking-table engines and selected User Permission BTREE index metadata. Refuses non-MariaDB Sites. |
 | `finance_platform_staging.api.apply_permissions` | `users` | Converges roles and Company User Permission rows. |
 | `finance_platform_staging.api.restore_state` | `state`, `expected_current` | POST-only compare-and-swap restore; returns `{restored}` or HTTP 409 without mutation. |
 
@@ -86,7 +88,9 @@ method independently validates that its snapshot covers exactly that same target
 ## Frappe 15 Company User Permissions
 
 The extension manages only User Permission rows with `allow="Company"`. Unrelated User Permission rows
-are left untouched.
+are left untouched. The authenticated `non_company_permissions` read returns the complete fixed permission
+fields for the exact Site-side integration allowlist so a live test can compare row identities and values
+before apply, after apply and after restore. It accepts no DocType or field selection from the caller.
 
 The converged row contract is:
 
