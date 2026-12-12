@@ -1229,15 +1229,53 @@ def test_frappe15_rollback_preserves_user_permission_names_and_uses_narrow_autho
     assert "ignore_permissions=False" not in source
     apply = source.split("def apply_permissions(users=None):", 1)[1]
     assert apply.index("_require_authority()") < apply.index("user.save(ignore_permissions=True)")
-    restore = source.split("def restore_state(state=None):", 1)[1]
+    restore = source.split("def restore_state(state=None, expected_current=None):", 1)[1]
     assert restore.index("_require_authority()") < restore.index("_parse_json")
     assert 'set(row) != set(PERMISSION_FIELDS)' in restore
+
+
+def test_site_operator_preserves_structured_frappe_409_conflict_details():
+    import httpx
+    from finance_platform.staging.site import HttpSiteOperator
+
+    class ConflictClient:
+        def request(self, method, url, **kwargs):
+            return httpx.Response(
+                409,
+                json={
+                    "exc_type": "RollbackConflictError",
+                    "_server_messages": json.dumps([
+                        json.dumps({
+                            "message": (
+                                "rollback conflict; no Site state was modified: "
+                                "finplat-agency@staging.example.test: roles changed"
+                            )
+                        })
+                    ]),
+                },
+            )
+
+    operator = HttpSiteOperator(
+        "https://staging.erp.example.test",
+        api_key="test-key",
+        api_secret="test-secret",
+        client=ConflictClient(),
+    )
+    with pytest.raises(SiteUnavailable) as raised:
+        operator.call(
+            "finance_platform_staging.api.restore_state",
+            params={"state": "{}", "expected_current": "{}"},
+        )
+    assert "answered 409" in str(raised.value)
+    assert "RollbackConflictError" in str(raised.value)
+    assert "roles changed" in str(raised.value)
+    assert "no Site state was modified" in str(raised.value)
 
 
 def test_mutating_extension_endpoints_are_post_only():
     source = (EXTENSION / "api.py").read_text(encoding="utf-8")
     apply_prefix = source.split("def apply_permissions(users=None):", 1)[0]
-    restore_prefix = source.split("def restore_state(state=None):", 1)[0]
+    restore_prefix = source.split("def restore_state(state=None, expected_current=None):", 1)[0]
     assert apply_prefix.splitlines()[-1] == '@frappe.whitelist(methods=["POST"])'
     assert restore_prefix.splitlines()[-1] == '@frappe.whitelist(methods=["POST"])'
 
@@ -1255,8 +1293,8 @@ def test_the_extension_separates_deployment_principals_from_target_accounts():
     assert 'INTEGRATION_USERS_KEY = "finance_platform_staging_integration_users"' in source
     assert "set(supplied) != allowlist" in source
     assert "def _require_integration_target(user):" in source
-    assert "def restore_state(state=None):" in source
-    restore = source.split("def restore_state(state=None):", 1)[1]
+    assert "def restore_state(state=None, expected_current=None):" in source
+    restore = source.split("def restore_state(state=None, expected_current=None):", 1)[1]
     assert "_require_integration_target(user)" in restore
 
 
