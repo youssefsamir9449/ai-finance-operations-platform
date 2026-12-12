@@ -163,6 +163,8 @@ def test_the_capability_probe_reads_the_sites_contract():
         ("identity_doctype", "Something Else"),
         ("uniqueness", "a python lock"),
         ("database", "sqlite"),
+        ("database", "postgres"),
+        ("transaction_isolation", "REPEATABLE-READ"),
         ("frappe_version", "17.0.0"),
         ("frappe_version", "not-a-version"),
         ("database_version", "10.5.9-MariaDB"),
