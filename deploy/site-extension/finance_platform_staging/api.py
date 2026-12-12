@@ -372,6 +372,15 @@ def _mariadb_session_isolation():
                 frappe.ValidationError,
             )
 
+        normalized_keys = [str(key).casefold() for key in rows[0]]
+        if (
+            len(normalized_keys) != len(set(normalized_keys))
+            or set(normalized_keys) != {"variable_name", "value"}
+        ):
+            _refuse(
+                f"MariaDB session variable {variable} returned ambiguous or malformed fields",
+                frappe.ValidationError,
+            )
         values = {str(key).casefold(): value for key, value in rows[0].items()}
         returned_name = values.get("variable_name")
         raw_isolation = values.get("value")
