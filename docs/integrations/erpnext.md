@@ -213,10 +213,37 @@ not present in this repository and no customer Site has been verified. Until it 
 response is proven, missing, denied, incomplete or malformed lookup results refuse before create.
 
 A complete no-match response is the only pre-read result that allows the existing idempotent create
-path. One matching Draft may be adopted only after a fresh document read and strict identity,
-Company and integer Draft checks; multiple matches or any non-Draft/invalid row refuse. Previously
-uncertain idempotency records are not converted into new create attempts. This closes the permission-
-filtered-visibility gap in the platform decision path, but not the remaining race between the
+path. Every path that returns an existing or newly created Purchase Invoice to the caller proves all
+of the following against the actual document returned by the Site:
+
+- exact `doctype == "Purchase Invoice"`;
+- exact document `name` matching the selected or recorded remote reference;
+- `company` equal to the immutable registry-derived Company;
+- `bill_no` exactly equal to the current logical operation's expected supplier invoice number;
+- `supplier` exactly equal to the current logical operation's expected ERPNext Supplier document name;
+- exact Python integer `docstatus == 0`.
+
+For candidate adoption, the complete-match endpoint's echoed identity and candidate row only identify
+a candidate. The adapter re-reads the document through the same authorized client, then checks the
+actual `bill_no` and `supplier` values in addition to DocType, name, Company and Draft status. The
+returned identity values are compared exactly: no trimming, case-folding or normalization makes a
+mismatch acceptable. Missing, empty, non-string or different values refuse adoption.
+
+A previously completed idempotency key is not an exception. The adapter performs a fresh document
+read and compares both business-identity fields against the current operation before returning the
+recorded document. A key whose recorded document belongs to another supplier invoice or Supplier
+remains recorded as succeeded, but the wrong document is not returned and the key is never reset.
+
+The create response receives the same identity validation, as well as the existing DocType/name,
+Company and exact Draft checks, before a successful `DraftResult` is returned. Since the remote POST
+may already have succeeded when the returned document fails validation, the idempotency writer
+records that outcome as `uncertain`, not as safely retryable. Reconciliation may later establish the
+same exact business identity; it cannot turn a mismatch or no-match into permission for a second
+create attempt.
+
+Multiple matches or any non-Draft/invalid row refuse. Previously uncertain idempotency records are
+not converted into new create attempts. This closes the permission-filtered-visibility gap and the
+fresh-read identity mismatch in the platform decision path, but not the remaining race between the
 complete lookup and the subsequent create POST; that TOCTOU limitation needs separate Site-side
 uniqueness/locking and real-Site verification.
 
