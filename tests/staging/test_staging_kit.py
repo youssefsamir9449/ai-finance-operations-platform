@@ -494,6 +494,60 @@ def test_preflight_sends_only_arguments_the_methods_take():
     assert "probe" not in json.dumps(fake.calls)
 
 
+def test_a18_uses_only_the_fully_qualified_extension_contract():
+    fake = FakeSite(state=converged_state())
+    result = verify_module.verify("A18", config(), operator=fake)
+    assert result.status == verify_module.BLOCKED
+    assert result.origin == "test-double"
+    assert all(check.ok for check in result.checks)
+    methods = [method for method, _ in fake.calls]
+    assert methods.count("finance_platform_staging.api.user_roles") == len(config().users)
+    assert "finance_platform_staging.api.company_permissions" in methods
+    assert "finance_platform_staging.api.isolation" in methods
+    assert "finance_platform_staging.api.user_state" in methods
+    assert not any("company_isolation" in method for method in methods)
+    users_payload = next(params["users"] for method, params in fake.calls if method.endswith(".api.isolation"))
+    assert json.loads(users_payload) == deploy_module.users_argument(config())
+
+
+def test_a18_rejects_unexpected_privileged_roles():
+    state = converged_state()
+    user = next(iter(state))
+    state[user]["roles"] = [*state[user]["roles"], "System Manager"]
+    fake = FakeSite(state=state)
+    result = verify_module.verify("A18", config(), operator=fake)
+    role_check = next(check for check in result.checks if check.name == f"roles:{user}")
+    assert not role_check.ok
+    assert result.status == verify_module.BLOCKED
+
+
+def test_a18_rejects_inconsistent_isolation_and_company_permission_endpoints():
+    class ContradictoryIsolation(FakeSite):
+        def call(self, method, *, params=None):
+            if method.endswith(".api.isolation"):
+                users = json.loads((params or {})["users"])
+                per_user = {}
+                for entry in users:
+                    per_user[entry["user"]] = {
+                        "ok": True,
+                        "expected": [],
+                        "actual": [],
+                        "missing": [],
+                        "unexpected": [],
+                        "duplicates": [],
+                        "invalid": [],
+                    }
+                self.calls.append((method, dict(params or {})))
+                return {"isolated": True, "per_user": per_user}
+            return super().call(method, params=params)
+
+    result = verify_module.verify(
+        "A18", config(), operator=ContradictoryIsolation(state=converged_state())
+    )
+    assert result.status == verify_module.BLOCKED
+    assert "unexpected expected Company set" in result.reason
+
+
 def test_preflight_reports_a_method_that_answers_with_the_wrong_shape():
     class WrongShape(FakeSite):
         def call(self, method, *, params=None):  # type: ignore[no-untyped-def]
@@ -782,6 +836,33 @@ def _declared_methods() -> set[str]:
             for decorator in node.decorator_list
         )
     }
+
+
+def test_the_extension_api_parameters_match_the_declared_contract():
+    tree = ast.parse((EXTENSION / "api.py").read_text(encoding="utf-8"))
+    signatures = {
+        node.name: [argument.arg for argument in node.args.args]
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef)
+    }
+    assert signatures["version"] == []
+    assert signatures["user_roles"] == ["user"]
+    assert signatures["company_permissions"] == ["users"]
+    assert signatures["isolation"] == ["users"]
+    assert signatures["user_state"] == ["users"]
+    assert signatures["apply_permissions"] == ["users"]
+    assert signatures["restore_state"] == ["state"]
+
+
+def test_the_extension_separates_deployment_principals_from_target_accounts():
+    source = (EXTENSION / "api.py").read_text(encoding="utf-8")
+    assert 'AUTHORITY_KEY = "finance_platform_staging_deployment_users"' in source
+    assert 'INTEGRATION_USERS_KEY = "finance_platform_staging_integration_users"' in source
+    assert "set(supplied) != allowlist" in source
+    assert "def _require_integration_target(user):" in source
+    assert "def restore_state(state=None):" in source
+    restore = source.split("def restore_state(state=None):", 1)[1]
+    assert "_require_integration_target(user)" in restore
 
 
 def test_the_extension_declares_every_method_the_kit_calls():
