@@ -99,12 +99,14 @@ class Journal:
     entries: tuple[JournalEntry, ...] = ()
     #: The state the Site was in before the first step, so a rollback restores rather than guesses.
     snapshot: Mapping[str, Any] = field(default_factory=dict)
+    snapshot_version: int = 2
 
     def to_json(self) -> dict[str, Any]:
         return {
             "site": self.site,
             "extension": self.extension,
             "extension_version": self.extension_version,
+            "snapshot_version": self.snapshot_version,
             "snapshot": dict(self.snapshot),
             "entries": [asdict(entry) for entry in self.entries],
         }
@@ -118,6 +120,7 @@ class Journal:
             extension_version=self.extension_version,
             entries=(*entries, entry),
             snapshot=self.snapshot,
+            snapshot_version=self.snapshot_version,
         )
 
 
@@ -214,11 +217,36 @@ def _capture_state(operator: SiteOperator, config: StagingConfig) -> dict[str, A
         f"{config.extension.name}.api.user_state",
         params={"users": json.dumps(users_argument(config))},
     )
-    if not isinstance(answer, Mapping) or not answer:
+    expected_users = {user.name for user in config.users}
+    if not isinstance(answer, Mapping) or set(answer) != expected_users:
         raise SiteUnavailable(
-            "the Site did not return the users' current state, so a rollback could not restore it"
+            "the Site did not return the exact integration-user state set, so a rollback could not restore it"
         )
-    return {str(user): dict(state) for user, state in answer.items()}
+    snapshot = {}
+    for user, state in answer.items():
+        if not isinstance(state, Mapping):
+            raise SiteUnavailable(f"the Site returned malformed state for {user}")
+        roles = state.get("roles")
+        permissions = state.get("company_permissions")
+        if not isinstance(roles, list) or not all(isinstance(role, str) for role in roles):
+            raise SiteUnavailable(f"the Site returned malformed roles for {user}")
+        if not isinstance(permissions, list):
+            raise SiteUnavailable(f"the Site returned no complete Company permission rows for {user}")
+        for row in permissions:
+            if not isinstance(row, Mapping) or any(
+                field not in row for field in (
+                    "name", "user", "allow", "for_value", "apply_to_all_doctypes",
+                    "applicable_for", "is_default", "hide_descendants",
+                )
+            ):
+                raise SiteUnavailable(f"the Site returned an incomplete Company permission snapshot for {user}")
+            if row.get("user") != user or row.get("allow") != "Company" or not row.get("name"):
+                raise SiteUnavailable(f"the Site returned a foreign or unidentified permission row for {user}")
+        snapshot[str(user)] = {
+            "roles": sorted(roles),
+            "company_permissions": [dict(row) for row in permissions],
+        }
+    return snapshot
 
 
 def _apply_step(
@@ -251,15 +279,15 @@ def _apply_step(
         )
         _write_journal(journal, journal_path)
         raise
-    verified, detail = _verify_step(operator, config, step)
+    verified, detail, uncertain = _verify_step(operator, config, step)
     journal = journal.with_entry(
         JournalEntry(
             step=step.name,
             method=step.method,
             params=dict(step.params),
-            state=CONFIRMED if verified else FAILED,
+            state=CONFIRMED if verified else (UNCERTAIN if uncertain else FAILED),
             detail=detail,
-            verified_by="user_state",
+            verified_by="user_state + isolation read-back",
         )
     )
     _write_journal(journal, journal_path)
@@ -270,28 +298,89 @@ def _apply_step(
 
 def _verify_step(
     operator: SiteOperator, config: StagingConfig, step: Step
-) -> tuple[bool, str]:
-    """Read the Site back and compare it with what the step asked for."""
+) -> tuple[bool, str, bool]:
+    """Read roles and complete Company permission rows back from the Site."""
     if step.name != APPLY_PERMISSIONS:
-        return False, f"{step.name} has no verification this kit knows"
+        return False, f"{step.name} has no verification this kit knows", False
+    users = users_argument(config)
     try:
+        state = operator.call(
+            f"{config.extension.name}.api.user_state",
+            params={"users": json.dumps(users)},
+        )
         isolation = operator.call(
             f"{config.extension.name}.api.isolation",
-            params={"users": json.dumps(users_argument(config))},
+            params={"users": json.dumps(users)},
         )
     except SiteUnavailable as exc:
-        return False, f"the Site could not be read back: {exc}"
-    if not isinstance(isolation, Mapping) or not isinstance(isolation.get("isolated"), bool):
-        return False, "the Site did not answer with an isolation result"
-    if not isolation["isolated"]:
-        per_user = isolation.get("per_user") or {}
-        problems = [
-            f"{user}: missing {row.get('missing')}, unexpected {row.get('unexpected')}"
-            for user, row in per_user.items()
-            if isinstance(row, Mapping) and not row.get("isolated")
-        ]
-        return False, "; ".join(problems) or "the Site does not report the users as isolated"
-    return True, "every configured user holds exactly its configured Companies"
+        return False, f"the Site read-back could not be completed: {exc}", True
+
+    expected_names = {user.name for user in config.users}
+    if not isinstance(state, Mapping) or set(state) != expected_names:
+        return False, "the Site user_state response has missing or unexpected users", False
+    if (
+        not isinstance(isolation, Mapping)
+        or not isinstance(isolation.get("isolated"), bool)
+        or not isinstance(isolation.get("per_user"), Mapping)
+        or set(isolation["per_user"]) != expected_names
+    ):
+        return False, "the Site isolation response is malformed or has missing users", False
+
+    problems = []
+    expected_companies = {company.name for company in config.companies}
+    permission_fields = {
+        "name", "user", "allow", "for_value", "apply_to_all_doctypes",
+        "applicable_for", "is_default", "hide_descendants",
+    }
+    for configured in config.users:
+        actual = state[configured.name]
+        if not isinstance(actual, Mapping):
+            problems.append(f"{configured.name}: malformed user state")
+            continue
+        roles = actual.get("roles")
+        permissions = actual.get("company_permissions")
+        if not isinstance(roles, list) or not all(isinstance(role, str) for role in roles):
+            problems.append(f"{configured.name}: malformed role read-back")
+        elif set(roles) != set(configured.roles) or len(roles) != len(configured.roles):
+            problems.append(
+                f"{configured.name}: roles expected {sorted(configured.roles)}, found {sorted(roles)}"
+            )
+        if not isinstance(permissions, list):
+            problems.append(f"{configured.name}: missing Company permission read-back")
+            continue
+        companies = []
+        for row in permissions:
+            if not isinstance(row, Mapping) or not permission_fields.issubset(row):
+                problems.append(f"{configured.name}: incomplete Company permission row")
+                continue
+            company = str(row.get("for_value") or "")
+            companies.append(company)
+            if (
+                row.get("user") != configured.name
+                or row.get("allow") != "Company"
+                or row.get("apply_to_all_doctypes") not in (1, True)
+                or row.get("applicable_for") not in (None, "")
+                or row.get("is_default") not in (0, False)
+                or row.get("hide_descendants") not in (1, True)
+                or not row.get("name")
+            ):
+                problems.append(f"{configured.name}: Company permission for {company} is not canonical")
+        if set(companies) != expected_companies or len(companies) != len(expected_companies):
+            problems.append(
+                f"{configured.name}: Companies expected {sorted(expected_companies)}, found {sorted(companies)}"
+            )
+        report = isolation["per_user"][configured.name]
+        if not isinstance(report, Mapping) or report.get("ok") is not True:
+            problems.append(f"{configured.name}: the Site isolation result is not successful")
+    if isolation["isolated"] is not all(
+        isolation["per_user"][name].get("ok") is True
+        for name in expected_names
+        if isinstance(isolation["per_user"][name], Mapping)
+    ):
+        problems.append("the Site isolation summary contradicts per-user results")
+    if problems:
+        return False, "; ".join(problems), False
+    return True, "roles and exact global Company permissions match for every configured user", False
 
 
 def rollback(
@@ -343,7 +432,13 @@ def rollback(
 
 def _snapshot_users(snapshot: Mapping[str, Any]) -> list[dict[str, Any]]:
     return [
-        {"user": user, "roles": list(state.get("roles") or []), "companies": list(state.get("companies") or [])}
+        {
+            "user": user,
+            "roles": list(state["roles"]),
+            "companies": sorted(
+                {str(row["for_value"]) for row in state["company_permissions"]}
+            ),
+        }
         for user, state in snapshot.items()
     ]
 
@@ -352,11 +447,35 @@ def _validate_journal(journal: Journal) -> None:
     """Refuse a journal this kit did not write, or one it cannot safely act on."""
     if not journal.site or not journal.extension or not journal.extension_version:
         raise ValueError("the journal does not identify the Site and the extension it belongs to")
+    if journal.snapshot_version != 2:
+        raise ValueError(
+            f"journal snapshot version {journal.snapshot_version!r} cannot restore full Frappe 15 permission state"
+        )
     if not journal.snapshot:
         raise ValueError(
             "the journal carries no captured state, so there is nothing to restore and a rollback "
             "would be a no-op reported as a success"
         )
+    permission_fields = {
+        "name", "user", "allow", "for_value", "apply_to_all_doctypes",
+        "applicable_for", "is_default", "hide_descendants",
+    }
+    for user, state in journal.snapshot.items():
+        if not isinstance(state, Mapping) or not isinstance(state.get("roles"), list):
+            raise ValueError(f"the snapshot for {user} lacks a roles list")
+        permissions = state.get("company_permissions")
+        if not isinstance(permissions, list):
+            raise ValueError(f"the snapshot for {user} lacks complete Company permission rows")
+        for row in permissions:
+            if (
+                not isinstance(row, Mapping)
+                or not permission_fields.issubset(row)
+                or row.get("user") != user
+                or row.get("allow") != "Company"
+                or not row.get("name")
+                or not row.get("for_value")
+            ):
+                raise ValueError(f"the snapshot for {user} contains an incomplete permission record")
     for entry in journal.entries:
         if entry.step not in UNDO_METHODS:
             raise ValueError(f"the journal names a step this kit cannot undo: {entry.step!r}")
@@ -392,6 +511,9 @@ def load_journal(path: str | Path) -> Journal:
                 verified_by=str(entry.get("verified_by") or ""),
             )
         )
+    snapshot_version = raw.get("snapshot_version", 1)
+    if not isinstance(snapshot_version, int) or isinstance(snapshot_version, bool):
+        raise ValueError("the journal snapshot_version is invalid")
     snapshot = raw.get("snapshot") or {}
     if not isinstance(snapshot, Mapping):
         raise ValueError("the journal's snapshot is not an object")
@@ -401,6 +523,7 @@ def load_journal(path: str | Path) -> Journal:
         extension_version=str(raw.get("extension_version") or ""),
         entries=tuple(entries),
         snapshot={str(user): dict(state) for user, state in snapshot.items()},
+        snapshot_version=snapshot_version,
     )
     _validate_journal(journal)
     return journal
