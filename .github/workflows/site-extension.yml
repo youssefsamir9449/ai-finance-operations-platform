@@ -79,7 +79,30 @@ jobs:
           import sys
           import xml.etree.ElementTree as ET
 
+          import json
           from pathlib import Path
+
+          evidence_path = Path("concurrency-evidence.json")
+          if not evidence_path.is_file():
+              sys.exit("the requested Bench run produced no persisted concurrency evidence")
+          evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
+          scenarios = evidence.get("scenarios")
+          required = {
+              "platform_ensure_vs_platform_ensure",
+              "native_document_insert_vs_atomic_ensure",
+              "explicit_transaction_rollback",
+              "post_rollback_retry",
+          }
+          observed = {item.get("scenario") for item in scenarios or []}
+          if not required.issubset(observed):
+              sys.exit(f"database evidence omitted required scenarios: {sorted(required - observed)}")
+          for item in scenarios:
+              if (
+                  item.get("workflow_run_id") != "${{ github.run_id }}"
+                  or item.get("commit_sha") != "${{ github.sha }}"
+                  or item.get("database_engine") != "mariadb"
+              ):
+                  sys.exit("database concurrency evidence does not match this workflow run, commit or engine")
           report = Path("concurrency.xml")
           if not report.is_file():
               sys.exit("the requested Bench test run produced no JUnit report")
@@ -104,5 +127,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: purchase-invoice-concurrency-mariadb-${{ github.run_id }}
-          path: concurrency.xml
+          path: |
+            concurrency.xml
+            concurrency-evidence.json
           if-no-files-found: warn
