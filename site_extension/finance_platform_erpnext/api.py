@@ -330,29 +330,14 @@ def _reservation_schema() -> tuple[list[str], list[str]]:
         raise frappe.ValidationError("the physical identity reservation table is missing required columns")
 
     table_name = "tab" + identity.DOCTYPE
-    if frappe.db.db_type == "mariadb":
-        rows = frappe.db.sql(
-            "SELECT COLUMN_NAME AS column_name "
-            "FROM information_schema.KEY_COLUMN_USAGE "
-            "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %s AND CONSTRAINT_NAME = 'PRIMARY' "
-            "ORDER BY ORDINAL_POSITION",
-            (table_name,),
-            as_dict=True,
-        )
-    elif frappe.db.db_type == "postgres":
-        rows = frappe.db.sql(
-            "SELECT kcu.column_name AS column_name "
-            "FROM information_schema.key_column_usage kcu "
-            "JOIN information_schema.table_constraints tc "
-            "ON tc.constraint_name = kcu.constraint_name "
-            "AND tc.table_schema = kcu.table_schema AND tc.table_name = kcu.table_name "
-            "WHERE tc.table_schema = current_schema() AND tc.table_name = %s "
-            "AND tc.constraint_type = 'PRIMARY KEY' ORDER BY kcu.ordinal_position",
-            (table_name,),
-            as_dict=True,
-        )
-    else:
-        raise frappe.ValidationError("the active database engine is not supported by the identity contract")
+    rows = frappe.db.sql(
+        "SELECT COLUMN_NAME AS column_name "
+        "FROM information_schema.KEY_COLUMN_USAGE "
+        "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %s AND CONSTRAINT_NAME = 'PRIMARY' "
+        "ORDER BY ORDINAL_POSITION",
+        (table_name,),
+        as_dict=True,
+    )
     primary_key = [str(row.get("column_name") or "") for row in rows]
     if primary_key != ["name"]:
         raise frappe.ValidationError(
