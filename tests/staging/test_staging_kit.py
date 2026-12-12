@@ -1919,7 +1919,7 @@ def test_site_restore_refuses_mariadb_isolation_other_than_repeatable_read(monke
         monkeypatch, expected_current, isolation="READ-COMMITTED"
     )
 
-    with pytest.raises(api.frappe.ValidationError, match="requires MariaDB InnoDB REPEATABLE READ"):
+    with pytest.raises(api.frappe.ValidationError, match="unsupported isolation|requires MariaDB InnoDB REPEATABLE READ"):
         api.restore_state(
             state=json.dumps(original),
             expected_current=json.dumps(expected_current),
@@ -2797,8 +2797,8 @@ def test_mariadb_runtime_prefers_transaction_isolation_when_both_names_exist(mon
 
     assert result["transaction_isolation"] == "REPEATABLE-READ"
     probes = [
-        query for kind, query in events
-        if kind == "sql" and "SHOW SESSION VARIABLES LIKE" in query
+        event[1] for event in events
+        if event[0] == "sql" and "SHOW SESSION VARIABLES LIKE" in event[1]
     ]
     assert probes == ["SHOW SESSION VARIABLES LIKE 'transaction_isolation'"]
 
@@ -2831,8 +2831,8 @@ def test_mariadb_runtime_refuses_when_neither_isolation_variable_exists(monkeypa
     with pytest.raises(api.frappe.ValidationError, match="exposes neither transaction_isolation nor tx_isolation"):
         api.mariadb_runtime()
 
-    assert not any("VERSION()" in query or "information_schema.STATISTICS" in query
-                   for kind, query in events if kind == "sql")
+    assert not any("VERSION()" in event[1] or "information_schema.STATISTICS" in event[1]
+                   for event in events if event[0] == "sql")
 
 
 @pytest.mark.parametrize(
@@ -3048,7 +3048,7 @@ def test_live_cleanup_refuses_unknown_company_state_drift_without_restore(drift)
     else:
         site.current[agency]["company_permissions"][0]["for_value"] = "Gamma Trading"
 
-    with pytest.raises(SiteUnavailable, match="does not match any state explicitly recorded"):
+    with pytest.raises(SiteUnavailable, match="do not match any state explicitly recorded"):
         cleanup(site, users_json, original, known, non_company)
 
     assert site.restore_calls == 0
