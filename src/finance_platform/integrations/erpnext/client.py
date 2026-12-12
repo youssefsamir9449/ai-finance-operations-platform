@@ -48,6 +48,7 @@ from finance_platform.integrations.base import (
 )
 from finance_platform.integrations.frappe.client import FrappeClient
 from finance_platform.logging import get_logger
+from finance_platform.security.context import AuthorizationError
 
 log = get_logger("finance_platform.integrations.erpnext")
 
@@ -874,12 +875,25 @@ class ErpNextClient(FrappeClient):
         if response_check in {
             "draft_document_company", "document_identity_company", "owned_update", "owned_draft_update"
         }:
-            document = self._response_document(response, label)
-            self._check_document_company(document, doctype=route.doctype, operation=label)
-            if response_check in {"document_identity_company", "owned_update", "owned_draft_update"}:
-                self._check_document_identity(document, doctype=route.doctype, name=route.name, operation=label)
-            if response_check in {"draft_document_company", "owned_draft_update"}:
-                self._check_draft_docstatus(document, label)
+            try:
+                document = self._response_document(response, label)
+                self._check_document_company(document, doctype=route.doctype, operation=label)
+                if response_check in {"document_identity_company", "owned_update", "owned_draft_update"}:
+                    self._check_document_identity(document, doctype=route.doctype, name=route.name, operation=label)
+                if response_check in {"draft_document_company", "owned_draft_update"}:
+                    self._check_draft_docstatus(document, label)
+            except ErpRequestRefused as exc:
+                # super().request() has returned a successful HTTP response. For create, the Site
+                # may already have committed the Purchase Invoice, so a response we cannot prove
+                # is an ambiguous write, not a permanent no-write refusal. Other routes retain their
+                # existing response-validation classification.
+                if route.operation != "create" or response_check != "draft_document_company":
+                    raise
+                raise TransientError(
+                    self.service,
+                    f"create {route.doctype} response validation",
+                    f"the remote create may have completed but its successful HTTP response failed validation ({exc})",
+                ) from exc
         elif response_check == "company_rows":
             self._check_company_list(response, doctype=route.doctype, operation=label)
         elif response_check == "complete_purchase_invoice_match":
@@ -1257,7 +1271,15 @@ class ErpNextClient(FrappeClient):
         created: dict[str, Any] = {}
 
         def create() -> str:
-            created_document = self.create_document(doctype, document)
+            try:
+                created_document = self.create_document(doctype, document)
+            except AuthorizationError as exc:
+                # Authorization is checked before the Site request is transmitted. Keep that
+                # permanent pre-send refusal out of the writer's generic ambiguous-error path.
+                raise ErpRequestRefused(
+                    f"create {doctype}",
+                    f"create authorization was refused before the request was sent ({exc})",
+                ) from exc
             try:
                 name = created_document.get("name")
                 if not isinstance(name, str) or not name.strip():
