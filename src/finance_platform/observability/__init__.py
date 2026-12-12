@@ -8,9 +8,9 @@ bootstrap.
 
 from __future__ import annotations
 
+from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import Iterator
 
 from finance_platform.logging import current_correlation_id
 
@@ -26,7 +26,7 @@ def correlation_headers(correlation_id: str | None = None) -> dict[str, str]:
 
 
 @contextmanager
-def span(name: str, **attributes: object) -> Iterator[dict[str, object]]:
+def span(name: str, **attributes: object) -> Generator[dict[str, object], None, None]:
     """Placeholder-free tracing seam: records the span on the active logger.
 
     When an OpenTelemetry tracer is configured this context manager is where it attaches; the

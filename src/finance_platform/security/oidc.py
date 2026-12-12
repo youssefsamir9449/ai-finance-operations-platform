@@ -198,10 +198,6 @@ def _b64url_decode(value: str) -> bytes:
         raise AuthenticationRejected("the assertion is not valid base64url") from exc
 
 
-def _b64url_encode(value: bytes) -> str:
-    return base64.urlsafe_b64encode(value).rstrip(b"=").decode("ascii")
-
-
 class OidcIdentityVerifier:
     """Verifies a signed OIDC assertion and returns the principal it establishes."""
 
