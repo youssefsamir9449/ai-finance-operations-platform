@@ -29,6 +29,69 @@ SITE_GATES = ("A18", "C10", "C11", "C12")
 NON_SITE_GATES = ("A12", "A13", "A19")
 
 
+@dataclass(frozen=True)
+class ExtensionEndpoint:
+    """One caller-visible method in the Frappe extension contract."""
+
+    arguments: tuple[str, ...]
+    response: str
+    authorization: str
+    mutating: bool
+
+
+EXTENSION_API_CONTRACT: dict[str, ExtensionEndpoint] = {
+    "version": ExtensionEndpoint(
+        arguments=(),
+        response="{app: str, version: str}",
+        authorization="authenticated non-Guest user",
+        mutating=False,
+    ),
+    "user_roles": ExtensionEndpoint(
+        arguments=("user",),
+        response="list[str] of exact role names",
+        authorization="Site deployment principal; target must be allowlisted",
+        mutating=False,
+    ),
+    "company_permissions": ExtensionEndpoint(
+        arguments=("users",),
+        response="exact map[user, list[complete Company User Permission row]]",
+        authorization="Site deployment principal; targets must match the integration allowlist",
+        mutating=False,
+    ),
+    "isolation": ExtensionEndpoint(
+        arguments=("users",),
+        response="{isolated: bool, per_user: exact permission comparison}",
+        authorization="Site deployment principal; targets must match the integration allowlist",
+        mutating=False,
+    ),
+    "user_state": ExtensionEndpoint(
+        arguments=("users",),
+        response="exact map[user, {roles: list[str], company_permissions: list[row]}]",
+        authorization="Site deployment principal; targets must match the integration allowlist",
+        mutating=False,
+    ),
+    "apply_permissions": ExtensionEndpoint(
+        arguments=("users",),
+        response="{applied: list[user], state: exact read-back map}",
+        authorization="Site deployment principal; targets must match the integration allowlist",
+        mutating=True,
+    ),
+    "restore_state": ExtensionEndpoint(
+        arguments=("state",),
+        response="{restored: exact read-back map}",
+        authorization="Site deployment principal; targets must match the integration allowlist",
+        mutating=True,
+    ),
+}
+
+
+def extension_api_method(extension_name: str, method_name: str) -> str:
+    """Return the one fully qualified method name declared in EXTENSION_API_CONTRACT."""
+    if method_name not in EXTENSION_API_CONTRACT:
+        raise StagingConfigError(f"{method_name!r} is not a staging extension endpoint")
+    return f"{extension_name}.api.{method_name}"
+
+
 class StagingConfigError(ValueError):
     """The configuration cannot be used, and nothing will be deployed from it."""
 
@@ -290,13 +353,8 @@ def _extension(raw: Any) -> ExtensionSpec:
     version = _text(raw, "version")
     methods = tuple(str(method).strip() for method in _list(raw, "methods"))
     required = {
-        f"{name}.api.version",
-        f"{name}.api.user_roles",
-        f"{name}.api.company_permissions",
-        f"{name}.api.isolation",
-        f"{name}.api.user_state",
-        f"{name}.api.apply_permissions",
-        f"{name}.api.restore_state",
+        extension_api_method(name, method_name)
+        for method_name in EXTENSION_API_CONTRACT
     }
     if len(methods) != len(set(methods)):
         raise StagingConfigError("the Site extension method contract contains duplicate endpoints")
