@@ -121,29 +121,121 @@ def site() -> HttpSiteOperator:
     return HttpSiteOperator(SITE_URL, api_key=API_KEY, api_secret=API_SECRET)
 
 
-def _restore_original_from_actual_state(
-    site: HttpSiteOperator, users_json: str, original: dict
+def _restore_original_from_known_test_states(
+    site: HttpSiteOperator,
+    users_json: str,
+    original: dict,
+    known_test_states: list[dict],
+    non_company_original: dict,
 ) -> None:
-    """Restore only from a fresh, successful Site read-back; never guess a CAS precondition."""
-    method = extension_api_method(EXTENSION, "user_state")
-    current = site.call(method, params={"users": users_json})
-    if not isinstance(current, dict) or set(current) != set(original):
+    """Restore only when both live permission domains still match a recorded test outcome."""
+    expected_users = set(original)
+
+    def validated_state(value: object, label: str) -> dict:
+        try:
+            return deploy_module._validate_user_state_map(
+                value, expected_users, label=label
+            )
+        except (TypeError, ValueError) as exc:
+            raise SiteUnavailable(
+                f"cleanup refused: {label} is incomplete or malformed; "
+                "manual reconciliation is required"
+            ) from exc
+
+    original_state = validated_state(original, "the captured original state")
+    allowed_states = [original_state]
+    for index, candidate in enumerate(known_test_states):
+        allowed_states.append(
+            validated_state(candidate, f"recorded test-produced state {index + 1}")
+        )
+
+    if not isinstance(non_company_original, dict) or set(non_company_original) != expected_users:
         raise SiteUnavailable(
-            "cleanup refused: the current integration-user state could not be established; "
+            "cleanup refused: the captured non-Company permission baseline is incomplete; "
             "manual reconciliation is required"
         )
-    if current != original:
-        site.call(
+
+    user_state_method = extension_api_method(EXTENSION, "user_state")
+    non_company_method = extension_api_method(EXTENSION, "non_company_permissions")
+    try:
+        current = validated_state(
+            site.call(user_state_method, params={"users": users_json}),
+            "the current Site cleanup read-back",
+        )
+        non_company_current = _non_company_rows(
+            site, users_json, expected_users
+        )
+    except SiteUnavailable as exc:
+        raise SiteUnavailable(
+            f"cleanup refused: current Site permissions could not be established; "
+            f"manual reconciliation is required ({exc})"
+        ) from exc
+
+    if non_company_current != non_company_original:
+        raise SiteUnavailable(
+            "cleanup refused: non-Company User Permission records drifted from the captured "
+            "baseline; no restore request was sent and manual reconciliation is required"
+        )
+
+    if current == original_state:
+        return
+
+    if not any(current == allowed for allowed in allowed_states):
+        raise SiteUnavailable(
+            "cleanup refused: current roles or Company User Permission rows do not match any "
+            "state explicitly recorded as produced by this test; no restore request was sent "
+            "and manual reconciliation is required"
+        )
+
+    try:
+        restore_answer = site.call(
             extension_api_method(EXTENSION, "restore_state"),
             params={
-                "state": json.dumps(original, sort_keys=True),
+                "state": json.dumps(original_state, sort_keys=True),
                 "expected_current": json.dumps(current, sort_keys=True),
             },
         )
-    final = site.call(method, params={"users": users_json})
-    if final != original:
+    except SiteUnavailable as exc:
         raise SiteUnavailable(
-            "cleanup could not confirm the original Site state; manual reconciliation is required"
+            f"cleanup refused: compare-and-swap restoration conflicted or failed ({exc}); "
+            "manual reconciliation is required"
+        ) from exc
+
+    if (
+        not isinstance(restore_answer, dict)
+        or set(restore_answer) != {"restored"}
+    ):
+        raise SiteUnavailable(
+            "cleanup refused: restore_state returned an incomplete response; "
+            "manual reconciliation is required"
+        )
+    endpoint_state = validated_state(
+        restore_answer["restored"], "the cleanup restore response"
+    )
+    if endpoint_state != original_state:
+        raise SiteUnavailable(
+            "cleanup refused: restore_state did not return the captured original state; "
+            "manual reconciliation is required"
+        )
+
+    try:
+        final_state = validated_state(
+            site.call(user_state_method, params={"users": users_json}),
+            "the independent post-cleanup Site read-back",
+        )
+        final_non_company = _non_company_rows(
+            site, users_json, expected_users
+        )
+    except SiteUnavailable as exc:
+        raise SiteUnavailable(
+            f"cleanup could not independently verify the restored permission state "
+            f"({exc}); manual reconciliation is required"
+        ) from exc
+
+    if final_state != original_state or final_non_company != non_company_original:
+        raise SiteUnavailable(
+            "cleanup could not confirm both the original Company state and original "
+            "non-Company User Permission records; manual reconciliation is required"
         )
 
 
@@ -216,21 +308,52 @@ def _non_company_rows(site: HttpSiteOperator, users_json: str, expected_names: s
         extension_api_method(EXTENSION, "non_company_permissions"),
         params={"users": users_json},
     )
-    assert isinstance(rows, dict) and set(rows) == expected_names
-    for user, user_rows in rows.items():
-        assert isinstance(user_rows, list)
-        assert all(
-            isinstance(row, dict)
-            and set(row) == {
-                "name", "user", "allow", "for_value", "apply_to_all_doctypes",
-                "applicable_for", "is_default", "hide_descendants",
-            }
-            and row["user"] == user
-            and row["allow"] != "Company"
-            for row in user_rows
+    fields = {
+        "name", "user", "allow", "for_value", "apply_to_all_doctypes",
+        "applicable_for", "is_default", "hide_descendants",
+    }
+    if not isinstance(rows, dict) or set(rows) != expected_names:
+        raise SiteUnavailable(
+            "non_company_permissions returned an incomplete integration-user map"
         )
-        assert [row["name"] for row in user_rows] == sorted(row["name"] for row in user_rows)
-    return rows
+    seen_names = set()
+    normalized = {}
+    for user, user_rows in rows.items():
+        if not isinstance(user_rows, list):
+            raise SiteUnavailable(f"non-Company User Permission rows for {user} are not a list")
+        copied = []
+        for row in user_rows:
+            if (
+                not isinstance(row, dict)
+                or set(row) != fields
+                or not isinstance(row.get("name"), str)
+                or not row["name"]
+                or row["name"] in seen_names
+                or row.get("user") != user
+                or not isinstance(row.get("allow"), str)
+                or not row["allow"]
+                or row["allow"] == "Company"
+                or not isinstance(row.get("for_value"), str)
+                or not isinstance(row.get("apply_to_all_doctypes"), (int, bool))
+                or row["apply_to_all_doctypes"] not in (0, 1)
+                or not isinstance(row.get("is_default"), (int, bool))
+                or row["is_default"] not in (0, 1)
+                or not isinstance(row.get("hide_descendants"), (int, bool))
+                or row["hide_descendants"] not in (0, 1)
+                or row.get("applicable_for") not in (None, "")
+                   and not isinstance(row.get("applicable_for"), str)
+            ):
+                raise SiteUnavailable(
+                    f"non-Company User Permission rows for {user} are incomplete or malformed"
+                )
+            seen_names.add(row["name"])
+            copied.append(dict(row))
+        if [row["name"] for row in copied] != sorted(row["name"] for row in copied):
+            raise SiteUnavailable(
+                f"non-Company User Permission rows for {user} are not canonically ordered"
+            )
+        normalized[user] = copied
+    return normalized
 
 
 @needs_site
