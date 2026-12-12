@@ -45,6 +45,11 @@ All administrative read and mutation methods require the Site-side deployment au
 `version` method is the sole exception and is readable only by an authenticated non-Guest caller, so
 preflight can discover the installed package before administrative authority is exercised.
 
+The small set of writes uses `ignore_permissions=True` only after the authenticated deployment principal
+and exact Site-side target allowlist are verified. It writes only the target User's roles and Company
+User Permission rows using fixed field names and values. The endpoint accepts no arbitrary DocType,
+document body, field list or shell command, and cannot be used to administer unregistered users.
+
 The caller-side contract in `src/finance_platform/staging/config.py` defines each method's fully
 qualified name, arguments, response shape, authorization and mutating/read-only classification.
 Configuration loading rejects stale or incomplete method lists. Preflight uses only the methods marked
