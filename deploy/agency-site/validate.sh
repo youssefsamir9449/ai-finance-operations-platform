@@ -61,6 +61,7 @@ EXPECTED_BENCH="${LOCK_VALUES[4]}"
 EXPECTED_NODE="${LOCK_VALUES[5]}"
 EXPECTED_YARN="${LOCK_VALUES[6]}"
 EXPECTED_MARIADB="${LOCK_VALUES[7]}"
+export EXPECTED_MARIADB
 EXPECTED_REDIS="${LOCK_VALUES[8]}"
 
 assert_version() {
@@ -115,6 +116,24 @@ bench --site "$AGENCY_SITE" console <<'PY'
 import importlib
 import os
 import frappe
+
+db_facts = frappe.db.sql(
+    "SELECT VERSION(), @@character_set_server, @@collation_server, "
+    "@@skip_character_set_client_handshake, @@innodb_snapshot_isolation",
+    as_list=True,
+)[0]
+db_version, charset, collation, skip_handshake, snapshot_isolation = map(str, db_facts)
+expected_db = os.environ["EXPECTED_MARIADB"]
+if not db_version.startswith(expected_db + "-") and db_version != expected_db:
+    raise RuntimeError(f"MariaDB server version mismatch: expected {expected_db}, found {db_version}")
+if charset != "utf8mb4" or collation != "utf8mb4_unicode_ci":
+    raise RuntimeError(f"MariaDB charset/collation mismatch: {charset}, {collation}")
+if skip_handshake not in ("1", "ON") or snapshot_isolation.upper() != "OFF":
+    raise RuntimeError(
+        "MariaDB required settings mismatch: "
+        f"skip_character_set_client_handshake={skip_handshake}, "
+        f"innodb_snapshot_isolation={snapshot_isolation}"
+    )
 
 required = (
     "CRM Organization",
