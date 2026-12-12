@@ -33,6 +33,7 @@ from finance_platform.domain.precision import (
     resolve_gl_entry_precision,
 )
 from finance_platform.domain.gl import GL_ENTRY_FIELDS
+from finance_platform.staging.config import extension_api_method
 from finance_platform.staging.site import HttpSiteOperator, SiteFacts, SiteUnavailable, parse_versions
 
 pytestmark = pytest.mark.live
@@ -110,7 +111,7 @@ def test_the_site_is_frappe_15_and_reports_the_installed_extension(site: HttpSit
     assert isinstance(facts, SiteFacts)
     assert facts.frappe_version.split(".")[0] == "15", facts.frappe_version
     assert facts.version_of(EXTENSION) == EXTENSION_VERSION, facts.app_versions
-    answer = site.call(f"{EXTENSION}.api.version", params={})
+    answer = site.call(extension_api_method(EXTENSION, "version"), params={})
     assert answer == {"app": EXTENSION, "version": EXTENSION_VERSION}
 
 
@@ -224,21 +225,21 @@ def test_installed_extension_exposes_exact_authorized_user_state(site: HttpSiteO
 
     for entry in INTEGRATION_USERS:
         roles = site.call(
-            f"{EXTENSION}.api.user_roles",
+            extension_api_method(EXTENSION, "user_roles"),
             params={"user": entry["user"]},
         )
         assert isinstance(roles, list) and set(roles) == set(entry["roles"])
 
     permissions = site.call(
-        f"{EXTENSION}.api.company_permissions",
+        extension_api_method(EXTENSION, "company_permissions"),
         params={"users": users_arg},
     )
     isolation = site.call(
-        f"{EXTENSION}.api.isolation",
+        extension_api_method(EXTENSION, "isolation"),
         params={"users": users_arg},
     )
     state = site.call(
-        f"{EXTENSION}.api.user_state",
+        extension_api_method(EXTENSION, "user_state"),
         params={"users": users_arg},
     )
 
@@ -282,8 +283,19 @@ def test_authorized_deployment_principal_cannot_target_an_unregistered_user(
     ]
     with pytest.raises(SiteUnavailable):
         site.call(
-            f"{EXTENSION}.api.user_state",
-            params={"users": json.dumps(expanded)},
+            extension_api_method(EXTENSION, "user_roles"),
+            params={"user": UNREGISTERED_USER},
+        )
+    for method in ("company_permissions", "isolation", "user_state", "apply_permissions"):
+        with pytest.raises(SiteUnavailable):
+            site.call(
+                extension_api_method(EXTENSION, method),
+                params={"users": json.dumps(expanded)},
+            )
+    with pytest.raises(SiteUnavailable):
+        site.call(
+            extension_api_method(EXTENSION, "restore_state"),
+            params={"state": json.dumps({UNREGISTERED_USER: {"roles": [], "company_permissions": []}})},
         )
 
 
@@ -296,9 +308,24 @@ def test_an_ordinary_authenticated_user_cannot_call_deployment_readbacks() -> No
         api_key=UNAUTHORIZED_KEY,
         api_secret=UNAUTHORIZED_SECRET,
     )
+    for method in ("user_roles", "company_permissions", "isolation", "user_state"):
+        with pytest.raises(SiteUnavailable, match=r"answered (401|403)"):
+            unauthorized.call(
+                extension_api_method(EXTENSION, method),
+                params=(
+                    {"user": INTEGRATION_USERS[0]["user"]}
+                    if method == "user_roles"
+                    else {"users": json.dumps(INTEGRATION_USERS)}
+                ),
+            )
     with pytest.raises(SiteUnavailable, match=r"answered (401|403)"):
         unauthorized.call(
-            f"{EXTENSION}.api.user_state",
+            extension_api_method(EXTENSION, "apply_permissions"),
             params={"users": json.dumps(INTEGRATION_USERS)},
+        )
+    with pytest.raises(SiteUnavailable, match=r"answered (401|403)"):
+        unauthorized.call(
+            extension_api_method(EXTENSION, "restore_state"),
+            params={"state": json.dumps({entry["user"]: {"roles": [], "company_permissions": []} for entry in INTEGRATION_USERS})},
         )
 
