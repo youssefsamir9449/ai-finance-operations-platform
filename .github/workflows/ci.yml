@@ -7,6 +7,7 @@ on:
     branches: [main, foundation, "fix/**"]
   pull_request:
     branches: [main, foundation, "fix/**"]
+  workflow_dispatch:
 
 permissions:
   contents: read
