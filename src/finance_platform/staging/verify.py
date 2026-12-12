@@ -6,7 +6,7 @@ import json
 from dataclasses import dataclass
 from typing import Mapping
 
-from finance_platform.domain.gl import GL_ENTRY_FIELDS
+from finance_platform.domain.gl import GL_ENTRY_FIELDS, REQUIRED_ENTRY_FIELDS
 from finance_platform.domain.precision import (
     CurrencyPrecision,
     PrecisionConfiguration,
@@ -376,6 +376,11 @@ def _complete_gl(
                 f"the GL page returned {len(page)} rows when at most {requested} were requested"
             )
         for row in page:
+            missing = sorted(field for field in REQUIRED_ENTRY_FIELDS if field not in row)
+            if missing:
+                raise SiteUnavailable(
+                    f"a returned GL row is missing required accounting fields: {missing}"
+                )
             if not row.get("name") or str(row["name"]) in names:
                 raise SiteUnavailable("the GL paged read returned a row with no identity or a duplicate")
             names.add(str(row["name"]))
@@ -383,6 +388,14 @@ def _complete_gl(
                 raise SiteUnavailable("a returned GL row belongs to a different voucher type")
             if row.get("voucher_no") != posting.voucher_no:
                 raise SiteUnavailable("a returned GL row belongs to a different voucher")
+            if not isinstance(row.get("account"), str) or not row["account"].strip():
+                raise SiteUnavailable("a returned GL row has no usable account")
+            if row.get("is_cancelled") not in (0, False):
+                raise SiteUnavailable("a returned GL row is cancelled or has malformed cancellation state")
+            for amount_field in ("debit", "credit"):
+                value = row.get(amount_field)
+                if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+                    raise SiteUnavailable(f"a returned GL row has malformed {amount_field}")
         rows.extend(dict(row) for row in page)
 
     beyond = operator.read(
