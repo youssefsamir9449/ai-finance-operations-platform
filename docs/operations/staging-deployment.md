@@ -143,7 +143,7 @@ extension function signatures with the declared argument lists.
 | `isolation` | `users` | `{isolated, per_user}` with full comparison details | Deployment principal; exact integration target set | Read-only |
 | `user_state` | `users` | Exact user map of `{roles, company_permissions}` | Deployment principal; exact integration target set | Read-only |
 | `apply_permissions` | `users` | `{applied, state}` | Deployment principal; exact integration target set | Mutating |
-| `restore_state` | `state` | `{restored}` | Deployment principal; exact integration target set | Mutating |
+| `restore_state` | `state, expected_current` | `{restored}` or HTTP 409 conflict | Deployment principal; exact integration target set | Mutating, POST only |
 
 The `users` argument is a JSON list of objects:
 
@@ -231,15 +231,38 @@ permission diff. The diff identifies Company permission rows `created`, `removed
 their original row names, includes before/after values for changed rows, and records before/after role
 sets. The apply response is compared with this independent read-back before an entry can be confirmed.
 
-Rollback restores the prior roles and Company permission rows, including their original permission names
-and behavior fields, then reads the state back and compares it with the captured snapshot. Frappe 15's
-`Document.insert(set_name=...)` is used to preserve the original User Permission `name`; merely
-including `name` in the document payload is insufficient because the default naming path may replace it. It does not
-reconstruct permissions from a list of Company names. It does not change non-Company User Permission rows.
+Rollback is a compare-and-swap operation. The caller sends two separate complete state maps:
+the original captured `state` to restore, and `expected_current` taken verbatim from the last confirmed
+post-deployment journal `readback`. The Site does not derive the expected current state from the original
+snapshot or from the intended deployment request.
 
-Older snapshots that lack the full state or version marker are rejected. The kit never guesses missing
-permission attributes and never attempts a destructive rollback from incomplete state. Journal writes are
-atomic; an interrupted mutation/read-back remains `UNCERTAIN` until reconciled.
+The extension validates both maps, then compares every target's exact roles and complete Company User
+Permission rows (identity and all behavior fields) before making the first mutation. A missing, extra,
+malformed, renamed, or changed row, or a changed role set, raises HTTP 409 with the affected user and
+difference. No target is changed if any user conflicts. The caller surfaces that conflict as a failed
+rollback and leaves the journal intact for operator reconciliation.
+
+The compare and restore run inside one Frappe request transaction. For MariaDB, the endpoint requires
+`tabUser`, `tabHas Role` and `tabUser Permission` to use InnoDB and the transaction isolation to be
+`REPEATABLE READ`; it locks target User rows and performs current locking reads of role and Company
+permission rows. The `User Permission.user` index range is locked with `FOR UPDATE` next-key locking.
+For PostgreSQL, it requires `READ COMMITTED` and takes `SHARE ROW EXCLUSIVE` locks on all three tables
+before the current-state reads. These locks remain held through the Site request's commit. Other
+database engines, storage engines, or isolation levels are refused before mutation. This is the
+conflict-safety boundary actually implemented; no live Site test has yet verified it.
+
+After a successful restore, the endpoint returns its restored state and the caller obtains a separate
+`user_state` read-back and compares it with the original snapshot. If the Site is already at the original
+state, the endpoint performs no destructive rewrite.
+
+An `ATTEMPTED`, `FAILED`, or `UNCERTAIN` journal without a confirmed post-deployment read-back cannot
+trigger automatic restoration. The caller reconciles current Site state first: it reports a no-op only
+when the original state is already present; otherwise it refuses and requires manual inspection. It never
+invents an expected post-deployment state.
+
+Frappe 15's `Document.insert(set_name=...)` preserves each original User Permission `name` during
+restoration. Older snapshots that lack the full state or version marker are rejected. Non-Company User
+Permission rows are not changed. Journal writes remain atomic.
 
 ## Secrets
 
