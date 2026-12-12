@@ -77,7 +77,7 @@ Callers must use these fully qualified method names and arguments:
 | `finance_platform_staging.api.isolation` | `users` | Strict per-user comparison of expected and actual permission rows. |
 | `finance_platform_staging.api.user_state` | `users` | Exact user map to `{roles, company_permissions}`. |
 | `finance_platform_staging.api.apply_permissions` | `users` | Converges roles and Company User Permission rows. |
-| `finance_platform_staging.api.restore_state` | `state` | Restores exact versioned roles and Company permission state. |
+| `finance_platform_staging.api.restore_state` | `state`, `expected_current` | POST-only compare-and-swap restore; returns `{restored}` or HTTP 409 without mutation. |
 
 The `users` value is a JSON list of structured objects with `user`, `roles` and `companies`. Every
 method that accepts target users verifies the requested set against the Site-side allowlist. The restore
@@ -118,10 +118,34 @@ The journal also records the complete post-change read-back and a per-user diff 
 created, removed or changed, including before/after values for changed row identities. The apply response
 must match the independent read-back before deployment is confirmed.
 
-Rollback replaces only the target user's Company permission rows with the captured records, retaining
-their original record names and access-relevant fields, restores roles, then reads the state back for an
-exact comparison. A v1 or incomplete snapshot is rejected rather than guessed. The endpoint does not
-remove unrelated DocType-specific User Permission rows.
+Rollback is compare-and-swap, not unconditional snapshot replay. The caller supplies the original
+captured `state` separately from `expected_current`, which must be the exact post-deployment `user_state`
+read-back in the confirmed journal. Both maps must cover the exact Site allowlist and contain complete,
+version-2-compatible role/permission records.
+
+Inside one Frappe request transaction, the extension locks all target state, reads current roles and
+Company permission records using locking reads, and compares exact identities and values against
+`expected_current`. If any user differs, the endpoint raises HTTP 409 with a conflict description and
+performs no User or User Permission mutation. It does not continue with other targets after one conflict.
+The client preserves and reports the conflict; an operator must inspect and reconcile the Site.
+
+Database locking is deliberately bounded to verified configurations:
+- MariaDB: `tabUser`, `tabHas Role` and `tabUser Permission` must use InnoDB and the session must be
+  `REPEATABLE READ`. The endpoint locks parent User rows, uses locking reads for Has Role rows, and
+  uses `FOR UPDATE` current/next-key reads on the indexed User Permission `user` range.
+- PostgreSQL: the session must be `READ COMMITTED`; the endpoint takes
+  `SHARE ROW EXCLUSIVE` locks on User, Has Role and User Permission before reading current state.
+
+The locks remain held until Frappe commits the successful request. Other database engines, table
+engines or isolation levels are refused before mutation. This is the implemented concurrency boundary;
+it has not yet been verified against a real live Site in this PR.
+
+On success, the extension restores roles and exact Company permission row names/attributes, then returns
+the resulting state for an independent client read-back. If the actual state is already identical to
+the desired original snapshot, it is a no-op. An attempted/failed/uncertain deployment without a
+confirmed post-deployment read-back cannot be blindly restored: the caller first reconciles the Site and
+only accepts a no-op when the original state is already present. A v1 or incomplete snapshot is rejected
+rather than guessed. Non-Company User Permission rows are not changed.
 
 ## Deliberate limits
 
