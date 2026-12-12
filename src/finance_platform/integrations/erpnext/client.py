@@ -1137,6 +1137,10 @@ class ErpNextClient(FrappeClient):
                     f"ensure draft {doctype}", "matching filters must be flat three-part equality conditions"
                 )
             field_name, operator, value = condition
+            if not isinstance(field_name, str) or not isinstance(operator, str):
+                raise ErpRequestRefused(
+                    f"ensure draft {doctype}", "matching filter field and operator must be strings"
+                )
             if field_name not in {"bill_no", "supplier", "company"} or operator != "=":
                 raise ErpRequestRefused(
                     f"ensure draft {doctype}", "matching filters may contain only bill_no, supplier and Company equality"
