@@ -57,6 +57,12 @@ GL_PAGE_SIZE = 100
 #: platform refuses rather than verifying a partial view of an implausibly large set.
 GL_MAX_ENTRIES = 2000
 
+#: A customer-Site method, not part of standard Frappe REST. The Site-side extension contract
+#: is documented separately and must be installed and authorised on each customer Site.
+PURCHASE_INVOICE_MATCH_METHOD = "finance_platform.api.find_purchase_invoice_matches"
+PURCHASE_INVOICE_MATCH_CONTRACT = "finance-platform.purchase-invoice-match.v1"
+PURCHASE_INVOICE_MATCH_MAX_ROWS = 1000
+
 
 #: The query parameters each customer-Site route may carry. It is this client's own policy: a
 #: parameter added for the agency or CRM boundary must never widen what a customer Site will accept,
@@ -82,11 +88,12 @@ class CustomerDocTypePolicy:
 CUSTOMER_DOCTYPE_POLICY: Mapping[str, CustomerDocTypePolicy] = MappingProxyType({
     "Purchase Invoice": CustomerDocTypePolicy(
         operation_authorities=MappingProxyType({
-            "list": "read", "get": "read", "probe": "read",
+            "list": "read", "get": "read", "probe": "read", "match": "read",
             "create": "write", "update": "write", "submit": "submit",
         }),
         response_checks=MappingProxyType({
             "list": "company_rows", "probe": "metadata_name_only",
+            "match": "complete_purchase_invoice_match",
             "get": "document_identity_company", "create": "draft_document_company",
             "update": "owned_draft_update", "submit": "owned_submit",
         }),
@@ -154,6 +161,7 @@ ERP_ROUTE_PARAMS: dict[str, frozenset[str]] = {
     "update": frozenset(),
     "submit": frozenset(),
     "precision": frozenset({"company", "currency", "field"}),
+    "match": frozenset({"company", "bill_no", "supplier"}),
     "probe": frozenset({"fields", "limit_page_length"}),
 }
 
@@ -195,6 +203,8 @@ def _canonical_erp_path(route: ErpRoute, *, api_version: str) -> str:
         return f"/api/v2/document/{doctype}/{name}/method/submit"
     if route.operation == "precision":
         return f"/api/method/{PRECISION_METHOD}"
+    if route.operation == "match":
+        return f"/api/method/{PURCHASE_INVOICE_MATCH_METHOD}"
     raise ValueError(f"no canonical path for {route.operation!r}")
 
 
@@ -255,6 +265,8 @@ def erp_route(method: str, path: str, *, api_version: str) -> ErpRoute | None:
             route = ErpRoute("submit")
         elif verb == "GET" and segments[2] == PRECISION_METHOD:
             route = ErpRoute("precision")
+        elif verb == "GET" and segments[2] == PURCHASE_INVOICE_MATCH_METHOD:
+            route = ErpRoute("match", "Purchase Invoice")
     if route is None:
         return None
     if raw not in {_canonical_erp_path(route, api_version=api_version), decoded}:
@@ -598,6 +610,110 @@ class ErpNextClient(FrappeClient):
                     f"row {index} is missing company attribution or belongs to another Company",
                 )
 
+    def _check_purchase_invoice_match_parameters(
+        self, params: Mapping[str, Any], operation: str
+    ) -> None:
+        """Allow only the exact identity and immutable Company for a complete PI lookup."""
+        if set(params) != self.ROUTE_PARAMS["match"]:
+            raise ErpRequestRefused(
+                operation, "complete Purchase Invoice matching takes exactly company, bill_no and supplier"
+            )
+        if params.get("company") != self._require_company("Purchase Invoice", operation):
+            raise ErpRequestRefused(
+                operation, "matching Company does not match the immutable customer binding"
+            )
+        for field in ("bill_no", "supplier"):
+            value = params.get(field)
+            if not isinstance(value, str) or not value.strip():
+                raise ErpRequestRefused(
+                    operation, f"complete Purchase Invoice matching requires a non-empty {field} identity"
+                )
+
+    def _parse_complete_purchase_invoice_matches(
+        self,
+        response: Any,
+        *,
+        company: str,
+        bill_no: str,
+        supplier: str,
+        operation: str,
+    ) -> tuple[Mapping[str, Any], ...]:
+        """Validate the Site's versioned, Company-bound complete-match attestation."""
+        try:
+            body = response.json()
+        except (ValueError, AttributeError) as exc:
+            raise ErpRequestRefused(operation, "the complete-match endpoint returned non-JSON content") from exc
+        if not isinstance(body, Mapping) or "message" not in body:
+            raise ErpRequestRefused(operation, "the complete-match endpoint omitted the Frappe message envelope")
+        message = body.get("message")
+        required = {"contract", "authorized", "company", "identity", "complete", "match_count", "matches"}
+        if not isinstance(message, Mapping) or set(message) != required:
+            raise ErpRequestRefused(operation, "the complete-match response has an unsupported or malformed envelope")
+        if message.get("contract") != PURCHASE_INVOICE_MATCH_CONTRACT:
+            raise ErpRequestRefused(operation, "the Site does not advertise the required complete-match contract")
+        if message.get("authorized") is not True:
+            raise ErpRequestRefused(operation, "the Site did not attest that the integration principal is authorised")
+        if message.get("company") != company:
+            raise ErpRequestRefused(operation, "the complete-match capability is bound to a different Company")
+        identity = message.get("identity")
+        if not isinstance(identity, Mapping) or set(identity) != {"bill_no", "supplier"}:
+            raise ErpRequestRefused(operation, "the complete-match response omitted the exact identity")
+        if identity.get("bill_no") != bill_no or identity.get("supplier") != supplier:
+            raise ErpRequestRefused(operation, "the complete-match response is bound to a different invoice identity")
+        if message.get("complete") is not True:
+            raise ErpRequestRefused(operation, "the Site did not prove that the matching result is complete")
+        count = message.get("match_count")
+        matches = message.get("matches")
+        if type(count) is not int or count < 0 or not isinstance(matches, list) or count != len(matches):
+            raise ErpRequestRefused(operation, "the complete-match result count does not prove a complete result set")
+        if count > PURCHASE_INVOICE_MATCH_MAX_ROWS:
+            raise ErpRequestRefused(operation, "the complete-match result exceeds the verified response bound")
+        validated: list[Mapping[str, Any]] = []
+        seen: set[str] = set()
+        row_fields = {"doctype", "name", "company", "docstatus"}
+        for index, row in enumerate(matches):
+            if not isinstance(row, Mapping) or set(row) != row_fields:
+                raise ErpRequestRefused(operation, f"complete-match row {index} is malformed")
+            name = row.get("name")
+            if row.get("doctype") != "Purchase Invoice":
+                raise ErpRequestRefused(operation, f"complete-match row {index} has the wrong DocType")
+            if not isinstance(name, str) or not name.strip() or name in seen:
+                raise ErpRequestRefused(operation, f"complete-match row {index} has an invalid or repeated identity")
+            seen.add(name)
+            if row.get("company") != company:
+                raise ErpRequestRefused(operation, f"complete-match row {name!r} is missing or outside the bound Company")
+            status = row.get("docstatus")
+            if type(status) is not int or status not in {0, 1, 2}:
+                raise ErpRequestRefused(operation, f"complete-match row {name!r} has malformed lifecycle status")
+            validated.append(dict(row))
+        return tuple(validated)
+
+    def find_purchase_invoice_matches(
+        self, *, bill_no: str, supplier: str
+    ) -> tuple[Mapping[str, Any], ...]:
+        """Return matches only when the customer's Site proves the exact lookup is complete."""
+        operation = "complete Purchase Invoice match"
+        company = self._require_company("Purchase Invoice", operation)
+        params = {"company": company, "bill_no": bill_no, "supplier": supplier}
+        self._check_purchase_invoice_match_parameters(params, operation)
+        response = self.request(
+            "GET",
+            f"/api/method/{PURCHASE_INVOICE_MATCH_METHOD}",
+            params=params,
+            idempotent=True,
+            operation=operation,
+        )
+        return self._parse_complete_purchase_invoice_matches(
+            response, company=company, bill_no=bill_no, supplier=supplier, operation=operation
+        )
+
+    def probe_purchase_invoice_match_capability(self) -> None:
+        """Probe the same complete-match contract with a reserved, non-business identity."""
+        self.find_purchase_invoice_matches(
+            bill_no="__finance_platform_match_capability_probe__",
+            supplier="__finance_platform_match_capability_probe__",
+        )
+
     def _check_precision_parameters(self, params: Mapping[str, Any], operation: str) -> None:
         if set(params) != self.ROUTE_PARAMS["precision"]:
             raise ErpRequestRefused(operation, "precision takes exactly company, currency and field")
@@ -665,7 +781,7 @@ class ErpNextClient(FrappeClient):
             _check_json_list(supplied.get("filters"), "filters", label)
         if route.operation == "list":
             _check_json_list(supplied.get("fields"), "fields", label)
-        if route.operation in {"list", "get", "count", "precision", "probe"} and json is not None:
+        if route.operation in {"list", "get", "count", "precision", "probe", "match"} and json is not None:
             raise ErpRequestRefused(label, "read routes do not accept JSON request bodies")
         # v1 is a reference-only compatibility contract. Caller document values are discarded.
         if route.operation == "submit" and self._api_version == "v1":
@@ -693,9 +809,11 @@ class ErpNextClient(FrappeClient):
         self._authorize(required)
         if route.operation == "precision":
             self._check_precision_parameters(supplied, label)
+        if route.operation == "match":
+            self._check_purchase_invoice_match_parameters(supplied, label)
 
         scoped = policy.company_scoped
-        if scoped and route.operation in {"list", "count", "probe", "get", "create", "update", "submit"}:
+        if scoped and route.operation in {"list", "count", "probe", "get", "create", "update", "submit", "match"}:
             self._require_company(route.doctype, label)
         if scoped and route.operation in {"list", "count", "probe"}:
             self._company_filters(supplied, doctype=route.doctype, operation=label)
@@ -725,7 +843,7 @@ class ErpNextClient(FrappeClient):
             self._check_document_identity(current, doctype=route.doctype, name=route.name, operation=label)
             outbound_json = {"doc": dict(current)} if self._api_version == "v1" else {}
 
-        safe_read = route.operation in {"list", "get", "count", "precision", "probe"}
+        safe_read = route.operation in {"list", "get", "count", "precision", "probe", "match"}
         response = super().request(
             verb, canonical_path, params=supplied or None, json=outbound_json,
             idempotent=bool(idempotent and safe_read), operation=operation, allow_reauth=allow_reauth,
@@ -741,6 +859,14 @@ class ErpNextClient(FrappeClient):
                 self._check_draft_docstatus(document, label)
         elif response_check == "company_rows":
             self._check_company_list(response, doctype=route.doctype, operation=label)
+        elif response_check == "complete_purchase_invoice_match":
+            self._parse_complete_purchase_invoice_matches(
+                response,
+                company=str(supplied.get("company", "")),
+                bill_no=str(supplied.get("bill_no", "")),
+                supplier=str(supplied.get("supplier", "")),
+                operation=label,
+            )
         return response
 
     # -- the GL-specific error contract ----------------------------------
@@ -995,71 +1121,102 @@ class ErpNextClient(FrappeClient):
                 "key; without one there is no logical write to be idempotent about"
             )
 
+        if doctype != "Purchase Invoice":
+            raise ErpRequestRefused(
+                f"ensure draft {doctype}",
+                "complete business-identity matching is enabled only for Purchase Invoice",
+            )
+        company = self._require_company(doctype, f"ensure draft {doctype}")
+        if not isinstance(document, Mapping):
+            raise ErpRequestRefused(f"ensure draft {doctype}", "the draft payload must be a document object")
+
+        identity_filters: dict[str, str] = {}
+        for condition in match_filters:
+            if not isinstance(condition, (list, tuple)) or len(condition) != 3:
+                raise ErpRequestRefused(
+                    f"ensure draft {doctype}", "matching filters must be flat three-part equality conditions"
+                )
+            field_name, operator, value = condition
+            if field_name not in {"bill_no", "supplier", "company"} or operator != "=":
+                raise ErpRequestRefused(
+                    f"ensure draft {doctype}", "matching filters may contain only bill_no, supplier and Company equality"
+                )
+            if field_name in identity_filters:
+                raise ErpRequestRefused(f"ensure draft {doctype}", f"duplicate {field_name} matching filter")
+            if not isinstance(value, str) or not value.strip():
+                raise ErpRequestRefused(f"ensure draft {doctype}", f"{field_name} matching identity must be non-empty")
+            identity_filters[field_name] = value
+
+        if "company" in identity_filters and identity_filters["company"] != company:
+            raise ErpRequestRefused(
+                f"ensure draft {doctype}", "matching Company conflicts with the immutable Company binding"
+            )
+        bill_no = identity_filters.get("bill_no", document.get("bill_no"))
+        supplier = identity_filters.get("supplier", document.get("supplier"))
+        if not isinstance(bill_no, str) or not bill_no.strip():
+            raise ErpRequestRefused(f"ensure draft {doctype}", "supplier invoice number is required for complete matching")
+        if not isinstance(supplier, str) or not supplier.strip():
+            raise ErpRequestRefused(f"ensure draft {doctype}", "supplier reference is required for complete matching")
+        if document.get("bill_no") != bill_no or document.get("supplier") != supplier:
+            raise ErpRequestRefused(
+                f"ensure draft {doctype}", "matching identity must equal the approved draft payload identity"
+            )
+        if document.get("company") != company:
+            raise ErpRequestRefused(
+                f"ensure draft {doctype}", "draft payload Company does not match the immutable Company binding"
+            )
+        match_filters = [
+            ["bill_no", "=", bill_no],
+            ["supplier", "=", supplier],
+            ["company", "=", company],
+        ]
+
+        # A normal Frappe List result is permission-filtered and cannot establish completeness.
+        # Only the versioned Site-side contract below can authorise adoption or a new create.
         adopted_documents: dict[str, Mapping[str, Any]] = {}
 
         def find_existing() -> str | None:
-            # Frappe's list default is name only. Request lifecycle fields explicitly; the
-            # request boundary adds Company for isolation and validates it before typed rows return.
-            existing = self.find_documents(
-                doctype, match_filters, fields=["name", "docstatus"], limit=5
-            )
-            if not existing:
-                return None
-            if len(existing) > 1:
-                raise ErpRequestRefused(
-                    f"adopt existing {doctype}",
-                    f"multiple matching {doctype} documents were found; refusing ambiguous adoption",
-                )
-            if len(existing) == 1:
-                # A Site may impose a smaller page cap than requested. Inspect the next offset
-                # before treating one returned row as a unique business-identity match.
-                next_page = self.find_documents(
-                    doctype,
-                    match_filters,
-                    fields=["name", "docstatus"],
-                    limit=1,
-                    limit_start=1,
-                )
-                if next_page:
+            try:
+                existing = self.find_purchase_invoice_matches(bill_no=bill_no, supplier=supplier)
+                if not existing:
+                    return None
+                if len(existing) > 1:
                     raise ErpRequestRefused(
                         f"adopt existing {doctype}",
-                        f"multiple matching {doctype} documents were found across list pages; "
-                        "refusing ambiguous adoption",
+                        f"multiple matching {doctype} documents were found; refusing ambiguous adoption",
                     )
 
-            row = existing[0]
-            name = row.get("name")
-            if not isinstance(name, str) or not name.strip():
-                raise ErpRequestRefused(
-                    f"adopt existing {doctype}",
-                    f"the matching {doctype} list row has no valid document identity",
-                )
-            try:
-                self._check_draft_docstatus(row, f"adopt existing {doctype}")
-            except ErpRequestRefused as exc:
-                raise ErpRequestRefused(
-                    f"adopt existing {doctype}",
-                    f"matching {doctype} {name!r} exists but is not explicitly Draft; "
-                    "refusing adoption and duplicate creation",
-                ) from exc
+                row = existing[0]
+                name = row.get("name")
+                if not isinstance(name, str) or not name.strip():
+                    raise ErpRequestRefused(
+                        f"adopt existing {doctype}",
+                        f"the matching {doctype} has no valid document identity",
+                    )
+                if row.get("docstatus") != 0 or type(row.get("docstatus")) is not int:
+                    raise ErpRequestRefused(
+                        f"adopt existing {doctype}",
+                        f"matching {doctype} {name!r} exists but is not explicitly Draft; "
+                        "refusing adoption and duplicate creation",
+                    )
 
-            # A list row is only a candidate. Re-read the exact document through the same
-            # authorized Company-scoped client before allowing the idempotency writer to adopt it.
-            current = self.get_document(doctype, name)
-            self._check_document_identity(
-                current, doctype=doctype, name=name, operation=f"adopt existing {doctype}"
-            )
-            try:
+                # A complete Site-side lookup proves the candidate set. The selected Draft is
+                # still re-read through this same authorised customer client before adoption.
+                current = self.get_document(doctype, name)
+                self._check_document_identity(
+                    current, doctype=doctype, name=name, operation=f"adopt existing {doctype}"
+                )
                 self._check_draft_docstatus(current, f"adopt existing {doctype}")
-            except ErpRequestRefused as exc:
+                adopted_documents[name] = dict(current)
+                log.info("reusing existing draft", extra={"doctype": doctype, "document": name})
+                return name
+            except ErpRequestRefused:
+                raise
+            except Exception as exc:  # noqa: BLE001 - a failed or unauthorised pre-read cannot allow create
                 raise ErpRequestRefused(
-                    f"adopt existing {doctype}",
-                    f"matching {doctype} {name!r} changed or is not explicitly Draft on read-back; "
-                    "refusing adoption and duplicate creation",
+                    f"match existing {doctype}",
+                    f"complete matching could not be established; refusing create ({type(exc).__name__})",
                 ) from exc
-            adopted_documents[name] = dict(current)
-            log.info("reusing existing draft", extra={"doctype": doctype, "document": name})
-            return name
 
         created: dict[str, Any] = {}
 
