@@ -40,23 +40,32 @@ class FakeDB:
         self.rollbacks: list[str | None] = []
         self.released: list[str] = []
         self.hide_once: set[str] = set()
+        self.hide_always: set[str] = set()
         self.fail_insert: str | None = None
+        self.events: list[tuple[str, Any]] = []
+        self.get_value_calls: list[dict[str, Any]] = []
 
     def table(self, doctype: str) -> dict[str, dict]:
         return self.tables.setdefault(doctype, {})
 
     def savepoint(self, name: str) -> None:
         self.savepoints.append(name)
+        self.events.append(("savepoint", name))
 
     def rollback(self, *, save_point: str | None = None) -> None:
         self.rollbacks.append(save_point)
+        self.events.append(("rollback", save_point))
 
     def release_savepoint(self, name: str) -> None:
         self.released.append(name)
 
     def get_value(self, doctype, name, fields=None, as_dict=False, **kwargs):
+        self.get_value_calls.append(
+            {"doctype": doctype, "name": name, "for_update": kwargs.get("for_update", False)}
+        )
+        self.events.append(("get_value", kwargs.get("for_update", False)))
         row = self.table(doctype).get(name)
-        if row is None or name in self.hide_once:
+        if row is None or name in self.hide_once or name in self.hide_always:
             self.hide_once.discard(name)
             return None
         if as_dict:
@@ -275,7 +284,32 @@ def test_a_lost_race_is_rolled_back_to_its_savepoint_and_read_again(app):
         )
     assert raised.value.owner == "PI-0001"
     assert app.frappe.db.rollbacks == [app.frappe.db.savepoints[0]]
+    assert app.frappe.db.get_value_calls[-1]["for_update"] is True
+    assert app.frappe.db.events[-2:] == [
+        ("rollback", app.frappe.db.savepoints[0]),
+        ("get_value", True),
+    ]
     assert len(app.frappe.db.table(app.identity.DOCTYPE)) == 1
+
+
+def test_duplicate_recovery_fails_closed_when_the_winner_row_is_missing(app):
+    key = app.identity.identity_key("Acme Trading LLC", "INV-1", "SUP-1")
+    app.frappe.db.table(app.identity.DOCTYPE)[key] = {
+        "name": key,
+        "reservation_key": key,
+        "identity_tuple": app.identity.canonical_identity("Acme Trading LLC", "INV-1", "SUP-1"),
+        "company": "Acme Trading LLC",
+        "bill_no": "INV-1",
+        "supplier": "SUP-1",
+        "purchase_invoice": "PI-0001",
+    }
+    app.frappe.db.hide_once.add(key)
+    app.frappe.db.hide_always.add(key)
+    with pytest.raises(app.identity.ReservationCorrupt, match="disappeared"):
+        app.identity.claim(
+            company="Acme Trading LLC", bill_no="INV-1", supplier="SUP-1", purchase_invoice="PI-0002"
+        )
+    assert app.frappe.db.get_value_calls[-1]["for_update"] is True
 
 
 def test_a_reservation_whose_stored_tuple_does_not_match_its_key_fails_closed(app):
