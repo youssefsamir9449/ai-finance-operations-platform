@@ -97,8 +97,8 @@ def test_an_ensure_is_one_logical_write_even_across_adapter_instances(tmp_path):
     store = SqlIdempotencyStore(tmp_path / "idem.db")
     site = site_with(AGENCY_REQUIRED_DOCTYPES)
 
-    first = agency(site, store).ensure_customer("Acme Trading LLC")
-    second = agency(site, store).ensure_customer("Acme Trading LLC")
+    first = agency(site, store).ensure_customer("Acme Trading LLC", crm_organization="CRM-ORG-0001")
+    second = agency(site, store).ensure_customer("Acme Trading LLC", crm_organization="CRM-ORG-0001")
 
     assert first.name == second.name
     assert first.created is True
@@ -161,7 +161,7 @@ def test_an_ambiguous_create_is_recorded_and_never_retried():
 def test_an_adapter_without_a_store_refuses_to_write():
     site = site_with(AGENCY_REQUIRED_DOCTYPES)
     with pytest.raises(IdempotencyStoreUnavailable):
-        agency(site, None).ensure_customer("Acme Trading LLC")
+        agency(site, None).ensure_customer("Acme Trading LLC", crm_organization="CRM-ORG-0001")
     assert site.writes() == []
 
 

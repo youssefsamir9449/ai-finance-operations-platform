@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import re
-import tomllib
 from pathlib import Path
 
 from finance_platform.domain.gl import CANCELLATION_SOURCE, GL_ENTRY_FIELDS, PRECISION_SOURCE, SOURCE
@@ -67,22 +66,25 @@ def test_agency_pins_are_exact_and_dependency_ranges_intersect() -> None:
     assert_satisfies(frappe["version"], crm["frappe_dependency"])
 
 
-def test_platform_runtime_and_typecheck_target_python_314() -> None:
-    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert project["project"]["requires-python"] == ">=3.14,<3.15"
-    assert project["tool"]["pyright"]["pythonVersion"] == "3.14"
+def test_the_whole_repository_declares_one_python_line() -> None:
+    """One 3.14 line for the repository, not a separate range per runtime.
+
+    Asserted textually rather than by parsing TOML: this module is imported by every suite run, and a
+    text assertion cannot drift with a parser's version.
+    """
+    project = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'requires-python = ">=3.14,<3.15"' in project
+    assert 'pythonVersion = "3.14"' in project
     assert (ROOT / ".python-version").read_text(encoding="utf-8").strip() == "3.14"
 
     # These are separate deployable customer extensions and remain independent of the
     # agency platform's interpreter floor.
-    customer_app = tomllib.loads(
-        (ROOT / "site_extension" / "pyproject.toml").read_text(encoding="utf-8")
-    )
-    staging_app = tomllib.loads(
-        (ROOT / "deploy" / "site-extension" / "pyproject.toml").read_text(encoding="utf-8")
-    )
-    assert customer_app["project"]["requires-python"] == ">=3.10"
-    assert staging_app["project"]["requires-python"] == ">=3.10"
+    for extension in (
+        ROOT / "site_extension" / "pyproject.toml",
+        ROOT / "deploy" / "site-extension" / "pyproject.toml",
+    ):
+        text = extension.read_text(encoding="utf-8")
+        assert 'requires-python = ">=3.10"' in text
 
 
 def test_customer_site_versions_remain_independent_from_agency_pins() -> None:

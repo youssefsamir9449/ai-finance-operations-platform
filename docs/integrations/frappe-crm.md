@@ -66,11 +66,25 @@ read the Deal and its organization, create or adopt the Customer through
 only then store the references in the customer registry. Every step reads before it writes, refuses a
 conflict rather than overwriting, and reads back after writing.
 
+**The Customer's identity is the Organization, not a name.** `Customer.platform_crm_organization`
+holds the CRM Organization's document name and is unique on the Site (see
+[erpnext.md](erpnext.md#the-customer-organization-identity-field)); creation is keyed on it, so two
+attempts cannot produce two Customers, and the loser of a unique conflict reads the winner back and
+adopts it. A display name is never an identity: two Organizations may share one.
+
 **One Customer per CRM Organization, not per Deal.** An Organization is the legal counterparty; its
 Deals are opportunities. A second Deal for the same Organization reuses the same Customer and leaves
 `Customer.crm_deal` naming the Deal that created it. A Deal in a different Organization is never
-treated as the same customer because the display name matches: the Deal's own `organization` is read
-from the CRM and compared, and a mismatch is refused.
+treated as the same customer: the Deal's own `organization` is read from the CRM and compared, and a
+mismatch is refused.
+
+**The competing hook is disabled, and the platform checks that it is.** Before anything is written, the
+lifecycle reads `ERPNext CRM Settings` through its own resource route
+(`/api/resource/ERPNext CRM Settings/ERPNext CRM Settings`, a read behind Frappe's permission check -
+no RPC is opened for it) and refuses unless `enabled` is set, `create_customer_on_status_change` is
+clear and `is_erpnext_in_different_site` is clear. The first setting is the competing status-change
+hook; the third decides whether the platform's links mean anything on this Site at all. A Site in any
+other shape cannot onboard a customer.
 
 What is not claimed: this is the platform's sequence against the fake Site in `tests/frappe_fake.py`.
 The CRM's native paths have not been exercised on a real Agency Site, and no live Site has confirmed

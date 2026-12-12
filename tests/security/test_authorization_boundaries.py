@@ -399,7 +399,7 @@ def test_unauthorized_agency_operations_issue_zero_requests():
         idempotency=InMemoryIdempotencyStore(),
     )
     with pytest.raises(AuthorizationError):
-        unbound.ensure_customer("Acme Trading LLC")
+        unbound.ensure_customer("Acme Trading LLC", crm_organization="CRM-ORG-0001")
     assert site.requests == []
 
     denied_crm = FrappeCrmClient(
@@ -435,7 +435,7 @@ def test_an_authorized_agency_write_reaches_the_agency_site():
         authorizer=agency_authorizer(),
         idempotency=InMemoryIdempotencyStore(),
     )
-    record = adapter.ensure_customer("Acme Trading LLC")
+    record = adapter.ensure_customer("Acme Trading LLC", crm_organization="CRM-ORG-0001")
     assert record.created is True
     assert site.created("Customer")
 

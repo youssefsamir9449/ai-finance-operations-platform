@@ -36,8 +36,9 @@ complete on its own, and the lock states what is still floating.
 | Yarn | 1.22.22 (classic) | the three pinned apps ship a v1 `yarn.lock` |
 | Operating system | Debian 13 (trixie) slim, linux/amd64 | upstream's own Bench container recipe |
 
-The finance platform is a separate deployable runtime. Its Python floor is recorded in the lock so
-the two are not confused, but this lock does not pin the platform's interpreter.
+The whole repository is on one Python line: the finance platform declares the same `>=3.14,<3.15` as
+the Bench, and `.python-version` pins 3.14. The platform is deployed separately from the Bench, but not
+on a different interpreter.
 
 ### What is not locked
 

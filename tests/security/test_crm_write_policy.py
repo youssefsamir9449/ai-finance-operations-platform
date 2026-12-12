@@ -24,6 +24,7 @@ from finance_platform.integrations.frappe_crm.client import (
     CRM_OPERATION_KEY_FIELD,
     CRM_ORGANIZATION,
     CRM_REQUIRED_DOCTYPES,
+    CRM_SETTINGS,
     ERP_NEXT_CUSTOMER_FIELD,
     CrmRequestRefused,
     FrappeCrmClient,
@@ -37,7 +38,7 @@ AGENCY = "Agency Studio LLC"
 STATUS = "New"
 
 #: The DocTypes the platform reads but never writes: no typed create, no typed update.
-READ_ONLY = (CRM_CONTACT, CRM_LEAD_STATUS, CRM_DEAL_STATUS)
+READ_ONLY = (CRM_CONTACT, CRM_LEAD_STATUS, CRM_DEAL_STATUS, CRM_SETTINGS)
 #: The DocTypes with a typed create and no typed update.
 CREATE_ONLY = (CRM_ORGANIZATION,)
 

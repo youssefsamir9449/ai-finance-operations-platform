@@ -7,24 +7,25 @@ setting says - when a Sales Order or a Quotation is opened for a Deal that has n
 creation authorities produce two Customers for one customer, and the second one is the one nobody
 chose.
 
-So the platform is the authority. `AgencyErpNext.ensure_customer` creates the Customer once, keyed by
-its business name through the durable idempotency writer, and this module links it before any
-commercial document exists:
+So the platform is the authority, and the Customer's identity is the CRM Organization, not a name:
 
+* `Customer.platform_crm_organization` holds the CRM Organization's document name, and it is unique on
+  the Agency Site. A display name is not an identity - two Organizations may share one - and the unique
+  index is the control that makes a duplicate impossible rather than unlikely.
 * `CRM Deal.erpnext_customer` names the Customer. Upstream's own `get_local_customer()` reads that
-  field, and a Deal that carries it never reaches upstream's creation code again.
-* `Customer.crm_deal` records the Deal the Customer came from, written only when the Site has the
-  field and only when it is empty.
+  field, so a Deal that carries it never reaches upstream's creation code again.
+* `Customer.crm_deal` records the Deal the Customer came from, written only when the Site has the field
+  and only when it is empty.
 
-**One Customer per organization, not per Deal.** A CRM Organization is the legal counterparty; its
-Deals are opportunities. A second Deal for the same organization reuses the same Customer, and the
-reverse link keeps naming the Deal that created it. A different organization is never treated as the
-same customer because its display name matches: the Deal's own organization is read from the CRM and
-compared, and a mismatch is refused rather than merged.
+**One Customer per organization, not per Deal.** An Organization is the legal counterparty; its Deals
+are opportunities. A second Deal for the same Organization reuses the same Customer, and the reverse
+link keeps naming the Deal that created it.
 
-Nothing here is written optimistically. Each step reads what is there, refuses a conflict, writes one
-value, and reads it back; the registry is updated last, so a failed or ambiguous write never leaves a
-binding that claims a link the Site does not hold.
+**Everything is validated before anything is written.** The Deal's organization, the registry binding
+and any Customer the Deal or the registry already names are all checked first, so a run that must fail
+fails before it has changed a single record. Then the writes happen in one order - Customer, its links,
+the Deal's link, the registry last - and each one is read back, so a binding never claims a link the
+Site does not hold and a retry after a partial failure reconciles what exists instead of creating more.
 """
 
 from __future__ import annotations
@@ -37,12 +38,19 @@ from finance_platform.domain.integration_mappings import (
     CustomerRecord,
     MappingError,
 )
-from finance_platform.integrations.erpnext.agency import AgencyErpNext
+from finance_platform.integrations.erpnext.agency import (
+    CUSTOMER_ORGANIZATION_FIELD,
+    AgencyErpNext,
+)
 from finance_platform.integrations.frappe_crm.client import FrappeCrmClient
 
 
 class CustomerLinkConflict(MappingError):
     """Two records disagree about which customer this is, so nothing is written."""
+
+
+class CustomerLifecycleBlocked(MappingError):
+    """The Agency Site is not configured for platform-managed customer creation, so nothing is written."""
 
 
 class CustomerBindingStore(Protocol):
@@ -83,16 +91,18 @@ class CustomerLifecycle:
     ) -> CustomerRecord:
         """Return the customer's binding with its CRM and ERPNext links in place, creating once.
 
-        Repeating the call changes nothing: the Customer is found by name, the Deal's link is already
-        set, and the registry already records it. A conflict anywhere - a Deal in another
-        organization, a Customer linked to another Deal, a binding that names another Customer - is
-        refused before the next write rather than resolved by overwriting.
+        Repeating the call changes nothing: the Customer is found by its Organization identity, the
+        Deal's link is already set, and the registry already records it.
         """
         identifier = _text(customer_id, "customer_id")
         organization_name = _text(organization, "organization")
         deal_name = _text(deal, "deal")
         requested_customer = _text(customer_name, "customer_name")
 
+        # 0. The Site must be configured so the CRM cannot create a Customer of its own.
+        self._require_settings()
+
+        # 1. Validate every existing relationship before writing anything.
         record = self._registry.get(identifier)
         existing = record.agency
         if existing.crm_organization and existing.crm_organization != organization_name:
@@ -100,42 +110,114 @@ class CustomerLifecycle:
                 f"customer {identifier} belongs to CRM Organization {existing.crm_organization!r}, "
                 f"not {organization_name!r}"
             )
-
         deal_document = self._crm.get_deal(deal_name)
         if deal_document.organization != organization_name:
             raise CustomerLinkConflict(
                 f"deal {deal_name} belongs to CRM Organization {deal_document.organization!r}, "
                 f"not {organization_name!r}"
             )
+        named = self._named_customer(deal_document.erpnext_customer, existing.erpnext_customer)
+        if named:
+            self._verify_customer(named, organization_name, registry_confirmed=bool(existing.erpnext_customer))
 
-        customer = self._customer_for(deal_document.erpnext_customer, requested_customer)
-        if existing.erpnext_customer and existing.erpnext_customer != customer:
-            raise CustomerLinkConflict(
-                f"customer {identifier} is already linked to ERPNext Customer "
-                f"{existing.erpnext_customer!r}, not {customer!r}"
-            )
-        self._crm.link_customer(deal_name, customer)
+        # 2. Resolve or create the Customer by the Organization identity.
+        customer = self._resolve_customer(named, requested_customer, organization_name, deal_name)
+
+        # 3. Customer-side links, verified before the Deal is touched.
         origin = self._record_origin(customer, deal_name, organization_name)
+
+        # 4. The Deal's link to the Customer, verified.
+        self._crm.link_customer(deal_name, customer)
+
+        # 5. The registry last, so it never claims a link the Site does not hold.
         return self._remember(record, organization_name, origin, customer)
 
-    # -- steps -----------------------------------------------------------
-    def _customer_for(self, linked: str, requested: str) -> str:
-        """The Customer this Deal belongs to: the one it already names, or the one we create.
+    # -- validation ------------------------------------------------------
+    def _require_settings(self) -> None:
+        """Refuse unless the CRM's own Customer creation is disabled and the apps share one Site."""
+        settings = self._crm.erpnext_crm_settings()
+        if not settings.supports_platform_customer_creation():
+            raise CustomerLifecycleBlocked(settings.refusal())
 
-        A Deal that already names a Customer keeps it. The name a caller passes is the Customer's
-        business name, which is what the Customer is created from; it is not the document name, so it
-        is not compared with one.
+    def _named_customer(self, deal_customer: str, recorded_customer: str) -> str:
+        """The Customer the Deal or the registry already names, refusing two different answers."""
+        named = {name for name in (deal_customer, recorded_customer) if name}
+        if len(named) > 1:
+            raise CustomerLinkConflict(
+                f"the CRM Deal names ERPNext Customer {deal_customer!r} and the registry records "
+                f"{recorded_customer!r}; refusing to choose between them"
+            )
+        return named.pop() if named else ""
+
+    def _verify_customer(self, customer: str, organization: str, *, registry_confirmed: bool) -> None:
+        """Prove an existing Customer belongs to this Organization, or refuse.
+
+        Three proofs are accepted, in order: the Customer's own Organization field, the Organization of
+        the Deal it records as its origin, and the registry binding the platform itself wrote. A
+        matching display name is not one of them.
         """
-        if linked:
-            return linked
-        return self._agency.ensure_customer(requested).name
+        recorded = self._agency.customer_organization_link(customer)
+        if recorded:
+            if recorded != organization:
+                raise CustomerLinkConflict(
+                    f"customer {customer} belongs to CRM Organization {recorded!r}, not {organization!r}"
+                )
+            return
+        if self._agency.customer_deal_link_supported():
+            origin = self._agency.customer_deal_link(customer)
+            if origin:
+                origin_document = self._crm.get_deal(origin)
+                if origin_document.organization != organization:
+                    raise CustomerLinkConflict(
+                        f"customer {customer} records Deal {origin!r} of CRM Organization "
+                        f"{origin_document.organization!r}, not {organization!r}"
+                    )
+                return
+        if registry_confirmed:
+            return
+        raise CustomerLinkConflict(
+            f"customer {customer} has no {CUSTOMER_ORGANIZATION_FIELD} reference, no originating Deal "
+            f"and no registry binding, so it cannot be shown to belong to CRM Organization "
+            f"{organization!r}; reconcile it by hand rather than adopting it"
+        )
+
+    # -- resolution ------------------------------------------------------
+    def _resolve_customer(self, named: str, requested: str, organization: str, deal: str) -> str:
+        """The Customer for this Organization: found by identity, adopted, or created once.
+
+        Three lookups, in order of authority: the Organization identity, the Deal a Customer records as
+        its origin (upstream's own first lookup, which is what a Customer created before the identity
+        field still carries), and finally creation. Two lookups that name different Customers is a
+        refusal: choosing one would silently detach the other.
+        """
+        found = self._agency.find_customer_by_organization(organization)
+        if found:
+            if named and named != found:
+                raise CustomerLinkConflict(
+                    f"CRM Organization {organization!r} already has ERPNext Customer {found!r}, but "
+                    f"the records name {named!r}; refusing to choose between them"
+                )
+            return found
+        by_deal = self._agency.find_customer_by_deal(deal)
+        candidates = {name for name in (named, by_deal) if name}
+        if len(candidates) > 1:
+            raise CustomerLinkConflict(
+                f"deal {deal} and the records name different customers ({sorted(candidates)}); "
+                "refusing to choose between them"
+            )
+        if candidates:
+            candidate = candidates.pop()
+            self._verify_customer(candidate, organization, registry_confirmed=bool(named))
+            self._agency.link_customer_organization(candidate, organization)
+            return candidate
+        return self._agency.ensure_customer(requested, crm_organization=organization).name
 
     def _record_origin(self, customer: str, deal: str, organization: str) -> str:
         """The Deal the Customer records as its origin, writing it only when it records none.
 
         A Customer that already records this Deal is done. One that records another Deal is either a
-        second Deal of the same organization - which keeps the original origin, because that is what
-        the field means - or a Deal of another organization, which is a conflict. The recorded Deal's
+        second Deal of the same Organization - which keeps the original origin, because that is what
+        the field means - or a Deal of another Organization, which is a conflict. The recorded Deal's
         organization is read from the CRM to tell those two apart; the answer is never assumed.
         """
         if not self._agency.customer_deal_link_supported():
@@ -157,7 +239,6 @@ class CustomerLifecycle:
     def _remember(
         self, record: CustomerRecord, organization: str, origin: str, customer: str
     ) -> CustomerRecord:
-        """Store the references last, so a binding never claims a link the Site does not hold."""
         updated = replace(
             record,
             agency=AgencyReferences(
@@ -173,4 +254,9 @@ class CustomerLifecycle:
         return self._registry.add(updated)
 
 
-__all__ = ["CustomerBindingStore", "CustomerLifecycle", "CustomerLinkConflict"]
+__all__ = [
+    "CustomerBindingStore",
+    "CustomerLifecycle",
+    "CustomerLifecycleBlocked",
+    "CustomerLinkConflict",
+]

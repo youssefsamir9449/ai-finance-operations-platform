@@ -85,19 +85,21 @@ def test_agency_records_are_refused_without_a_company():
 
 def test_every_agency_document_carries_the_agency_company():
     site = site_with_doctypes()
-    agency(site).ensure_customer("Acme Trading LLC")
+    agency(site).ensure_customer("Acme Trading LLC", crm_organization="CRM-ORG-0001")
     agency(site).ensure_project("Acme onboarding", naming_series="PROJ-.####")
     [customer] = site.created(CUSTOMER)
     [project] = site.created(PROJECT)
     assert customer["customer_name"] == "Acme Trading LLC"
+    # The identity the Customer is created with is the CRM Organization's document name.
+    assert customer["platform_crm_organization"] == "CRM-ORG-0001"
     assert project["company"] == AGENCY
 
 
 # -- customers and projects ----------------------------------------------
 def test_a_customer_is_created_once_and_found_again():
     site = site_with_doctypes()
-    first = agency(site).ensure_customer("Acme Trading LLC")
-    second = agency(site).ensure_customer("Acme Trading LLC")
+    first = agency(site).ensure_customer("Acme Trading LLC", crm_organization="CRM-ORG-0001")
+    second = agency(site).ensure_customer("Acme Trading LLC", crm_organization="CRM-ORG-0001")
 
     assert first.created is True
     assert second.created is False
@@ -108,7 +110,7 @@ def test_a_customer_is_created_once_and_found_again():
 def test_a_customer_type_outside_the_pinned_options_is_refused():
     site = site_with_doctypes()
     with pytest.raises(AgencyRequestRefused):
-        agency(site).ensure_customer("Acme Trading LLC", customer_type="Partnership")
+        agency(site).ensure_customer("Acme Trading LLC", crm_organization="CRM-ORG-0001", customer_type="Partnership")
     assert site.requests == []
 
 
@@ -397,7 +399,7 @@ def test_a_rejected_credential_on_the_agency_site_is_an_authentication_error():
         401, json={"exc_type": "AuthenticationError"}
     )
     with pytest.raises(AuthenticationError):
-        agency(site).ensure_customer("Acme Trading LLC")
+        agency(site).ensure_customer("Acme Trading LLC", crm_organization="CRM-ORG-0001")
 
 
 # -- readiness -----------------------------------------------------------
@@ -434,7 +436,7 @@ def test_an_unreachable_site_is_a_transient_error_on_a_read_and_is_retried():
     site = site_with_doctypes()
     site.timeout = True
     with pytest.raises(TransientError):
-        agency(site).ensure_customer("Acme Trading LLC")
+        agency(site).ensure_customer("Acme Trading LLC", crm_organization="CRM-ORG-0001")
     assert len(site.requests) == 3  # the pre-read is idempotent, so it is retried
 
 
@@ -442,6 +444,6 @@ def test_forbidden_writes_are_refused_without_a_retry():
     site = site_with_doctypes()
     site.forbidden.add(CUSTOMER)
     with pytest.raises(ForbiddenError):
-        agency(site).ensure_customer("Acme Trading LLC")
+        agency(site).ensure_customer("Acme Trading LLC", crm_organization="CRM-ORG-0001")
     # Nothing was written and the refusal was not retried.
     assert site.writes() == []

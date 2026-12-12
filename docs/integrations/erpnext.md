@@ -609,6 +609,34 @@ needs the Site to carry the platform's key, which stock ERPNext does not do:
   platform prefers a blocked operation to a duplicate invoice.
 - No claim is made that this field exists on any real Site: none has been inspected.
 
+### The Customer Organization identity field
+
+An agency `Customer` is identified by the CRM Organization it belongs to, never by its display name:
+two Organizations may share a name, and a lookup by name can return the wrong one. The identity is a
+custom field the Agency Site administrator adds as part of the deployment.
+
+| Property | Value |
+| --- | --- |
+| DocType | `Customer` |
+| Fieldname | `platform_crm_organization` |
+| Label | CRM Organization |
+| Fieldtype | `Data` |
+| Unique | **yes.** The unique index is what makes two Customers for one Organization impossible rather than unlikely, and it is the final control under concurrent creation |
+| Read only | no: the platform writes it once, when it adopts a Customer created before the field existed |
+| Hidden, no copy | yes: hidden on the Customer form and excluded from copy, so a duplicated Customer cannot carry another customer's identity |
+
+What it holds is the CRM Organization's **document name** (`CRM Organization.name`), not its
+`organization_name` display name.
+
+Readiness: `AgencyErpNext.customer_organization_identity_supported()` probes the field with
+`supports_field`, and both `find_customer_by_organization` and `ensure_customer` refuse when it is
+missing - an Agency Site without the field cannot onboard a customer at all. The platform does not
+create the field itself: it does not write DocType metadata.
+
+What the platform cannot establish through the REST surface is whether the Site actually enforces the
+unique index under concurrent inserts. That is a deployment prerequisite and part of the disposable
+Site acceptance run, not something this repository assumes.
+
 ## What the platform never does
 
 - Never writes to a Site other than the one bound to the customer in the client-site registry.

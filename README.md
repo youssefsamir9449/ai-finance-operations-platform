@@ -108,7 +108,10 @@ interface only, it says so in the same paragraph.
 
 ## Quick start
 
-Requires **Python 3.14.x**. The repository's `.python-version` file sets the local toolchain target.
+Requires **Python 3.14.x** (`>=3.14,<3.15`), the same line the Agency Bench runs, because the pinned
+Frappe source requires it. `.python-version` pins 3.14 for development and Pyright checks against 3.14.
+`deploy/agency-site/environment.lock.json` records the interpreter for the Bench and the platform
+together.
 
 ```bash
 python -m venv .venv && . .venv/bin/activate

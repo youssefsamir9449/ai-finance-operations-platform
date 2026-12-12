@@ -58,6 +58,12 @@ CRM_CONTACT = "Contact"
 CRM_LEAD_STATUS = "CRM Lead Status"
 CRM_DEAL_STATUS = "CRM Deal Status"
 
+#: The CRM's ERPNext integration settings, a Single DocType. It is read through its own resource route
+#: (`/api/resource/ERPNext CRM Settings/ERPNext CRM Settings`, which Frappe serves as
+#: `frappe.get_doc(doctype, doctype)` behind a read-permission check), never through an RPC method: the
+#: client's no-RPC rule is not opened to read one setting.
+CRM_SETTINGS = "ERPNext CRM Settings"
+
 CRM_REQUIRED_DOCTYPES: tuple[str, ...] = (
     CRM_ORGANIZATION,
     CRM_LEAD,
@@ -194,6 +200,45 @@ DEAL_FIELDS: tuple[str, ...] = (
 )
 
 
+@dataclass(frozen=True)
+class CrmSettings:
+    """The three settings that decide whether the CRM may create a Customer of its own.
+
+    `create_customer_on_status_change` gates one path; the Sales Order and Quotation paths are gated by
+    `enabled` alone. `is_erpnext_in_different_site` decides whether the CRM talks to this Site or a
+    remote one, and the platform's links only mean anything on the same Site.
+    """
+
+    enabled: bool
+    create_customer_on_status_change: bool
+    is_erpnext_in_different_site: bool
+
+    def supports_platform_customer_creation(self) -> bool:
+        """Whether this Site is configured so the platform is the only creation authority."""
+        return (
+            self.enabled
+            and not self.create_customer_on_status_change
+            and not self.is_erpnext_in_different_site
+        )
+
+    def refusal(self) -> str:
+        """Why the settings are not the supported shape, naming the setting that has to change."""
+        problems: list[str] = []
+        if not self.enabled:
+            problems.append("ERPNext CRM Settings is not enabled")
+        if self.create_customer_on_status_change:
+            problems.append(
+                "create_customer_on_status_change is enabled, so the CRM creates a Customer from a "
+                "Deal on its own status-change hook"
+            )
+        if self.is_erpnext_in_different_site:
+            problems.append(
+                "is_erpnext_in_different_site is set, so the CRM talks to another Site and the "
+                "platform's links on this one do not apply"
+            )
+        return "; ".join(problems) or "the ERPNext CRM Settings are not the supported shape"
+
+
 class CrmRequestRefused(PermanentError):
     """The call was refused before any request: the input cannot be sent honestly."""
 
@@ -290,7 +335,10 @@ class FrappeCrmClient(FrappeClient):
         self._writer = IdempotentWriter(store=idempotency) if idempotency is not None else None
 
     #: The DocTypes the CRM operations need. A request for anything else never leaves this client.
-    ALLOWED_DOCTYPES = CRM_REQUIRED_DOCTYPES
+    #: The CRM DocTypes this client may touch. `ERPNext CRM Settings` is here because the platform must
+    #: know whether the CRM's own customer-creation hook is enabled; it has no write policy, so it stays
+    #: read-only through this client.
+    ALLOWED_DOCTYPES = (*CRM_REQUIRED_DOCTYPES, CRM_SETTINGS)
     #: The operation-specific write policy, and the create-only allowance that goes with it.
     WRITE_POLICY = CRM_WRITE_POLICY
     CREATE_ONLY_FIELDS = CRM_CREATE_ONLY_FIELDS
@@ -539,6 +587,15 @@ class FrappeCrmClient(FrappeClient):
         document = self.get_document(CRM_DEAL, _text(name, "deal name", "get_deal"))
         return _deal(document)
 
+    def erpnext_crm_settings(self) -> CrmSettings:
+        """Read the CRM's ERPNext integration settings from its own resource route."""
+        document = self.get_document(CRM_SETTINGS, CRM_SETTINGS)
+        return CrmSettings(
+            enabled=bool(document.get("enabled")),
+            create_customer_on_status_change=bool(document.get("create_customer_on_status_change")),
+            is_erpnext_in_different_site=bool(document.get("is_erpnext_in_different_site")),
+        )
+
     def link_customer(self, deal: str, customer: str) -> CrmDeal:
         """Point a Deal at the ERPNext Customer that belongs to its organization, once.
 
@@ -738,7 +795,9 @@ __all__ = [
     "CRM_ORGANIZATION",
     "CRM_READ_OPERATION",
     "CRM_REQUIRED_DOCTYPES",
+    "CRM_SETTINGS",
     "CRM_WRITE_OPERATION",
+    "CrmSettings",
     "CrmCapabilityUnavailable",
     "CrmDeal",
     "CrmLead",

@@ -101,13 +101,17 @@ def test_the_bench_interpreter_is_an_exact_patch_inside_the_pinned_frappe_requir
         assert python[field], f"python.{field} must record its evidence"
 
 
-def test_the_platform_runtime_is_recorded_separately_from_the_bench_runtime() -> None:
+def test_the_platform_and_the_bench_are_on_one_python_line() -> None:
     environment = load_environment_lock()
     platform = section(section(environment, "platform_runtime"), "python")
+    bench = section(section(environment, "bench_runtime"), "python")
     project = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
     assert f'requires-python = "{platform["requirement"]}"' in project
+    # The same 3.14 line as the Bench, and no second interpreter that contradicts it.
+    assert platform["requirement"] == bench["requirement"] == ">=3.14,<3.15"
+    assert str(platform["pinned_dev"]).startswith("3.14")
+    assert str(bench["version"]).startswith("3.14")
     assert platform["pinned_patch"] is None
-    assert "not the Bench interpreter" in str(platform["note"])
 
 
 def test_the_bench_cli_is_pinned_to_a_tag_and_commit() -> None:
@@ -235,4 +239,4 @@ def test_the_readme_documents_the_environment_lock_and_how_to_verify_it() -> Non
     assert "fully reproducible" in readme, "the README must warn against claiming full reproducibility"
     for gap in ("ship no lockfile", "uv~=0.13.5", "Yarn without a version", "Debian base image"):
         assert gap in readme, f"the README must name the floating dependency: {gap!r}"
-    assert "separate deployable runtime" in readme
+    assert "one Python line" in readme

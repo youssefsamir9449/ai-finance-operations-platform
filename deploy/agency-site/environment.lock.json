@@ -12,7 +12,7 @@
       "requirement_source": "frappe@314dec450f578db4f4cd1987b152563648b32010 pyproject.toml requires-python",
       "upstream": "https://www.python.org/downloads/release/python-31411/",
       "immutable_ref": "CPython 3.14.11 release, published 2026-12-08",
-      "why_this_patch": "the newest 3.14 patch at the date checked; the pinned Frappe source accepts any 3.14 patch, so the patch is ours to choose and pin",
+      "why_this_patch": "the newest 3.14 patch at the date checked; the pinned Frappe source requires >=3.14,<3.15 and the whole repository, platform included, is on that line",
       "verified_at": "2026-12-12",
       "verification": "python.org release page and ftp index for 3.14.11"
     },
@@ -56,8 +56,9 @@
         "pyproject.toml requires-python",
         ".python-version"
       ],
-      "note": "the finance platform is a separate deployable runtime, not the Bench interpreter. This lock does not pin its patch release; its declared floor is recorded so the two runtimes are not confused.",
-      "verified_at": "2026-12-12"
+      "note": "the whole repository is on one Python line: the finance platform declares the same 3.14 range as the Agency Bench, and .python-version pins 3.14 for development. The platform is deployed separately from the Bench, but it is not on a different interpreter.",
+      "verified_at": "2026-12-12",
+      "pinned_dev": "3.14"
     }
   },
   "services": {
