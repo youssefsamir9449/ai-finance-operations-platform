@@ -979,6 +979,35 @@ def test_configuration_rejects_roles_the_site_extension_cannot_assign():
     with pytest.raises(config_module.StagingConfigError, match="outside the extension allowlist"):
         config_module.from_mapping(raw)
 
+ 
+
+def test_posting_configuration_must_match_a_configured_company_and_currency():
+    raw = raw_config()
+    raw["posting"] = {
+        "company": "Unconfigured Company",
+        "currency": "USD",
+        "voucher_type": "Purchase Invoice",
+        "voucher_no": "PI-0001",
+    }
+    with pytest.raises(config_module.StagingConfigError, match="not in the configured Company set"):
+        config_module.from_mapping(raw)
+
+    raw["posting"]["company"] = "Acme Trading LLC"
+    raw["posting"]["currency"] = "EUR"
+    with pytest.raises(config_module.StagingConfigError, match="does not match"):
+        config_module.from_mapping(raw)
+
+
+def test_the_extension_name_is_not_configurable_to_an_arbitrary_app():
+    raw = raw_config()
+    raw["extension"]["name"] = "another_app"
+    raw["extension"]["methods"] = [
+        method.replace("finance_platform_staging", "another_app")
+        for method in raw["extension"]["methods"]
+    ]
+    with pytest.raises(config_module.StagingConfigError, match="must be finance_platform_staging"):
+        config_module.from_mapping(raw)
+
 
 def test_frappe15_rollback_preserves_user_permission_names_and_uses_narrow_authority():
     source = (EXTENSION / "api.py").read_text(encoding="utf-8")
