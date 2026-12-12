@@ -1,14 +1,13 @@
-# A Frappe 15 app package. `bench get-app` reads this file, so the metadata here is what decides
-# whether the app can be installed at all: the name must match the package directory and the app's
-# `hooks.py`, and the version must be the one the Site reports.
+# A Frappe 15 app package. The package version is derived from the app's
+# __version__, which is also the value exposed through hooks.py and Frappe get_versions().
 [project]
 name = "finance_platform_staging"
-version = "0.2.0"
 description = "Staging-only operations the finance platform's deployment kit calls"
 requires-python = ">=3.10"
-dynamic = ["dependencies"]
+dynamic = ["version", "dependencies"]
 
 [tool.setuptools.dynamic]
+version = {attr = "finance_platform_staging.__version__"}
 dependencies = {file = ["requirements.txt"]}
 
 [build-system]
