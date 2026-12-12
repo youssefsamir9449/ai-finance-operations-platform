@@ -1,22 +1,22 @@
-"""A complete agency list, or a refusal. There is no third answer.
+"""Contract tests for agency complete reads.
 
-Every case here is a Site that answers a list read in a way that makes the set unprovable. The walk in
-`finance_platform.integrations.erpnext.completeness` has to refuse each one rather than return what it
-happened to read, because a caller cannot tell a short list from a complete one once it holds it.
+These tests prove the platform issues one named Site request and validates its response. The fake
+endpoint deliberately does not simulate InnoDB snapshots, concurrent transactions or Frappe
+permissions; those require the live Site integration gate and are not proven by this module.
 """
 
 from __future__ import annotations
 
-import json
-from typing import Any, Mapping, Sequence
+from typing import Any, Sequence
 
 import pytest
 
-from finance_platform.integrations.base import MalformedResponse
 from finance_platform.integrations.erpnext.agency import (
+    AGENCY_COMPLETE_READ_PATH,
     AGENCY_LIST_MAX_ROWS,
     PROJECT,
     AgencyErpNext,
+    AgencyRequestRefused,
     AgencySiteTransport,
     ResultIncomplete,
 )
@@ -30,221 +30,54 @@ OTHER_COMPANY = "Other Company LLC"
 SITE_A = "https://agency-a.frappe.test"
 
 
-class StubReader:
-    """A Site whose list answers are scripted, including the answers a Site should never give."""
+class StaticReader:
+    """A response double for validating the platform-side envelope checks only."""
 
-    def __init__(
+    def __init__(self, result: Any = None, error: Exception | None = None) -> None:
+        self.result = result
+        self.error = error
+        self.calls: list[dict[str, Any]] = []
+
+    def complete_documents(
         self,
+        doctype: str,
+        filters: Sequence[Sequence[Any]],
         *,
-        count: Any = 0,
-        counts: Sequence[Any] | None = None,
-        pages: Mapping[int, Any] | None = None,
-        page_size_cap: int | None = None,
-    ) -> None:
-        self.count = count
-        self.counts = list(counts) if counts is not None else []
-        self.pages = dict(pages or {})
-        self.page_size_cap = page_size_cap
-        self.count_calls: list[list[Any]] = []
-        self.page_calls: list[dict[str, Any]] = []
-
-    def count_documents(self, doctype: str, filters: Sequence[Sequence[Any]]) -> Any:
-        self.count_calls.append([list(condition) for condition in filters])
-        if self.counts:
-            return self.counts.pop(0)
-        return self.count
-
-    def find_documents(self, doctype: str, filters: Sequence[Sequence[Any]], **kw: Any) -> Any:
-        self.page_calls.append(dict(kw))
-        start = int(kw.get("limit_start", 0) or 0)
-        answer = self.pages.get(start, [])
-        if callable(answer):
-            answer = answer(kw)
-        if self.page_size_cap is not None and isinstance(answer, list):
-            answer = answer[: self.page_size_cap]
-        return answer
+        fields: Sequence[str],
+        max_rows: int,
+        page_size: int,
+        operation: str,
+    ) -> Any:
+        self.calls.append(
+            {
+                "doctype": doctype,
+                "filters": [list(row) for row in filters],
+                "fields": list(fields),
+                "max_rows": max_rows,
+                "page_size": page_size,
+                "operation": operation,
+            }
+        )
+        if self.error:
+            raise self.error
+        return self.result
 
 
 def rows(*names: str, **extra: Any) -> list[dict[str, Any]]:
     return [{"name": name, "company": AGENCY, **extra} for name in names]
 
 
-def read(reader: StubReader, *, fields: Sequence[str] = ("name", "company"), max_rows: int = 10):
+def read(reader: StaticReader, *, fields: Sequence[str] = ("name", "company")):
     return read_complete(
         reader,
         doctype=PROJECT,
         filters=[["company", "=", AGENCY]],
         fields=list(fields),
         operation="list Project",
-        max_rows=max_rows,
+        max_rows=AGENCY_LIST_MAX_ROWS,
     )
 
 
-# -- the complete answer ------------------------------------------------
-def test_a_complete_multi_page_result_is_returned_in_order():
-    reader = StubReader(
-        count=3,
-        pages={0: rows("PROJ-0001", "PROJ-0002"), 2: rows("PROJ-0003")},
-    )
-    assert [row["name"] for row in read(reader)] == ["PROJ-0001", "PROJ-0002", "PROJ-0003"]
-    assert [call["limit_start"] for call in reader.page_calls] == [0, 2, 3]
-
-
-def test_an_empty_complete_result_is_an_answer_not_an_error():
-    reader = StubReader(count=0)
-    assert read(reader) == []
-    # No page is walked; the only request is the probe that looks for a row past the reported zero.
-    assert reader.page_calls == [
-        {"fields": ["name"], "limit": 1, "limit_start": 0, "order_by": "name asc"}
-    ]
-
-
-def test_a_server_that_returns_short_pages_still_completes():
-    reader = StubReader(
-        count=3,
-        pages={0: rows("PROJ-0001"), 1: rows("PROJ-0002"), 2: rows("PROJ-0003")},
-        page_size_cap=1,
-    )
-    assert len(read(reader)) == 3
-
-
-def test_every_page_and_both_counts_use_the_same_filters():
-    reader = StubReader(count=2, pages={0: rows("PROJ-0001", "PROJ-0002")})
-    read(reader)
-    expected = [["company", "=", AGENCY]]
-    assert reader.count_calls == [expected, expected]
-    for call in reader.page_calls:
-        assert call["limit_start"] >= 0
-
-
-def test_the_walk_asks_for_a_stable_order():
-    reader = StubReader(count=1, pages={0: rows("PROJ-0001")})
-    read(reader)
-    assert {call["order_by"] for call in reader.page_calls} == {"name asc"}
-
-
-# -- counts that cannot be trusted --------------------------------------
-def test_an_initial_count_that_is_too_high_is_refused():
-    reader = StubReader(count=4, pages={0: rows("PROJ-0001", "PROJ-0002"), 2: []})
-    with pytest.raises(ResultIncomplete):
-        read(reader)
-
-
-def test_a_final_count_that_differs_from_the_initial_one_is_refused():
-    reader = StubReader(counts=[2, 3], pages={0: rows("PROJ-0001", "PROJ-0002")})
-    with pytest.raises(ResultIncomplete):
-        read(reader)
-
-
-def test_a_row_beyond_the_reported_count_is_refused():
-    reader = StubReader(
-        count=2,
-        pages={0: rows("PROJ-0001", "PROJ-0002"), 2: rows("PROJ-0003")},
-    )
-    with pytest.raises(ResultIncomplete):
-        read(reader)
-
-
-def test_a_probe_that_returns_more_than_one_row_is_refused():
-    reader = StubReader(
-        count=1,
-        pages={0: rows("PROJ-0001"), 1: rows("PROJ-0002", "PROJ-0003")},
-    )
-    with pytest.raises(ResultIncomplete):
-        read(reader)
-
-
-def test_a_probe_row_without_an_identity_is_refused():
-    reader = StubReader(count=1, pages={0: rows("PROJ-0001"), 1: [{"company": AGENCY}]})
-    with pytest.raises(ResultIncomplete):
-        read(reader)
-
-
-@pytest.mark.parametrize("count", ["2", None, -1, 2.5, True])
-def test_a_malformed_count_is_refused(count: Any):
-    with pytest.raises(ResultIncomplete):
-        read(StubReader(count=count))
-
-
-def test_a_malformed_count_response_is_refused():
-    class Broken(StubReader):
-        def count_documents(self, doctype, filters):  # type: ignore[no-untyped-def]
-            raise MalformedResponse("agency_frappe", "count", "the body was not an object")
-
-    with pytest.raises(ResultIncomplete):
-        read(Broken())
-
-
-# -- rows that cannot be attributed -------------------------------------
-def test_a_duplicate_row_across_pages_is_refused():
-    reader = StubReader(
-        count=3,
-        pages={0: rows("PROJ-0001", "PROJ-0002"), 2: rows("PROJ-0002")},
-    )
-    with pytest.raises(ResultIncomplete):
-        read(reader)
-
-
-def test_a_row_without_its_identity_is_refused():
-    reader = StubReader(count=1, pages={0: [{"company": AGENCY}]})
-    with pytest.raises(ResultIncomplete):
-        read(reader)
-
-
-def test_a_row_without_a_requested_field_is_refused():
-    reader = StubReader(count=1, pages={0: [{"name": "PROJ-0001"}]})
-    with pytest.raises(ResultIncomplete):
-        read(reader)
-
-
-def test_a_malformed_list_response_is_refused_rather_than_read_as_empty():
-    reader = StubReader(count=1, pages={0: None})
-    with pytest.raises(ResultIncomplete):
-        read(reader)
-
-
-def test_a_row_that_is_not_an_object_is_refused():
-    reader = StubReader(count=1, pages={0: ["PROJ-0001"]})
-    with pytest.raises(ResultIncomplete):
-        read(reader)
-
-
-def test_a_malformed_list_response_from_the_site_is_refused():
-    class Broken(StubReader):
-        def find_documents(self, doctype, filters, **kw):  # type: ignore[no-untyped-def]
-            raise MalformedResponse("agency_frappe", "list", "data was null")
-
-    with pytest.raises(ResultIncomplete):
-        read(Broken(count=1))
-
-
-# -- limits -------------------------------------------------------------
-def test_a_result_beyond_the_documented_maximum_is_refused_rather_than_truncated():
-    reader = StubReader(count=AGENCY_LIST_MAX_ROWS + 1)
-    with pytest.raises(ResultIncomplete):
-        read(StubReader(count=AGENCY_LIST_MAX_ROWS + 1), max_rows=AGENCY_LIST_MAX_ROWS)
-
-
-def test_the_identity_field_must_be_requested():
-    with pytest.raises(ResultIncomplete):
-        read(StubReader(count=0), fields=("company",))
-
-
-def test_a_page_size_of_zero_is_refused_before_anything_is_sent():
-    reader = StubReader(count=1)
-    with pytest.raises(ResultIncomplete):
-        read_complete(
-            reader,
-            doctype=PROJECT,
-            filters=[],
-            fields=["name"],
-            operation="list Project",
-            page_size=0,
-        )
-    assert reader.count_calls == []
-
-
-# -- through the transport: the Company filter is the transport's --------
 def _transport(fake: FakeFrappeSite) -> AgencySiteTransport:
     return AgencySiteTransport(
         SITE_A,
@@ -259,45 +92,180 @@ def _transport(fake: FakeFrappeSite) -> AgencySiteTransport:
 
 
 def _client(fake: FakeFrappeSite) -> AgencyErpNext:
-    transport = _transport(fake)
+    bound = _transport(fake)
     return AgencyErpNext(
-        transport,
+        bound,
         company=AGENCY,
         site=SITE_A,
         actor=agency_actor(),
-        authorizer=transport.authorizer,
+        authorizer=bound.authorizer,
     )
 
 
-def test_a_complete_read_is_scoped_to_the_agency_company_on_every_request():
+# -- one Site-side operation, never a multi-request count/page walk --------
+def test_a_complete_result_uses_exactly_one_named_site_operation():
+    fake = FakeFrappeSite()
+    fake.rows[PROJECT] = rows("PROJ-0001", "PROJ-0002", "PROJ-0003")
+
+    result = _client(fake).list_complete(PROJECT, [])
+
+    assert [row["name"] for row in result] == ["PROJ-0001", "PROJ-0002", "PROJ-0003"]
+    assert len(fake.requests) == 1
+    method, path, params, payload = fake.requests[0]
+    assert method == "POST"
+    assert path == AGENCY_COMPLETE_READ_PATH
+    assert params == {}
+    assert payload["filters"] == [["company", "=", AGENCY]]
+    assert payload["fields"] == ["name", "company"]
+    assert payload["max_rows"] == AGENCY_LIST_MAX_ROWS
+    assert not any(path.endswith("/count") or path.startswith("/api/resource/") for path in fake.paths())
+
+
+def test_the_site_result_is_returned_in_the_deterministic_order_requested():
+    fake = FakeFrappeSite()
+    fake.rows[PROJECT] = rows("PROJ-0003", "PROJ-0001", "PROJ-0002")
+
+    result = _client(fake).list_complete(PROJECT, [])
+
+    assert [row["name"] for row in result] == ["PROJ-0001", "PROJ-0002", "PROJ-0003"]
+
+
+def test_a_missing_snapshot_attestation_is_refused():
+    fake = FakeFrappeSite()
+    fake.rows[PROJECT] = rows("PROJ-0001")
+    fake.overrides[AGENCY_COMPLETE_READ_PATH] = lambda _request: __import__("httpx").Response(
+        200,
+        json={
+            "message": {
+                "doctype": PROJECT,
+                "company": AGENCY,
+                "rows": rows("PROJ-0001"),
+                "snapshot": "unverified",
+            }
+        },
+    )
+
+    with pytest.raises(Exception, match="snapshot"):
+        _client(fake).list_complete(PROJECT, [])
+
+
+def test_a_site_without_the_named_endpoint_fails_closed_without_a_legacy_fallback():
+    fake = FakeFrappeSite()
+    fake.overrides[AGENCY_COMPLETE_READ_PATH] = lambda _request: __import__("httpx").Response(
+        404, json={"exc_type": "NotFound", "exception": "missing"}
+    )
+
+    with pytest.raises(AgencyRequestRefused, match="no multi-request fallback"):
+        _client(fake).list_complete(PROJECT, [])
+
+    assert len(fake.requests) == 1
+    assert fake.paths() == [AGENCY_COMPLETE_READ_PATH]
+
+
+def test_a_non_company_scoped_complete_read_does_not_invent_a_company_field():
+    fake = FakeFrappeSite()
+    fake.rows["Customer"] = [{"name": "CUST-0001", "customer_name": "Acme"}]
+
+    result = _client(fake).list_complete("Customer", [], fields=["name", "customer_name"])
+
+    assert result == [{"name": "CUST-0001", "customer_name": "Acme"}]
+    assert fake.requests[0][3]["company"] is None
+    assert fake.requests[0][3]["fields"] == ["name", "customer_name"]
+
+
+# -- transport boundary and Company isolation -----------------------------
+def test_a_company_filter_is_added_and_the_returned_company_is_checked():
     fake = FakeFrappeSite()
     fake.rows[PROJECT] = [
         {"name": "PROJ-0001", "company": AGENCY},
         {"name": "PROJ-0002", "company": OTHER_COMPANY},
     ]
-    listed = _client(fake).list_complete(PROJECT, [])
-    assert [row["name"] for row in listed] == ["PROJ-0001"]
-    scoped = [["company", "=", AGENCY]]
-    for _method, path, params, _payload in fake.requests:
-        assert json.loads(params["filters"]) == scoped, path
+
+    result = _client(fake).list_complete(PROJECT, [])
+
+    assert [row["name"] for row in result] == ["PROJ-0001"]
+    assert fake.requests[0][3]["filters"] == [["company", "=", AGENCY]]
 
 
-def test_a_complete_read_refuses_a_duplicated_document_on_the_site():
-    """Two documents with one identity is impossible; two matches for one pre-read is not."""
+def test_the_site_answering_for_another_company_is_refused():
     fake = FakeFrappeSite()
-    fake.rows[PROJECT] = [
-        {"name": "PROJ-0001", "company": AGENCY, "project_name": "Acme"},
-        {"name": "PROJ-0002", "company": AGENCY, "project_name": "Acme"},
-    ]
-    client = _client(fake)
-    with pytest.raises(Exception) as raised:
-        client._first_name(PROJECT, [["project_name", "=", "Acme"]], company=AGENCY)
-    assert "cannot tell which one" in str(raised.value)
+    fake.rows[PROJECT] = rows("PROJ-0001")
+    fake.overrides[AGENCY_COMPLETE_READ_PATH] = lambda _request: __import__("httpx").Response(
+        200,
+        json={
+            "message": {
+                "doctype": PROJECT,
+                "company": AGENCY,
+                "rows": [{"name": "PROJ-0001", "company": OTHER_COMPANY}],
+                "snapshot": "mariadb-innodb-repeatable-read",
+            }
+        },
+    )
+
+    with pytest.raises(AgencyRequestRefused, match="not.*agency"):
+        _client(fake).list_complete(PROJECT, [])
 
 
-def test_an_ordinary_page_makes_no_claim_about_the_rest_of_the_set():
+def test_a_duplicate_identity_from_the_site_is_refused():
+    reader = StaticReader(rows("PROJ-0001", "PROJ-0001"))
+    with pytest.raises(ResultIncomplete, match="duplicate"):
+        read(reader)
+
+
+def test_a_missing_identity_is_refused():
+    reader = StaticReader([{"company": AGENCY}])
+    with pytest.raises(ResultIncomplete, match="identity"):
+        read(reader)
+
+
+def test_a_missing_requested_field_is_refused():
+    reader = StaticReader([{"name": "PROJ-0001"}])
+    with pytest.raises(ResultIncomplete, match="missing requested fields"):
+        read(reader)
+
+
+@pytest.mark.parametrize("result", [None, {}, "not rows", [None], ["PROJ-0001"]])
+def test_malformed_complete_read_results_are_refused(result):
+    with pytest.raises(ResultIncomplete):
+        read(StaticReader(result))
+
+
+def test_a_result_over_the_500_row_limit_is_refused_not_truncated():
+    reader = StaticReader(rows(*(f"PROJ-{index:04d}" for index in range(501))))
+    with pytest.raises(ResultIncomplete, match="500-row maximum"):
+        read(reader)
+
+
+def test_the_complete_reader_is_called_once_with_the_same_filters_and_fixed_limit():
+    reader = StaticReader(rows("PROJ-0001"))
+    assert [row["name"] for row in read(reader)] == ["PROJ-0001"]
+    assert len(reader.calls) == 1
+    assert reader.calls[0]["filters"] == [["company", "=", AGENCY]]
+    assert reader.calls[0]["max_rows"] == 500
+    assert reader.calls[0]["page_size"] == 100
+
+
+@pytest.mark.parametrize("page_size", [0, -1, 101, True, "100"])
+def test_invalid_page_sizes_are_refused_before_calling_the_site(page_size):
+    reader = StaticReader(rows("PROJ-0001"))
+    with pytest.raises(ResultIncomplete):
+        read_complete(
+            reader,
+            doctype=PROJECT,
+            filters=[["company", "=", AGENCY]],
+            fields=["name", "company"],
+            operation="list Project",
+            page_size=page_size,
+            max_rows=500,
+        )
+    assert reader.calls == []
+
+
+def test_an_ordinary_page_remains_a_separate_non_complete_read():
     fake = FakeFrappeSite()
-    fake.rows[PROJECT] = [{"name": f"PROJ-{index:04d}", "company": AGENCY} for index in range(5)]
+    fake.rows[PROJECT] = rows(*(f"PROJ-{index:04d}" for index in range(5)))
+
     page = _client(fake).list_page(PROJECT, [], fields=["name"], limit=2)
+
     assert [row["name"] for row in page] == ["PROJ-0000", "PROJ-0001"]
     assert [method for method, _path, _params, _payload in fake.requests] == ["GET"]
