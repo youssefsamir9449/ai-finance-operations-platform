@@ -118,20 +118,32 @@ class _PermissionEvaluationProbe:
 
 
 class _SiteDatabase:
-    def __init__(self) -> None:
-        self.db_type = "mariadb"
+    def __init__(
+        self,
+        *,
+        db_type: str = "mariadb",
+        isolation: str = "REPEATABLE-READ",
+        autocommit: int = 0,
+        in_transaction: int = 1,
+        engine: str = "InnoDB",
+    ) -> None:
+        self.db_type = db_type
+        self.isolation = isolation
+        self.autocommit = autocommit
+        self.in_transaction = in_transaction
+        self.engine = engine
         self.queries: list[str] = []
 
     def sql(self, query, values=None, as_dict=False):  # type: ignore[no-untyped-def]
         self.queries.append(query)
         if "SHOW SESSION VARIABLES LIKE 'transaction_isolation'" in query:
-            return [{"Variable_name": "transaction_isolation", "Value": "REPEATABLE-READ"}]
+            return [{"Variable_name": "transaction_isolation", "Value": self.isolation}]
         if "SELECT @@session.autocommit AS autocommit" in query:
-            return [{"autocommit": 0}]
+            return [{"autocommit": self.autocommit}]
         if "SHOW SESSION STATUS LIKE 'In_transaction'" in query:
-            return [{"Variable_name": "In_transaction", "Value": "1"}]
+            return [{"Variable_name": "In_transaction", "Value": str(self.in_transaction)}]
         if "FROM information_schema.TABLES" in query:
-            return [{"table_name": table, "engine": "InnoDB"} for table in values]
+            return [{"table_name": table, "engine": self.engine} for table in values]
         raise AssertionError(f"unexpected SQL in Site endpoint test: {query}")
 
 
@@ -149,8 +161,8 @@ class _SiteFrappeFake:
     class PermissionError(Exception):
         pass
 
-    def __init__(self, result: Any) -> None:
-        self.db = _SiteDatabase()
+    def __init__(self, result: Any, *, database: _SiteDatabase | None = None) -> None:
+        self.db = database or _SiteDatabase()
         self.conf = {"finance_platform_staging_agency_company": AGENCY}
         self.result = result
         self.list_calls: list[tuple[str, dict[str, Any]]] = []
@@ -174,8 +186,13 @@ class _SiteFrappeFake:
         return self.result
 
 
-def _load_site_endpoint(monkeypatch, result: Any):  # type: ignore[no-untyped-def]
-    frappe = _SiteFrappeFake(result)
+def _load_site_endpoint(
+    monkeypatch,
+    result: Any,
+    *,
+    database: _SiteDatabase | None = None,
+):  # type: ignore[no-untyped-def]
+    frappe = _SiteFrappeFake(result, database=database)
     monkeypatch.setitem(sys.modules, "frappe", frappe)
     module_path = (
         Path(__file__).resolve().parents[2]
@@ -235,7 +252,7 @@ def test_site_endpoint_refuses_501_or_more_rows_without_a_second_query(monkeypat
     frappe, module = _load_site_endpoint(monkeypatch, result)
 
     with pytest.raises(frappe.ValidationError, match="exceeds the 500-row completeness maximum"):
-        _site_read(module, result)
+        _site_read(module)
 
     assert len(frappe.list_calls) == 1
     assert frappe.list_calls[0][1]["start"] == 0
@@ -248,7 +265,7 @@ def test_site_endpoint_evaluates_permission_conditions_once_even_if_the_permissi
     result = [{"name": "PROJ-0001", "company": AGENCY}]
     frappe, module = _load_site_endpoint(monkeypatch, result)
 
-    response = _site_read(module, result)
+    response = _site_read(module)
 
     assert response["rows"] == result
     assert frappe.permission_probe.evaluations == ["permissions-v1"]
@@ -261,7 +278,7 @@ def test_site_endpoint_refuses_a_row_without_company_attribution(monkeypatch):
     frappe, module = _load_site_endpoint(monkeypatch, result)
 
     with pytest.raises(frappe.PermissionError, match="outside the agency Company"):
-        _site_read(module, result)
+        _site_read(module)
 
     assert len(frappe.list_calls) == 1
 
@@ -271,7 +288,7 @@ def test_site_endpoint_refuses_a_foreign_company_row(monkeypatch):
     frappe, module = _load_site_endpoint(monkeypatch, result)
 
     with pytest.raises(frappe.PermissionError, match="outside the agency Company"):
-        _site_read(module, result)
+        _site_read(module)
 
     assert len(frappe.list_calls) == 1
 
@@ -326,11 +343,32 @@ def test_site_endpoint_rejects_unsupported_fields_and_filter_operators_before_li
     assert frappe.list_calls == []
 
 
+@pytest.mark.parametrize(
+    "database, message",
+    [
+        (_SiteDatabase(db_type="postgres"), "require MariaDB"),
+        (_SiteDatabase(isolation="READ-COMMITTED"), "require session isolation REPEATABLE READ"),
+        (_SiteDatabase(autocommit=1), "require autocommit to be disabled"),
+        (_SiteDatabase(in_transaction=0), "no active MariaDB transaction"),
+        (_SiteDatabase(engine="MyISAM"), "transactional storage prerequisites"),
+    ],
+)
+def test_site_endpoint_preserves_database_preconditions_and_refuses_unverified_sessions(
+    monkeypatch, database, message
+):
+    frappe, module = _load_site_endpoint(monkeypatch, [], database=database)
+
+    with pytest.raises(frappe.ValidationError, match=message):
+        _site_read(module)
+
+    assert frappe.list_calls == []
+
+
 def test_site_endpoint_refuses_malformed_list_results(monkeypatch):
     for result in (None, {}, "not rows", [None], [{"company": AGENCY}]):
         frappe, module = _load_site_endpoint(monkeypatch, result)
         with pytest.raises(frappe.ValidationError):
-            _site_read(module, result)
+            _site_read(module)
         assert len(frappe.list_calls) == 1
 
 
