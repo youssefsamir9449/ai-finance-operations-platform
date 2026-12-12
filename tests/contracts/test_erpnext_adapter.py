@@ -111,7 +111,7 @@ def test_auth_header_is_a_frappe_token():
     def handler(request: httpx.Request) -> httpx.Response:
         captured["auth"] = request.headers.get("authorization")
         captured["correlation"] = request.headers.get("x-correlation-id")
-        return httpx.Response(200, json={"data": {"name": "PI-1", "docstatus": 0, "company": "Acme Trading LLC"}})
+        return httpx.Response(200, json={"data": {"doctype": "Purchase Invoice", "name": "PI-1", "docstatus": 0, "company": "Acme Trading LLC"}})
 
     erp = ErpNextClient(
         "https://erp.example.test",
@@ -236,7 +236,7 @@ def test_transient_read_is_retried():
         attempts["n"] += 1
         if attempts["n"] == 1:
             return httpx.Response(503, text="unavailable")
-        return httpx.Response(200, json={"data": {"name": "PI-1", "docstatus": 0, "company": "Acme Trading LLC"}})
+        return httpx.Response(200, json={"data": {"doctype": "Purchase Invoice", "name": "PI-1", "docstatus": 0, "company": "Acme Trading LLC"}})
 
     erp = ErpNextClient(
         "https://erp.example.test",
