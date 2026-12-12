@@ -351,12 +351,18 @@ class _AgencySiteClient(FrappeClient):
             )
 
         doctype = json.get("doctype")
-        if doctype not in self.ALLOWED_DOCTYPES:
+        if not isinstance(doctype, str) or doctype not in self.ALLOWED_DOCTYPES:
             raise AgencyRequestRefused("complete agency read", f"{doctype!r} is not an agency DocType")
         filters = _load_json_param(json.get("filters"), "filters", "complete agency read")
         fields = _load_json_param(json.get("fields"), "fields", "complete agency read")
-        if filters is None or fields is None:
-            raise AgencyRequestRefused("complete agency read", "filters and fields are required")
+        if not isinstance(filters, list) or not isinstance(fields, list) or not fields:
+            raise AgencyRequestRefused(
+                "complete agency read", "filters and fields must be JSON lists, and fields cannot be empty"
+            )
+        if not all(isinstance(field, str) and field.strip() for field in fields):
+            raise AgencyRequestRefused("complete agency read", "fields must contain non-empty field names")
+        if len(fields) > 40 or len(set(fields)) != len(fields):
+            raise AgencyRequestRefused("complete agency read", "fields are duplicated or exceed the limit")
         if "name" not in fields:
             raise AgencyRequestRefused("complete agency read", "the name identity field is required")
 
