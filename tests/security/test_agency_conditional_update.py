@@ -233,3 +233,11 @@ def test_the_extension_verifies_the_saved_company_with_a_locking_current_read():
     assert "frappe.get_doc(doctype, name)" not in source
     assert "document.flags.ignore_permissions = False" in source
     assert "ignore_permissions=True" not in source
+
+
+def test_the_extension_requires_an_active_non_autocommit_request_transaction():
+    source = EXTENSION.read_text(encoding="utf-8")
+    assert "SELECT @@session.autocommit AS autocommit" in source
+    assert "SHOW SESSION STATUS LIKE 'In_transaction'" in source
+    assert "if str(autocommit_rows[0].get(\"autocommit\")).strip() not in {\"0\", \"0.0\"}" in source
+    assert 'str(status["value"]).strip().upper() not in {"1", "ON"}' in source
