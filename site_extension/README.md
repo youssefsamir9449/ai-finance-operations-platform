@@ -4,7 +4,7 @@ A small Frappe app that gives a customer Site one thing: a database-enforced res
 Purchase Invoice's supplier invoice identity, `(company, bill_no, supplier)`.
 
 The implementation is a candidate Site-side uniqueness boundary, not yet a proven production guarantee.
-It must not be described as race-safe until the real MariaDB and PostgreSQL Bench suites pass.
+It must not be described as race-safe until the real MariaDB Frappe Bench suite passes.
 
 The platform's `ErpNextClient.ensure_draft()` used to match an existing Purchase Invoice with a GET
 and then create one with a POST. Two requests are not one decision: another worker, another platform
@@ -33,17 +33,21 @@ The capability contract accepts Frappe major versions **15 and 16 only**. It rea
 
 The current database checks are explicit:
 
-| Frappe | MariaDB minimum | PostgreSQL |
+| Frappe / ERPNext major | Supported database | Minimum database version |
 | --- | --- | --- |
-| 15 | 10.6.6 | Server version 9 or newer, with `READ COMMITTED` isolation |
-| 16 | 11.8 | Server version 9 or newer, with `READ COMMITTED` isolation |
+| 15 | MariaDB | 10.6.6+ |
+| 16 | MariaDB | 11.8 |
 
-MariaDB's default `REPEATABLE READ` is the case the winner-recovery locking read is intended to handle.
-PostgreSQL's winner recovery requires `READ COMMITTED`: a PostgreSQL repeatable-read transaction
-keeps its earlier snapshot and a locking read cannot make a later committed insert visible inside
-that snapshot. PostgreSQL eligibility in the capability response is not a claim that a particular
-ERPNext/Frappe distribution has been production-certified with PostgreSQL. The actual combination
-must pass the live Bench gate before use.
+**PostgreSQL is not a supported database for the released ERPNext v15/v16 combinations.** Frappe
+contains a PostgreSQL adapter, but that does not establish ERPNext compatibility. Frappe's current
+installation matrix lists MariaDB for v15 and v16, and an ERPNext maintainer explicitly stated that
+PostgreSQL is unsupported on v16 and available only on `develop`. This extension therefore rejects
+PostgreSQL for these supported ERPNext releases rather than advertising an unverified database as
+ready. Revisit PostgreSQL only after ERPNext officially supports it on a released branch and this
+project adds that release to its tested version matrix.
+
+The MariaDB v15/v16 minimums above follow the current Frappe installation prerequisites. MariaDB's
+default `REPEATABLE READ` is the case the winner-recovery locking read is intended to handle.
 
 The read-only `purchase_invoice_identity_capability` endpoint verifies the real framework version,
 database engine/version/isolation, installed DocType metadata, physical table columns and primary
@@ -174,6 +178,13 @@ Not enforced, and stated here so nobody assumes otherwise:
 - **A Site where the app is not installed**, or where the patch has not run: the platform refuses to
   create in that case, but a Desk user still can.
 
+
+
+Upstream compatibility references:
+
+- [Frappe installation prerequisites](https://docs.frappe.io/framework/user/en/installation) list MariaDB 10.6.6+ for v15 and MariaDB 11.8 for v16.
+- [ERPNext issue #56865](https://github.com/frappe/erpnext/issues/56865) records the maintainer statement that PostgreSQL is not supported on v16 and is develop-only.
+
 ## What is proven, and what is not
 
 The app's logic - key derivation, tuple verification, authorization, payload validation, the
@@ -181,7 +192,7 @@ reservation protocol, the patch's duplicate refusal - is covered by tests that r
 `tests/unit/test_site_extension_identity.py`.
 
 The property that actually matters - two independent transactions cannot commit two Purchase
-Invoices with the same identity - can only be shown against a real Frappe bench with MariaDB or
-PostgreSQL. Those tests are in `tests/integration/test_purchase_invoice_identity_concurrency.py` and
+Invoices with the same identity - can only be shown against a real Frappe bench with the supported MariaDB configuration. PostgreSQL
+is explicitly rejected for ERPNext v15/v16 and is not a release target. Those tests are in `tests/integration/test_purchase_invoice_identity_concurrency.py` and
 skip unless a bench is configured. **Until they have run against the target Frappe version and
 database engine, the race is not proven closed, and release gate C14 stays open.**
