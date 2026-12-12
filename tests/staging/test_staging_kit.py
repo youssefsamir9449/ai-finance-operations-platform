@@ -2939,3 +2939,167 @@ def test_mariadb_isolation_helper_refuses_non_mariadb_database_types(monkeypatch
         api._mariadb_session_isolation()
 
     assert not any(kind == "sql" for kind, *rest in events)
+
+class _DriftCleanupSite:
+    def __init__(self, current, non_company, *, fail_user_state=False,
+                 malformed_user_state=False, fail_non_company=False,
+                 malformed_non_company=False, restore_conflict=False):
+        self.current = json.loads(json.dumps(current))
+        self.non_company = json.loads(json.dumps(non_company))
+        self.fail_user_state = fail_user_state
+        self.malformed_user_state = malformed_user_state
+        self.fail_non_company = fail_non_company
+        self.malformed_non_company = malformed_non_company
+        self.restore_conflict = restore_conflict
+        self.calls = []
+        self.restore_calls = 0
+
+    def call(self, method, *, params=None):
+        from finance_platform.staging.site import SiteUnavailable
+
+        name = method.rsplit(".", 1)[-1]
+        params = dict(params or {})
+        self.calls.append((name, params))
+        if name == "user_state":
+            if self.fail_user_state:
+                raise SiteUnavailable("user_state read failed")
+            if self.malformed_user_state:
+                return {"unexpected-user@example.test": {}}
+            return json.loads(json.dumps(self.current))
+        if name == "non_company_permissions":
+            if self.fail_non_company:
+                raise SiteUnavailable("non-Company read failed")
+            if self.malformed_non_company:
+                return {"unexpected-user@example.test": "malformed"}
+            return json.loads(json.dumps(self.non_company))
+        if name == "restore_state":
+            self.restore_calls += 1
+            if self.restore_conflict:
+                raise SiteUnavailable("restore_state answered 409: rollback conflict")
+            expected = json.loads(params["expected_current"])
+            if self.current != expected:
+                raise SiteUnavailable("restore_state answered 409: rollback conflict")
+            self.current = json.loads(params["state"])
+            return {"restored": json.loads(json.dumps(self.current))}
+        raise AssertionError(f"unexpected cleanup endpoint: {name}")
+
+
+def _drift_cleanup_fixture(**site_options):
+    from tests.integration.test_frappe_site_contract import _restore_original_from_known_test_states
+
+    original, applied_state = _cas_fixture_states()
+    agency, customer = sorted(original)
+    non_company = {
+        agency: [{
+            "name": "UP-REGION-AGENCY",
+            "user": agency,
+            "allow": "Territory",
+            "for_value": "North",
+            "apply_to_all_doctypes": 1,
+            "applicable_for": None,
+            "is_default": 0,
+            "hide_descendants": 1,
+        }],
+        customer: [],
+    }
+    site = _DriftCleanupSite(applied_state, non_company, **site_options)
+    return (
+        _restore_original_from_known_test_states,
+        site,
+        original,
+        [original, applied_state],
+        non_company,
+        json.dumps([agency, customer]),
+    )
+
+
+def test_live_cleanup_restores_only_an_exact_recorded_test_state():
+    cleanup, site, original, known, non_company, users_json = _drift_cleanup_fixture()
+
+    cleanup(site, users_json, original, known, non_company)
+
+    assert site.current == original
+    assert site.non_company == non_company
+    assert site.restore_calls == 1
+    assert [name for name, _ in site.calls].count("restore_state") == 1
+
+
+def test_live_cleanup_treats_the_original_state_as_a_no_op():
+    cleanup, site, original, known, non_company, users_json = _drift_cleanup_fixture()
+    site.current = json.loads(json.dumps(original))
+
+    cleanup(site, users_json, original, known, non_company)
+
+    assert site.current == original
+    assert site.restore_calls == 0
+    assert "restore_state" not in [name for name, _ in site.calls]
+
+
+@pytest.mark.parametrize("drift", ["role", "company_identity", "company_value"])
+def test_live_cleanup_refuses_unknown_company_state_drift_without_restore(drift):
+    from finance_platform.staging.site import SiteUnavailable
+
+    cleanup, site, original, known, non_company, users_json = _drift_cleanup_fixture()
+    agency = sorted(original)[0]
+    if drift == "role":
+        site.current[agency]["roles"] = ["Accounts User", "Stock User"]
+    elif drift == "company_identity":
+        site.current[agency]["company_permissions"][0]["name"] = "UP-UNKNOWN-IDENTITY"
+    else:
+        site.current[agency]["company_permissions"][0]["for_value"] = "Gamma Trading"
+
+    with pytest.raises(SiteUnavailable, match="does not match any state explicitly recorded"):
+        cleanup(site, users_json, original, known, non_company)
+
+    assert site.restore_calls == 0
+    assert "restore_state" not in [name for name, _ in site.calls]
+
+
+def test_live_cleanup_refuses_non_company_permission_drift_without_restore():
+    from finance_platform.staging.site import SiteUnavailable
+
+    cleanup, site, original, known, non_company, users_json = _drift_cleanup_fixture()
+    agency = sorted(original)[0]
+    site.non_company[agency][0]["for_value"] = "South"
+
+    with pytest.raises(SiteUnavailable, match="non-Company User Permission records drifted"):
+        cleanup(site, users_json, original, known, non_company)
+
+    assert site.restore_calls == 0
+    assert "restore_state" not in [name for name, _ in site.calls]
+
+
+@pytest.mark.parametrize(
+    "site_options,reason",
+    [
+        ({"fail_user_state": True}, "current Site permissions could not be established"),
+        ({"malformed_user_state": True}, "current Site cleanup read-back is incomplete"),
+        ({"fail_non_company": True}, "current Site permissions could not be established"),
+        ({"malformed_non_company": True}, "non-Company User Permission rows"),
+    ],
+)
+def test_live_cleanup_refuses_failed_or_malformed_reads_without_restore(site_options, reason):
+    from tests.integration.test_frappe_site_contract import _restore_original_from_known_test_states
+    from finance_platform.staging.site import SiteUnavailable
+
+    cleanup, site, original, known, non_company, users_json = _drift_cleanup_fixture(**site_options)
+
+    with pytest.raises(SiteUnavailable, match=reason):
+        cleanup(site, users_json, original, known, non_company)
+
+    assert site.restore_calls == 0
+    assert "restore_state" not in [name for name, _ in site.calls]
+
+
+def test_live_cleanup_does_not_report_success_when_allowed_state_cas_conflicts():
+    from finance_platform.staging.site import SiteUnavailable
+
+    cleanup, site, original, known, non_company, users_json = _drift_cleanup_fixture(
+        restore_conflict=True
+    )
+
+    with pytest.raises(SiteUnavailable, match="cleanup refused: compare-and-swap restoration conflicted"):
+        cleanup(site, users_json, original, known, non_company)
+
+    assert site.restore_calls == 1
+    assert site.current != original
