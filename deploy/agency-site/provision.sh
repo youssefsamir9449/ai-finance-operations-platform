@@ -95,8 +95,15 @@ fi
 : "${FRAPPE_DB_ROOT_PASSWORD:?Set FRAPPE_DB_ROOT_PASSWORD to validate the MariaDB server and create the Site}"
 DB_HOST="${FRAPPE_DB_HOST:-127.0.0.1}"
 DB_USER="${FRAPPE_DB_ROOT_USERNAME:-root}"
-DB_FACTS="$(MYSQL_PWD="$FRAPPE_DB_ROOT_PASSWORD" mariadb --host="$DB_HOST" --user="$DB_USER" --batch --skip-column-names --execute='SELECT VERSION(), @@character_set_server, @@collation_server, @@innodb_snapshot_isolation')"
-IFS=
+DB_FACTS="$(MYSQL_PWD="$FRAPPE_DB_ROOT_PASSWORD" mariadb --host="$DB_HOST" --user="$DB_USER" --batch --skip-column-names --execute='SELECT VERSION(), @@character_set_server, @@collation_server, @@skip_character_set_client_handshake, @@innodb_snapshot_isolation')"
+IFS=$'\t' read -r DB_SERVER_VERSION DB_CHARSET DB_COLLATION DB_SKIP_HANDSHAKE DB_SNAPSHOT_ISOLATION <<<"$DB_FACTS"
+MARIADB_VERSION_PATTERN="\${MARIADB_VERSION//./\\.}"
+if [[ ! "$DB_SERVER_VERSION" =~ ^\${MARIADB_VERSION_PATTERN}([.-]|$) || "$DB_CHARSET" != "utf8mb4" || "$DB_COLLATION" != "utf8mb4_unicode_ci" || "$DB_SKIP_HANDSHAKE" != "1" || "$DB_SNAPSHOT_ISOLATION" != "OFF" ]]; then
+  printf 'MariaDB server does not match the Agency lock (expected %s, utf8mb4, utf8mb4_unicode_ci, skip_character_set_client_handshake=ON, innodb_snapshot_isolation=OFF).\n' "$MARIADB_VERSION" >&2
+  exit 2
+fi
+
+BENCH_PATH="$AGENCY_BENCH_PATH"
 CREATED_BENCH=0
 if [[ ! -e "$BENCH_PATH" ]]; then
   bench init --python python3.14 --frappe-branch "$FRAPPE_REF" "$BENCH_PATH"
