@@ -13,6 +13,8 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 import weakref
+
+_AUTHENTICATED_SITE_PROBES = weakref.WeakKeyDictionary()
 from typing import Any, Mapping, Protocol, Sequence
 
 import httpx
