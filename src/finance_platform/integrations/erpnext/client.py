@@ -42,6 +42,7 @@ from finance_platform.domain.idempotency import (
 from finance_platform.integrations.base import (
     MalformedResponse,
     PermanentError,
+    TransientError,
     VerificationError,
     json_body,
 )
@@ -1257,21 +1258,30 @@ class ErpNextClient(FrappeClient):
 
         def create() -> str:
             created_document = self.create_document(doctype, document)
-            name = created_document.get("name")
-            if not isinstance(name, str) or not name.strip():
-                raise ErpRequestRefused(
-                    f"create {doctype}", "the Site create response omitted a valid document identity"
+            try:
+                name = created_document.get("name")
+                if not isinstance(name, str) or not name.strip():
+                    raise ErpRequestRefused(
+                        f"create {doctype}", "the Site create response omitted a valid document identity"
+                    )
+                self._check_document_identity(
+                    created_document, doctype=doctype, name=name, operation=f"create {doctype}"
                 )
-            self._check_document_identity(
-                created_document, doctype=doctype, name=name, operation=f"create {doctype}"
-            )
-            self._check_draft_docstatus(created_document, f"create {doctype}")
-            self._check_purchase_invoice_business_identity(
-                created_document,
-                expected_bill_no=bill_no,
-                expected_supplier=supplier,
-                operation=f"create {doctype}",
-            )
+                self._check_draft_docstatus(created_document, f"create {doctype}")
+                self._check_purchase_invoice_business_identity(
+                    created_document,
+                    expected_bill_no=bill_no,
+                    expected_supplier=supplier,
+                    operation=f"create {doctype}",
+                )
+            except ErpRequestRefused as exc:
+                # The POST has already been sent. A response that cannot prove the created
+                # document's identity is an ambiguous remote outcome, never a retryable no-write.
+                raise TransientError(
+                    self.service,
+                    f"create {doctype} response validation",
+                    f"the remote create may have completed but its response failed identity validation ({exc})",
+                ) from exc
             created.update(created_document)
             return name
 
