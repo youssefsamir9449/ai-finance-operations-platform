@@ -1,8 +1,8 @@
 """Contract tests for agency complete reads.
 
-These tests prove the platform issues one named Site request and validates its response. The fake
-endpoint deliberately does not simulate InnoDB snapshots, concurrent transactions or Frappe
-permissions; those require the live Site integration gate and are not proven by this module.
+The platform tests prove the single named request and response contract. The instrumented Site-endpoint
+tests execute the deployed function with a fake Frappe API to prove one get_list call, its 501-row
+arguments and immediate overflow refusal. They do not execute Frappe, Redis, MariaDB or real permissions.
 """
 
 from __future__ import annotations
@@ -17,7 +17,6 @@ import pytest
 
 from finance_platform.integrations.erpnext.agency import (
     AGENCY_COMPLETE_READ_PATH,
-    AGENCY_LIST_MAX_ROWS,
     PROJECT,
     AgencyErpNext,
     AgencyRequestRefused,
@@ -193,7 +192,7 @@ def _load_site_endpoint(monkeypatch, result: Any):  # type: ignore[no-untyped-de
     return frappe, module
 
 
-def _site_read(module, rows_to_return):  # type: ignore[no-untyped-def]
+def _site_read(module):  # type: ignore[no-untyped-def]
     return module.complete_read(
         doctype=PROJECT,
         filters=[["company", "=", AGENCY]],
@@ -210,7 +209,7 @@ def test_site_endpoint_accepts_the_complete_visible_set_through_500_rows(monkeyp
     ]
     frappe, module = _load_site_endpoint(monkeypatch, result)
 
-    response = _site_read(module, result)
+    response = _site_read(module)
 
     assert len(response["rows"]) == size
     assert response["read_consistency"] == "single-permission-aware-query"
@@ -333,7 +332,6 @@ def test_site_endpoint_refuses_malformed_list_results(monkeypatch):
         with pytest.raises(frappe.ValidationError):
             _site_read(module, result)
         assert len(frappe.list_calls) == 1
-        monkeypatch.undo()
 
 
 # -- one Site-side operation, never a multi-request count/page walk --------
@@ -364,7 +362,7 @@ def test_the_site_result_is_returned_in_the_deterministic_order_requested():
     assert [row["name"] for row in result] == ["PROJ-0001", "PROJ-0002", "PROJ-0003"]
 
 
-def test_a_missing_snapshot_attestation_is_refused():
+def test_a_missing_single_query_attestation_is_refused():
     fake = FakeFrappeSite()
     fake.rows[PROJECT] = rows("PROJ-0001")
     fake.overrides[AGENCY_COMPLETE_READ_PATH] = lambda _request: httpx.Response(
