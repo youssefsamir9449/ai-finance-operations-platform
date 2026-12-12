@@ -205,6 +205,7 @@ class HttpSiteOperator:
         self._api_secret = api_secret
         self._timeout = timeout
         self._client = client
+        self._probed_facts: SiteFacts | None = None
 
     @classmethod
     def from_references(
@@ -224,9 +225,11 @@ class HttpSiteOperator:
 
     # -- the operator protocol -------------------------------------------
     def probe(self) -> SiteFacts:
-        return parse_versions(
+        facts = parse_versions(
             self.call("frappe.utils.change_log.get_versions"), site=self._base_url
         )
+        self._probed_facts = facts
+        return facts
 
     def call(self, method: str, *, params: Mapping[str, Any] | None = None) -> Any:
         if not method or not all(part.isidentifier() for part in method.split(".")):
@@ -248,6 +251,7 @@ class HttpSiteOperator:
 
     def count(self, doctype: str, *, filters: list[list[Any]]) -> int:
         """How many rows match, from the Site's own count route."""
+        _validate_filters(filters)
         headers = {"Authorization": f"token {self._api_key}:{self._api_secret}"}
         try:
             response = self._request(
@@ -260,7 +264,10 @@ class HttpSiteOperator:
             raise SiteUnavailable(f"count {doctype}: {type(exc).__name__}") from exc
         if response.status_code >= 400:
             raise SiteUnavailable(f"count {doctype} answered {response.status_code}")
-        body = response.json()
+        try:
+            body = response.json()
+        except ValueError as exc:
+            raise SiteUnavailable(f"count {doctype} answered with something that is not JSON") from exc
         data = body.get("data") if isinstance(body, Mapping) else None
         if isinstance(data, bool) or not isinstance(data, int) or data < 0:
             raise SiteUnavailable(f"count {doctype} answered {data!r}, which is not a row count")
@@ -276,6 +283,11 @@ class HttpSiteOperator:
         limit_start: int = 0,
         order_by: str | None = None,
     ) -> list[dict]:
+        _validate_filters(filters)
+        if not fields or not all(isinstance(field, str) and field for field in fields):
+            raise SiteUnavailable(f"read {doctype} requires a non-empty list of field names")
+        if limit < 1 or limit_start < 0:
+            raise SiteUnavailable("read limits must be positive and offsets cannot be negative")
         headers = {"Authorization": f"token {self._api_key}:{self._api_secret}"}
         params: dict[str, Any] = {
             "filters": _json(filters),
@@ -293,11 +305,16 @@ class HttpSiteOperator:
             raise SiteUnavailable(f"read {doctype}: {type(exc).__name__}") from exc
         if response.status_code >= 400:
             raise SiteUnavailable(f"read {doctype} answered {response.status_code}")
-        body = response.json()
+        try:
+            body = response.json()
+        except ValueError as exc:
+            raise SiteUnavailable(f"read {doctype} answered with something that is not JSON") from exc
         data = body.get("data") if isinstance(body, Mapping) else None
         if not isinstance(data, list):
             raise SiteUnavailable(f"read {doctype} answered without a data list")
-        return [dict(row) for row in data if isinstance(row, Mapping)]
+        if not all(isinstance(row, Mapping) for row in data):
+            raise SiteUnavailable(f"read {doctype} returned a malformed row")
+        return [dict(row) for row in data]
 
     # -- plumbing --------------------------------------------------------
     def _request(self, method: str, path: str, **kw: Any) -> httpx.Response:
@@ -305,6 +322,37 @@ class HttpSiteOperator:
             return self._client.request(method, self._base_url + path, timeout=self._timeout, **kw)
         with httpx.Client(timeout=self._timeout) as client:
             return client.request(method, self._base_url + path, **kw)
+
+
+def _validate_filters(filters: list[list[Any]]) -> None:
+    if not isinstance(filters, list) or not all(
+        isinstance(item, list) and len(item) == 3 for item in filters
+    ):
+        raise SiteUnavailable("Site filters must be a list of [field, operator, value] triples")
+
+
+def is_authenticated_live_site(
+    operator: SiteOperator | None,
+    *,
+    site_url: str,
+    frappe_major: str,
+    extension: str,
+    extension_version: str,
+) -> bool:
+    """True only after the concrete HTTP operator has probed the configured Site successfully.
+
+    Injected clients and subclasses are deliberately not eligible: they are test transports, not
+    authenticated evidence from the Site's normal HTTPS transport.
+    """
+    if type(operator) is not HttpSiteOperator or operator._client is not None:
+        return False
+    facts = operator._probed_facts
+    return bool(
+        facts
+        and facts.site.rstrip("/") == site_url.rstrip("/")
+        and facts.major == frappe_major
+        and facts.version_of(extension) == extension_version
+    )
 
 
 def _json(value: Any) -> str:
