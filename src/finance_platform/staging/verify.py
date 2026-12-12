@@ -89,6 +89,10 @@ def _flag_is(value: object, expected: int) -> bool:
     return isinstance(value, (int, bool)) and value in (0, 1) and value == expected
 
 
+#: Public aliases for the two validators the preflight kit shares with this module.
+flag_is = _flag_is
+
+
 def _permission_contract(user: str, expected_companies: set[str], answer: object) -> tuple[bool, str]:
     if not isinstance(answer, list):
         raise SiteUnavailable(f"company_permissions for {user} did not return a list")
@@ -655,3 +659,7 @@ def verify_all(
 ) -> tuple[GateResult, ...]:
     wanted = gates or config.gates
     return tuple(verify(gate, config, operator=operator) for gate in wanted)
+
+
+#: The permission-row validator, shared with the preflight kit.
+permission_contract = _permission_contract
