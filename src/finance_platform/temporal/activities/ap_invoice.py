@@ -31,6 +31,7 @@ from finance_platform.domain.finance_processes.extraction import (
 )
 from finance_platform.domain.finance_processes.ap_invoice import (
     AgentAnalysis,
+    AgentFinding,
     APInvoiceRequest,
     ApprovalInfo,
     DecisionReference,
@@ -419,11 +420,11 @@ class APInvoiceActivities:
         analysis = AgentAnalysis(
             narrative=str(output.get("narrative", "")),
             findings=tuple(
-                {
-                    "kind": str(f.get("kind", "note")),
-                    "detail": str(f.get("detail", "")),
-                    "severity": str(f.get("severity", "info")),
-                }
+                AgentFinding(
+                    kind=str(f.get("kind", "note")),
+                    detail=str(f.get("detail", "")),
+                    severity=str(f.get("severity", "info")),
+                )
                 for f in output.get("findings", [])
                 if isinstance(f, Mapping)
             ),
