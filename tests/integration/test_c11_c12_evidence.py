@@ -290,6 +290,31 @@ def test_a_complete_live_bundle_closes_c12_through_public_verify():
     assert "precision:zero_and_three_decimal_companies" not in outcome.reason
 
 
+
+def test_public_verify_does_not_close_c12_when_all_valid_captures_are_fixtures():
+    captures = _zero_and_three_decimal_live_captures()
+    fixture_bundles = []
+    for capture in captures:
+        raw = capture.as_dict()
+        raw["origin"] = "fixture"
+        fixture_bundles.append(bundle_from_mapping(raw))
+
+    primary_bundle, second_bundle = fixture_bundles
+    (outcome,) = verify(
+        primary_bundle,
+        gates=("C12",),
+        additional_bundles=(second_bundle,),
+    )
+
+    assert outcome.status == IMPLEMENTED_NOT_VERIFIED
+    assert outcome.status != CLOSED
+    assert "fixture" in outcome.reason
+    assert "live Site captures" in outcome.reason
+    checks = {check.name: check.ok for check in outcome.checks}
+    assert checks["precision:zero_and_three_decimal_companies"] is True
+    assert [check.name for check in outcome.checks if not check.ok] == ["origin:live"]
+
+
 @pytest.mark.parametrize("value", [False, 0, "0", "No", "false", "N"])
 def test_c12_accepts_recognized_not_cancelled_values(value):
     raw = live()
