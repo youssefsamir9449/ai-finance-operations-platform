@@ -190,7 +190,7 @@ def test_a_site_that_cannot_honour_the_contract_is_refused(change, value):
         client(site).probe_purchase_invoice_ensure_capability()
 
 
-def test_postgres_capability_requires_read_committed_and_reports_the_runtime_engine():
+def test_postgres_capability_is_refused_for_supported_erpnext_releases():
     site = FakeErpNextSite()
     site.capability_response = {
         **site._capability_message(),
@@ -198,20 +198,7 @@ def test_postgres_capability_requires_read_committed_and_reports_the_runtime_eng
         "database_version": "15.6",
         "transaction_isolation": "read committed",
     }
-    answer = client(site).probe_purchase_invoice_ensure_capability()
-    assert answer["database"] == "postgres"
-    assert answer["transaction_isolation"] == "read committed"
-
-
-def test_postgres_capability_refuses_repeatable_read():
-    site = FakeErpNextSite()
-    site.capability_response = {
-        **site._capability_message(),
-        "database": "postgres",
-        "database_version": "15.6",
-        "transaction_isolation": "REPEATABLE-READ",
-    }
-    with pytest.raises(ErpRequestRefused, match="PostgreSQL identity recovery requires READ COMMITTED"):
+    with pytest.raises(ErpRequestRefused, match="PostgreSQL is not supported"):
         client(site).probe_purchase_invoice_ensure_capability()
 
 
