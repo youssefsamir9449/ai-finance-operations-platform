@@ -692,6 +692,24 @@ def test_the_capability_answer_proves_the_installed_schema_and_backfill(app):
     assert answer["ready"] is True
 
 
+def test_capability_accepts_the_documented_frappe_16_mariadb_minimum(app):
+    app.frappe.__version__ = "16.63.0"
+
+    def version_16_sql(query, *args, **kwargs):
+        normalized = " ".join(str(query).upper().split())
+        if "KEY_COLUMN_USAGE" in normalized:
+            return [{"column_name": "name"}]
+        if "SELECT VERSION()" in normalized:
+            return [{"database_version": "11.8.2-MariaDB", "transaction_isolation": "REPEATABLE-READ"}]
+        raise AssertionError(f"unexpected capability SQL: {query}")
+
+    app.frappe.db.sql = version_16_sql
+    answer = app.api.purchase_invoice_identity_capability()
+    assert answer["frappe_version"] == "16.63.0"
+    assert answer["database_version"] == "11.8.2-MariaDB"
+    assert answer["ready"] is True
+
+
 def test_capability_refuses_a_current_invoice_missing_its_reservation(app):
     _invoice(app, "PI-0001")
     with pytest.raises(ValidationError, match="missing its verified identity reservation"):
