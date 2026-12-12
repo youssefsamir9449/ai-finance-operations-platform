@@ -134,13 +134,19 @@ performs no User or User Permission mutation. It does not continue with other ta
 The client preserves and reports the conflict; an operator must inspect and reconcile the Site.
 
 Database locking is deliberately bounded to verified configurations:
-- MariaDB: `tabUser`, `tabHas Role` and `tabUser Permission` must use InnoDB and the session must be
-  `REPEATABLE READ`. Before locking reads, the endpoint inspects the active database's
-  `information_schema.statistics` metadata and deterministically selects a valid BTREE index whose
-  leading column is `user`. It validates the index identifier before using it in `FORCE INDEX`; no
-  suitable, malformed or ambiguous metadata causes fail-closed refusal before mutation. No fixed index
-  name is assumed. The endpoint then locks parent User rows, uses locking reads for Has Role rows, and
-  performs `FOR UPDATE` current/next-key reads on the discovered User Permission `user` range.
+- MariaDB: Frappe v15 supports MariaDB 10.6.6 and later. MariaDB 11.1.1 introduced
+  `transaction_isolation` to replace the legacy `tx_isolation` session variable. One shared helper is
+  used by both `mariadb_runtime` and `restore_state`: it probes the current variable first and probes
+  the legacy name only when the current-name `SHOW SESSION VARIABLES LIKE` result is empty. SQL
+  execution errors are not treated as absence and never trigger fallback. Missing, ambiguous,
+  malformed, empty or unsupported values fail closed. The normalized session isolation must be
+  `REPEATABLE READ`. The tables `tabUser`, `tabHas Role` and `tabUser Permission` must use InnoDB.
+  Before locking reads, the endpoint inspects the active database's `information_schema.STATISTICS`
+  metadata and deterministically selects a valid BTREE index whose leading column is `user`. It
+  validates the index identifier before using it in `FORCE INDEX`; no suitable, malformed or
+  ambiguous metadata causes fail-closed refusal before mutation. No fixed index name is assumed. The
+  endpoint then locks parent User rows, uses locking reads for Has Role rows, and performs
+  `FOR UPDATE` current/next-key reads on the discovered User Permission `user` range.
 - PostgreSQL: the session must be `READ COMMITTED`; the endpoint takes
   `SHARE ROW EXCLUSIVE` locks on User, Has Role and User Permission before reading current state.
 
@@ -184,9 +190,13 @@ the disposable Site has no non-Company rows for the configured integration accou
 
 Mutating live tests include the direct CAS round-trip, two independently authenticated concurrent restore
 requests synchronized at a start barrier, and the actual client-side `deploy.rollback` implementation
-using a confirmed journal and a separate Site read-back. Each test reads the actual current state in its
-`finally` path and uses that fresh result as the CAS precondition. If it cannot establish current state,
-it sends no cleanup mutation and reports that manual reconciliation is required.
+using a confirmed journal and a separate Site read-back. Each test keeps an explicit list of states it
+has actually produced or submitted as valid concurrent targets. Cleanup restores only when the full
+current Company state exactly matches the original state or one of those known test outcomes, and a
+separate read confirms all non-Company User Permission rows still match their captured baseline. Unknown
+Company drift, unrelated permission drift, malformed/failed reads or a CAS conflict refuse cleanup and
+require manual reconciliation. A cleanup restore is accepted only after validating its response and
+independently reading back both permission domains.
 
 Every mutating test requires both:
 
