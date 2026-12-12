@@ -74,7 +74,8 @@ PURCHASE_INVOICE_ENSURE_CONTRACT = "finance-platform.purchase-invoice-ensure.v1"
 #: What the Site says about the capability it implements, so readiness can refuse a Site that cannot
 #: honour the contract instead of discovering it at write time.
 PURCHASE_INVOICE_CAPABILITY_METHOD = "finance_platform.api.purchase_invoice_identity_capability"
-PURCHASE_INVOICE_CAPABILITY_CONTRACT = "finance-platform.purchase-invoice-identity-capability.v2"
+PURCHASE_INVOICE_CAPABILITY_CONTRACT = "finance-platform.purchase-invoice-identity-capability.v3"
+PURCHASE_INVOICE_VALIDATE_HOOK = "finance_platform_erpnext.identity.reserve_on_validate"
 
 
 #: The query parameters each customer-Site route may carry. It is this client's own policy: a
@@ -858,11 +859,12 @@ class ErpNextClient(FrappeClient):
         message = body.get("message") if isinstance(body, Mapping) else None
         required = {
             "contract", "match_contract", "ensure_contract", "identity_doctype", "uniqueness",
-            "database", "database_version", "transaction_isolation", "frappe_version",
-            "doctype_installed", "schema_columns", "identity_primary_key", "identity_autoname",
-            "identity_unique_field", "schema_verified", "backfill_patch", "backfill_completed",
-            "backfill_coverage_verified", "backfill_invoice_count", "backfill_reservation_count",
-            "ready", "authorized_as",
+            "database", "database_version", "transaction_isolation", "innodb_snapshot_isolation",
+            "frappe_version", "doctype_installed", "schema_columns", "identity_primary_key",
+            "identity_autoname", "identity_unique_field", "schema_verified", "backfill_patch",
+            "backfill_completed", "backfill_coverage_verified", "backfill_invoice_count",
+            "backfill_reservation_count", "runtime_hook_expected", "runtime_hook_handlers",
+            "runtime_hook_registered", "readiness_errors", "ready", "authorized_as",
         }
         if not isinstance(message, Mapping) or set(message) != required:
             raise ErpRequestRefused(operation, "the capability response has an unsupported or malformed envelope")
@@ -880,7 +882,7 @@ class ErpNextClient(FrappeClient):
         def version_tuple(value: Any, label: str) -> tuple[int, int, int]:
             if not isinstance(value, str):
                 raise ErpRequestRefused(operation, f"the Site did not report a valid {label}")
-            match = re.match(r"^(\d+)\.(\d+)(?:\.(\d+))?", value.strip())
+            match = re.match(r"^(\\d+)\\.(\\d+)(?:\\.(\\d+))?", value.strip())
             if match is None:
                 raise ErpRequestRefused(operation, f"the Site did not report a valid {label}")
             return int(match.group(1)), int(match.group(2)), int(match.group(3) or 0)
@@ -906,6 +908,38 @@ class ErpNextClient(FrappeClient):
             "read uncommitted", "read committed", "repeatable read", "serializable"
         }:
             raise ErpRequestRefused(operation, "the Site did not report a recognized transaction isolation level")
+
+        snapshot_introduced = {
+            (10, 6): 18,
+            (10, 11): 8,
+            (11, 0): 6,
+            (11, 1): 5,
+            (11, 2): 4,
+            (11, 4): 2,
+        }
+        snapshot_branch = database_version[:2]
+        if snapshot_branch in snapshot_introduced:
+            snapshot_available = database_version[2] >= snapshot_introduced[snapshot_branch]
+        elif database_version >= (11, 6, 2):
+            snapshot_available = True
+        else:
+            raise ErpRequestRefused(
+                operation, "the Site's MariaDB release has no verified innodb_snapshot_isolation support status"
+            )
+        snapshot_isolation = message.get("innodb_snapshot_isolation")
+        if snapshot_isolation == "ON":
+            raise ErpRequestRefused(
+                operation, "innodb_snapshot_isolation=ON is unsupported; winner recovery requires OFF on releases with this variable"
+            )
+        if snapshot_available and snapshot_isolation != "OFF":
+            raise ErpRequestRefused(
+                operation, "the Site did not prove innodb_snapshot_isolation=OFF on a release that supports the variable"
+            )
+        if not snapshot_available and snapshot_isolation != "not_available":
+            raise ErpRequestRefused(
+                operation, "the Site reported an innodb_snapshot_isolation value on a release without that variable"
+            )
+
         if message.get("doctype_installed") is not True:
             raise ErpRequestRefused(operation, "the reservation DocType is not installed")
         columns = message.get("schema_columns")
@@ -943,6 +977,25 @@ class ErpNextClient(FrappeClient):
             raise ErpRequestRefused(
                 operation, "the Site has not verified reservation coverage for every current invoice identity"
             )
+
+        hook_handlers = message.get("runtime_hook_handlers")
+        if (
+            message.get("runtime_hook_expected") != PURCHASE_INVOICE_VALIDATE_HOOK
+            or message.get("runtime_hook_registered") is not True
+            or not isinstance(hook_handlers, list)
+            or any(not isinstance(item, str) for item in hook_handlers)
+            or hook_handlers.count(PURCHASE_INVOICE_VALIDATE_HOOK) != 1
+        ):
+            raise ErpRequestRefused(
+                operation, "the Site's merged runtime Purchase Invoice validate hook is missing or unexpected"
+            )
+        readiness_errors = message.get("readiness_errors")
+        if (
+            not isinstance(readiness_errors, list)
+            or any(not isinstance(item, str) or not item for item in readiness_errors)
+            or readiness_errors
+        ):
+            raise ErpRequestRefused(operation, "the Site reported identity capability readiness errors")
         if message.get("ready") is not True:
             raise ErpRequestRefused(operation, "the Site did not attest that the complete identity capability is ready")
         principal = message.get("authorized_as")

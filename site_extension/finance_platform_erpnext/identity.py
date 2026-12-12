@@ -182,17 +182,29 @@ def claim(
     return purchase_invoice, True
 
 
-def owning_document(owner: str) -> dict[str, Any] | None:
-    """The Purchase Invoice a reservation names, with only the fields this app may rely on."""
-    if not frappe.db.exists("Purchase Invoice", owner):
-        return None
+def owning_document(owner: str, *, for_update: bool = False) -> dict[str, Any] | None:
+    """Read the owner directly, optionally as a current locking read after a lost race.
+
+    Do not put db.exists() in front of this lookup: under REPEATABLE READ it is another consistent
+    read and can reuse the old snapshot. The locking read itself must decide whether the owner exists.
+    """
     document = frappe.db.get_value(
         "Purchase Invoice",
         owner,
         ["name", "company", "bill_no", "supplier", "docstatus"],
         as_dict=True,
+        cache=False,
+        for_update=for_update,
     )
-    return dict(document) if document else None
+    if not document:
+        return None
+    document = dict(document)
+    if document.get("name") != owner:
+        raise ReservationCorrupt(
+            f"reservation names Purchase Invoice {owner!r}, but the current owner read returned "
+            f"{document.get('name')!r}"
+        )
+    return document
 
 
 def validate_owner(document: Mapping[str, Any] | None, *, company: str, bill_no: str, supplier: str) -> str:

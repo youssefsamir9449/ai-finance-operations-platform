@@ -32,13 +32,14 @@ MATCH_CONTRACT = "finance-platform.purchase-invoice-match.v2"
 #: The write contract: one identity, one transaction, an explicit outcome.
 ENSURE_CONTRACT = "finance-platform.purchase-invoice-ensure.v1"
 #: What this app answers about itself.
-CAPABILITY_CONTRACT = "finance-platform.purchase-invoice-identity-capability.v2"
+CAPABILITY_CONTRACT = "finance-platform.purchase-invoice-identity-capability.v3"
 
 SUPPORTED_FRAPPE_MAJOR_VERSIONS = frozenset({15, 16})
 BACKFILL_PATCH = "finance_platform_erpnext.patches.v1_0.backfill_purchase_invoice_identities"
 REQUIRED_IDENTITY_COLUMNS = frozenset(
     {"name", "reservation_key", "identity_tuple", "company", "bill_no", "supplier", "purchase_invoice"}
 )
+EXPECTED_VALIDATE_HOOK = "finance_platform_erpnext.identity.reserve_on_validate"
 
 #: Fields a caller may never set. A Draft created through this endpoint is created by the platform,
 #: not defined by it: the document's lifecycle, identity and audit fields belong to the Site.
@@ -196,7 +197,7 @@ def _existing_owner(
     if row is None:
         return None
     owner = identity._verified(row, company=company, bill_no=bill_no, supplier=supplier)
-    document = identity.owning_document(owner)
+    document = identity.owning_document(owner, for_update=current_read)
     name = identity.validate_owner(document, company=company, bill_no=bill_no, supplier=supplier)
     assert document is not None
     return name, document
@@ -346,32 +347,124 @@ def _reservation_schema() -> tuple[list[str], list[str]]:
     return columns, primary_key
 
 
-def _database_facts(frappe_major: int) -> tuple[str, str, str]:
+def _snapshot_isolation_available(version: tuple[int, int, int]) -> bool | None:
+    """Return whether this MariaDB release contains innodb_snapshot_isolation.
+
+    MariaDB introduced the variable in selected maintenance releases rather than every older
+    branch. Unknown release lines are not guessed: Capability refuses them until their support
+    status is explicitly established.
+    """
+    introduced = {
+        (10, 6): 18,
+        (10, 11): 8,
+        (11, 0): 6,
+        (11, 1): 5,
+        (11, 2): 4,
+        (11, 4): 2,
+    }
+    branch = version[:2]
+    if branch in introduced:
+        return version[2] >= introduced[branch]
+    if version >= (11, 6, 2):
+        return True
+    return None
+
+
+def _database_facts(frappe_major: int) -> tuple[str, str, str, str]:
+    """Read actual MariaDB version, isolation and snapshot-isolation state.
+
+    MariaDB 11.1 renamed tx_isolation to transaction_isolation. The version is read first so
+    unsupported variable names are never queried. Database errors are deliberately allowed to
+    fail readiness; no default isolation value is fabricated.
+    """
     database = str(frappe.db.db_type or "").lower()
     if database != "mariadb":
         raise frappe.ValidationError(
             "ERPNext on Frappe v15/v16 requires the supported MariaDB database; PostgreSQL is not supported"
         )
-    rows = frappe.db.sql(
-        "SELECT VERSION() AS database_version, @@transaction_isolation AS transaction_isolation",
-        as_dict=True,
-    )
-    minimum = (10, 6, 6) if frappe_major == 15 else (11, 8, 0)
-    if len(rows) != 1:
-        raise frappe.ValidationError("the active database did not report its server version and isolation level")
-    database_version = str(rows[0].get("database_version") or "")
-    isolation = str(rows[0].get("transaction_isolation") or "")
+
+    version_rows = frappe.db.sql("SELECT VERSION() AS database_version", as_dict=True)
+    if len(version_rows) != 1:
+        raise frappe.ValidationError("the active database did not report exactly one server version")
+    database_version = version_rows[0].get("database_version")
+    if not isinstance(database_version, str) or not database_version.strip():
+        raise frappe.ValidationError("the active database did not report a valid server version")
     version = _version_components(database_version, label="database server")
+
+    minimum = (10, 6, 6) if frappe_major == 15 else (11, 8, 0)
     if version < minimum:
         raise frappe.ValidationError(
             f"database server {database_version!r} is below the supported minimum for Frappe {frappe_major}"
         )
-    normalized_isolation = isolation.strip().replace("-", " ").lower()
+
+    isolation_variable = "transaction_isolation" if version >= (11, 1, 0) else "tx_isolation"
+    isolation_rows = frappe.db.sql(
+        f"SELECT @@{isolation_variable} AS transaction_isolation",
+        as_dict=True,
+    )
+    if len(isolation_rows) != 1:
+        raise frappe.ValidationError("the active database did not report exactly one transaction isolation value")
+    isolation_value = isolation_rows[0].get("transaction_isolation")
+    if not isinstance(isolation_value, str) or not isolation_value.strip():
+        raise frappe.ValidationError("the active database did not report a transaction isolation value")
+    normalized_isolation = isolation_value.strip().replace("-", " ").lower()
     if normalized_isolation not in {
         "read uncommitted", "read committed", "repeatable read", "serializable"
     }:
-        raise frappe.ValidationError("the active database did not report a recognized transaction isolation level")
-    return database, database_version, isolation
+        raise frappe.ValidationError("the active database reported an unrecognized transaction isolation level")
+
+    snapshot_available = _snapshot_isolation_available(version)
+    if snapshot_available is None:
+        raise frappe.ValidationError(
+            f"MariaDB release {database_version!r} has no verified innodb_snapshot_isolation support status"
+        )
+    if not snapshot_available:
+        snapshot_isolation = "not_available"
+    else:
+        snapshot_rows = frappe.db.sql(
+            "SELECT @@session.innodb_snapshot_isolation AS innodb_snapshot_isolation",
+            as_dict=True,
+        )
+        if len(snapshot_rows) != 1:
+            raise frappe.ValidationError("the active database did not report innodb_snapshot_isolation")
+        raw_snapshot = snapshot_rows[0].get("innodb_snapshot_isolation")
+        if raw_snapshot in (1, True, "1") or (
+            isinstance(raw_snapshot, str) and raw_snapshot.strip().upper() == "ON"
+        ):
+            snapshot_isolation = "ON"
+        elif raw_snapshot in (0, False, "0") or (
+            isinstance(raw_snapshot, str) and raw_snapshot.strip().upper() == "OFF"
+        ):
+            snapshot_isolation = "OFF"
+        else:
+            raise frappe.ValidationError("the active database reported an invalid innodb_snapshot_isolation value")
+
+    return database, database_version, isolation_value, snapshot_isolation
+
+
+def _runtime_validate_hook() -> tuple[bool, list[str]]:
+    """Verify the merged runtime doc_events hooks and their resolved implementation.
+
+    Frappe v15 and v16 expose merged doc_events through get_hooks("doc_events", {}). Values are
+    listified by Frappe's hook merger. Reading hooks.py from disk would not prove the running Site
+    loaded the handler, so this check uses the runtime registry and resolves the exact dotted path.
+    """
+    try:
+        hooks = frappe.get_hooks("doc_events", {})
+        purchase_invoice = hooks.get("Purchase Invoice") if isinstance(hooks, Mapping) else None
+        raw_handlers = purchase_invoice.get("validate") if isinstance(purchase_invoice, Mapping) else None
+        if isinstance(raw_handlers, str):
+            handlers = [raw_handlers]
+        elif isinstance(raw_handlers, (list, tuple)) and all(isinstance(item, str) for item in raw_handlers):
+            handlers = list(raw_handlers)
+        else:
+            return False, []
+        resolved = frappe.get_attr(EXPECTED_VALIDATE_HOOK)
+        registered = handlers.count(EXPECTED_VALIDATE_HOOK) == 1 and resolved is identity.reserve_on_validate
+        return registered, handlers
+    except Exception:
+        # A broken or unavailable runtime hook registry is not readiness evidence.
+        return False, []
 
 
 def _verify_backfill_coverage() -> tuple[int, int]:
@@ -459,7 +552,7 @@ def purchase_invoice_identity_capability():
     if frappe_major not in SUPPORTED_FRAPPE_MAJOR_VERSIONS:
         raise frappe.ValidationError(f"Frappe {frappe_version!r} is not a supported version")
 
-    database, database_version, isolation = _database_facts(frappe_major)
+    database, database_version, isolation, snapshot_isolation = _database_facts(frappe_major)
     columns, primary_key = _reservation_schema()
 
     if not frappe.db.exists("DocType", "Patch Log"):
@@ -472,6 +565,18 @@ def purchase_invoice_identity_capability():
             "the Purchase Invoice identity backfill patch has not completed successfully on this Site"
         )
     invoice_count, reservation_count = _verify_backfill_coverage()
+    hook_registered, hook_handlers = _runtime_validate_hook()
+
+    readiness_errors = []
+    if snapshot_isolation == "ON":
+        readiness_errors.append(
+            "innodb_snapshot_isolation=ON is not supported for the current-read winner recovery protocol; "
+            "configure the database explicitly with innodb_snapshot_isolation=OFF"
+        )
+    if not hook_registered:
+        readiness_errors.append(
+            "the merged runtime Purchase Invoice validate hook is missing, malformed or resolves to an unexpected implementation"
+        )
 
     return {
         "contract": CAPABILITY_CONTRACT,
@@ -482,6 +587,7 @@ def purchase_invoice_identity_capability():
         "database": database,
         "database_version": database_version,
         "transaction_isolation": isolation,
+        "innodb_snapshot_isolation": snapshot_isolation,
         "frappe_version": frappe_version,
         "doctype_installed": True,
         "schema_columns": columns,
@@ -494,6 +600,10 @@ def purchase_invoice_identity_capability():
         "backfill_coverage_verified": True,
         "backfill_invoice_count": invoice_count,
         "backfill_reservation_count": reservation_count,
-        "ready": True,
+        "runtime_hook_expected": EXPECTED_VALIDATE_HOOK,
+        "runtime_hook_handlers": hook_handlers,
+        "runtime_hook_registered": hook_registered,
+        "readiness_errors": readiness_errors,
+        "ready": not readiness_errors,
         "authorized_as": principal,
     }
