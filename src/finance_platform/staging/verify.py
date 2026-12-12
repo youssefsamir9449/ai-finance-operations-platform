@@ -13,7 +13,11 @@ from finance_platform.domain.precision import (
     PrecisionUnavailable,
     resolve_gl_entry_precision,
 )
-from finance_platform.staging.config import NON_SITE_GATES, StagingConfig
+from finance_platform.staging.config import (
+    NON_SITE_GATES,
+    StagingConfig,
+    extension_api_method,
+)
 from finance_platform.staging.site import (
     HttpSiteOperator,
     SiteOperator,
@@ -122,7 +126,7 @@ def a18(config: StagingConfig, operator: SiteOperator) -> list[GateCheck]:
 
     for user in config.users:
         answer = operator.call(
-            f"{config.extension.name}.api.user_roles",
+            extension_api_method(config.extension.name, "user_roles"),
             params={"user": user.name},
         )
         roles = _roles_answer(answer, user=user.name)
@@ -141,7 +145,7 @@ def a18(config: StagingConfig, operator: SiteOperator) -> list[GateCheck]:
         )
 
     permissions = operator.call(
-        f"{config.extension.name}.api.company_permissions",
+        extension_api_method(config.extension.name, "company_permissions"),
         params={"users": users_json},
     )
     if not isinstance(permissions, Mapping) or set(permissions) != expected_users:
@@ -153,7 +157,7 @@ def a18(config: StagingConfig, operator: SiteOperator) -> list[GateCheck]:
         checks.append(GateCheck(f"company_permissions:{user.name}", ok, detail))
 
     isolation = operator.call(
-        f"{config.extension.name}.api.isolation",
+        extension_api_method(config.extension.name, "isolation"),
         params={"users": users_json},
     )
     if not isinstance(isolation, Mapping):
@@ -230,7 +234,7 @@ def a18(config: StagingConfig, operator: SiteOperator) -> list[GateCheck]:
         raise SiteUnavailable("isolation summary contradicts its per-user results")
 
     state = operator.call(
-        f"{config.extension.name}.api.user_state",
+        extension_api_method(config.extension.name, "user_state"),
         params={"users": users_json},
     )
     if not isinstance(state, Mapping) or set(state) != expected_users:
