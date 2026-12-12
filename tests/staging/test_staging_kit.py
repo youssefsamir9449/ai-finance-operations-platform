@@ -2857,8 +2857,8 @@ def test_mariadb_runtime_refuses_empty_or_malformed_isolation_metadata(monkeypat
         api.mariadb_runtime()
 
     probes = [
-        query for kind, query in events
-        if kind == "sql" and "SHOW SESSION VARIABLES LIKE" in query
+        event[1] for event in events
+        if event[0] == "sql" and "SHOW SESSION VARIABLES LIKE" in event[1]
     ]
     assert probes == ["SHOW SESSION VARIABLES LIKE 'transaction_isolation'"]
 
@@ -2876,8 +2876,8 @@ def test_mariadb_runtime_does_not_fallback_after_a_variable_discovery_sql_error(
         api.mariadb_runtime()
 
     probes = [
-        query for kind, query in events
-        if kind == "sql" and "SHOW SESSION VARIABLES LIKE" in query
+        event[1] for event in events
+        if event[0] == "sql" and "SHOW SESSION VARIABLES LIKE" in event[1]
     ]
     assert probes == ["SHOW SESSION VARIABLES LIKE 'transaction_isolation'"]
 
@@ -2897,8 +2897,8 @@ def test_restore_locking_path_uses_the_same_legacy_isolation_discovery_helper(mo
 
     assert result == {"restored": original}
     probes = [
-        query for kind, query in events
-        if kind == "sql" and "SHOW SESSION VARIABLES LIKE" in query
+        event[1] for event in events
+        if event[0] == "sql" and "SHOW SESSION VARIABLES LIKE" in event[1]
     ]
     assert probes == [
         "SHOW SESSION VARIABLES LIKE 'transaction_isolation'",
