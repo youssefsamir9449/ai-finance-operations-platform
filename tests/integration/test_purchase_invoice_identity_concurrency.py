@@ -667,29 +667,35 @@ def test_the_backfill_refuses_a_site_that_already_holds_duplicates(bench):
 
         from finance_platform_erpnext.patches.v1_0 import backfill_purchase_invoice_identities as patch
 
-        frappe.set_user("Administrator")
-        names = []
-        first = frappe.get_doc(_document(bill_no))
-        first.insert()
-        names.append(first.name)
-        second_bill_no = f"{bill_no}-LEGACY"
-        second = frappe.get_doc(_document(second_bill_no))
-        second.insert()
-        names.append(second.name)
+        try:
+            frappe.set_user("Administrator")
+            names = []
+            first = frappe.get_doc(_document(bill_no))
+            first.insert()
+            names.append(first.name)
+            second_bill_no = f"{bill_no}-LEGACY"
+            second = frappe.get_doc(_document(second_bill_no))
+            second.insert()
+            names.append(second.name)
 
-        # Recreate the legacy pre-app state: two valid invoices whose identity now collides,
-        # with the reservations removed. set_value bypasses validate intentionally for test setup.
-        frappe.db.set_value(
-            "Purchase Invoice", second.name, "bill_no", bill_no, update_modified=False
-        )
-        for name in names:
-            frappe.db.delete(IDENTITY_DOCTYPE, {"purchase_invoice": name})
-        frappe.db.commit()
-        _destroy()
+            # Recreate the legacy pre-app state: two valid invoices whose identity now collides,
+            # with the reservations removed. set_value bypasses validate intentionally for test setup.
+            frappe.db.set_value(
+                "Purchase Invoice", second.name, "bill_no", bill_no, update_modified=False
+            )
+            for name in names:
+                frappe.db.delete(IDENTITY_DOCTYPE, {"purchase_invoice": name})
+            frappe.db.commit()
+        except Exception:
+            frappe.db.rollback()
+            raise
+        finally:
+            _destroy()
 
         _init()
-        database = _database_evidence(frappe)
+        database = None
         try:
+            database = _database_evidence(frappe)
             conflicts = patch._conflicts()
             mine = [item for item in conflicts if item["bill_no"] == bill_no]
             assert mine and sorted(mine[0]["documents"]) == sorted(names)
