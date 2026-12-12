@@ -63,7 +63,7 @@ def _session_isolation():
         except Exception as exc:
             _refuse(
                 "MariaDB session isolation could not be established "
-                f"({type(exc).__name__}); a complete read cannot claim a shared snapshot"
+                f"({type(exc).__name__}); the required database isolation precondition cannot be verified"
             )
         if not isinstance(rows, (list, tuple)):
             _refuse("MariaDB returned malformed session isolation metadata")
@@ -83,7 +83,7 @@ def _session_isolation():
     _refuse("MariaDB exposes neither transaction_isolation nor tx_isolation")
 
 
-def _require_snapshot_transaction(doctype):
+def _require_database_prerequisites(doctype):
     """Require the configured MariaDB request transaction prerequisites for complete reads."""
     if getattr(frappe.db, "db_type", None) != "mariadb":
         _refuse("complete agency reads require MariaDB; the current database type is not verified")
@@ -167,7 +167,7 @@ def _require_snapshot_transaction(doctype):
                 "tables not verified as InnoDB: "
                 + str({table: engines.get(table) or "unknown" for table in nontransactional})
             )
-        _refuse("a stable permission-aware snapshot cannot be established (" + "; ".join(details) + ")")
+        _refuse("the required transactional storage prerequisites cannot be established (" + "; ".join(details) + ")")
 
 
 def _validate_filter(meta, condition, index):
@@ -244,7 +244,7 @@ def complete_read(doctype=None, filters=None, fields=None, company=None):
     # Keep the existing Site-side database and Company prerequisites. They do not snapshot Redis or
     # arbitrary permission-hook state; the single get_list() call below ensures those conditions are
     # evaluated once for this result rather than once per OFFSET page.
-    _require_snapshot_transaction(doctype)
+    _require_database_prerequisites(doctype)
     meta = frappe.get_meta(doctype)
     validated_fields = _validated_fields(doctype, fields, meta)
     validated_filters = _validated_filters(doctype, filters, meta, company)
