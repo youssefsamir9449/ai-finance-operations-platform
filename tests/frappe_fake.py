@@ -228,7 +228,7 @@ class FakeFrappeSite:
         )
 
     def _complete_read(self, payload: dict[str, Any]) -> httpx.Response:
-        """Contract double for the one Site-side complete read, not a snapshot-isolation simulation."""
+        """Contract double for one bounded Site read, not a live permission or DB simulation."""
         if self.complete_read_status is not None:
             return httpx.Response(
                 self.complete_read_status,
@@ -238,16 +238,11 @@ class FakeFrappeSite:
         fields = payload.get("fields")
         filters = payload.get("filters")
         company = payload.get("company")
-        max_rows = payload.get("max_rows")
-        page_size = payload.get("page_size")
         if (
             not doctype
+            or set(payload) != {"doctype", "filters", "fields", "company"}
             or not isinstance(fields, list)
             or not isinstance(filters, list)
-            or max_rows != 500
-            or isinstance(page_size, bool)
-            or not isinstance(page_size, int)
-            or not 1 <= page_size <= 100
         ):
             return httpx.Response(
                 400, json={"exc_type": "ValidationError", "exception": "malformed complete read"}
@@ -269,7 +264,7 @@ class FakeFrappeSite:
             self._matching(doctype, filters),
             key=lambda row: str(row.get("name") or ""),
         )
-        if len(matched) > max_rows:
+        if len(matched) > 500:
             return httpx.Response(
                 417, json={"exc_type": "ValidationError", "exception": "complete read exceeds maximum"}
             )
@@ -281,7 +276,7 @@ class FakeFrappeSite:
                     "doctype": doctype,
                     "company": company if doctype in COMPANY_SCOPED_DOCTYPES else None,
                     "rows": result,
-                    "snapshot": "mariadb-innodb-repeatable-read",
+                    "read_consistency": "single-permission-aware-query",
                 }
             },
         )
