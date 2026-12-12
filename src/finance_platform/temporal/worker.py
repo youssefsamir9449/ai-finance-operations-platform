@@ -26,7 +26,11 @@ from finance_platform.config import (
     Settings,
     load_settings,
 )
-from finance_platform.domain.approvals import ApprovalService, InMemoryApprovalStore
+from finance_platform.domain.approvals import (
+    ApprovalService,
+    ApprovalStore,
+    InMemoryApprovalStore,
+)
 from finance_platform.domain.idempotency import IdempotencyStore
 from finance_platform.domain.integration_mappings import ClientRegistry, InMemoryClientRegistry
 from finance_platform.integrations.base import RetryPolicy
@@ -41,6 +45,7 @@ from finance_platform.logging import configure_logging, get_logger
 from finance_platform.security.context import ActorContext, ActorKind
 from finance_platform.security.gateway import IntegrationGateway
 from finance_platform.storage import ObjectStore
+from finance_platform.storage.sql_approvals import SqlApprovalStore
 from finance_platform.storage.sql_idempotency import SqlIdempotencyStore
 from finance_platform.temporal.activities.ap_invoice import APInvoiceActivities
 from finance_platform.temporal.workflows.ap_invoice import SupplierInvoiceWorkflow
@@ -199,7 +204,7 @@ def build_activities(
         extractor=extractor or _unconfigured_extractor(),
         euron_factory=euron_for,
         erpnext_factory=erpnext_for,
-        approvals=build_approval_service(),
+        approvals=build_approval_service(settings),
         store=store or UnconfiguredStore(),
         gateway=gateway,
         service_account=service_account,
@@ -212,22 +217,42 @@ def build_activities(
     )
 
 
-def build_approval_service() -> ApprovalService:
+def approval_store(settings: Settings) -> ApprovalStore:
+    """The durable approval store this deployment writes to, or a refusal.
+
+    An approval is the authorization for money leaving an account. A store that loses it on restart
+    cannot authorize a payment twice, but it can lose the record of the one that happened, so a
+    deployment that can post must have a durable store. Local development and CI use the in-memory
+    store, which says in its own name that it is not durable.
+    """
+    path = settings.approvals_db_path
+    if not path:
+        if settings.environment in (Environment.LOCAL, Environment.CI):
+            return InMemoryApprovalStore()
+        raise ConfigurationError(
+            "no durable approval store is configured (FINPLAT_APPROVALS_DB_PATH); an approval "
+            "cannot be recorded and a submission cannot be authorized"
+        )
+    return SqlApprovalStore(path)
+
+
+def build_approval_service(settings: Settings | None = None) -> ApprovalService:
     """Approval persistence and identity for a deployed worker.
 
-    Two things are deliberately not satisfied here. There is no durable approval store: the
-    in-memory store loses every approval on restart and coordinates nothing across processes, so a
-    deployment must not post on it. And there is no identity provider, so the default verifier
-    refuses every assertion. Both failures are fail-closed: with this composition an approval cannot
-    be recorded and a submission cannot be authorized, which is the correct state until the durable
-    store and the approval surface exist. Tests compose their own service with an explicit test
-    verifier.
+    The store is the durable one when the deployment is configured with one, and a deployment
+    outside local development without one refuses to compose at all (`approval_store`). Identity is
+    the other half: there is no identity provider configured here, so the default verifier refuses
+    every assertion, and a submission cannot be authorized. That refusal is the correct state until
+    a provider is configured; `security/oidc.py` is the verifier a deployment composes when it has
+    one, and it refuses to construct without an issuer, an audience and trusted keys.
 
     The same gap is why no posting scope is registered here: a posting scope is minted from a
     recorded human approval, and the surface that records one is not implemented yet. Until it is,
     `submit_document` refuses every posting, which is the honest state of this deployment.
     """
-    return ApprovalService(store=InMemoryApprovalStore())
+    if settings is None:
+        settings = load_settings()
+    return ApprovalService(store=approval_store(settings))
 
 
 def _unconfigured_extractor() -> Callable[..., object]:
