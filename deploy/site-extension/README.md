@@ -1,10 +1,7 @@
 # Staging Site extension
 
-`finance_platform_staging` is the Frappe app the deployment kit checks on a staging Site so the
-Site-dependent gates (A18, C10, C11, C12) can be verified against that Site rather than against a mock.
-
-**Nothing in this repository installs it, and it cannot install itself.** A Site API call cannot put
-Python on a bench, so installing it is an operator step on the staging host:
+`finance_platform_staging` is a Frappe 15 app exposing the narrow, fully qualified API contract used by
+the staging deployment kit. It must be installed on the Bench by an operator:
 
 ```bash
 bench --site staging.example.test get-app /path/to/finance_platform_staging
@@ -12,35 +9,108 @@ bench --site staging.example.test install-app finance_platform_staging
 bench --site staging.example.test migrate
 ```
 
-`deploy` verifies that the app is present at the declared version and, when it is not, refuses and prints
-those commands. There is no `install` or `remove` method: an endpoint that claimed to install the app
-would be a mock of a capability the framework does not have.
+A Site API request cannot put Python on a Bench. There is no `install` or `remove` endpoint.
 
-What it is:
+## Frappe 15 app metadata
 
-- `hooks.py` - no fixtures, no scheduler, no DocType. It changes no schema, so removing it leaves the
-  Site as it was.
-- `api.py` - the whitelisted methods the kit calls. `version`, `user_roles`, `company_permissions`,
-  `isolation` and `user_state` answer questions. `apply_permissions` and `restore_state` converge the
-  integration users' roles and Company permissions, and `restore_state` puts back the snapshot the
-  journal captured.
+Frappe 15's `frappe.utils.change_log.get_versions()` reads `app_title` and `app_description` from the
+hooks. It obtains the version from `finance_platform_staging.__version__`. All three values are
+non-empty. `hooks.py` imports `app_version` from that single authoritative `__version__`, and
+`pyproject.toml` declares a dynamic version derived from the same attribute.
 
-Every method checks the session's authority before it answers. A caller knowing a method name is not
-authorization, and the check is the Site's own, not a flag the caller passes.
+## Site-side security configuration
 
-What it deliberately does not do:
+The app requires two independent lists in the Site configuration:
 
-- It never assigns `System Manager` or `Administrator`: `ASSIGNABLE_ROLES` is an allowlist, and a
-  request for anything outside it raises.
-- It creates and submits no financial document. `C10`, `C11` and `C12` read the result of a posting that
-  a staging run made through the platform's own workflow. A method that posted on request would let the
-  kit manufacture the evidence it is supposed to check.
+```json
+{
+  "finance_platform_staging_deployment_users": [
+    "staging-deployer@example.test"
+  ],
+  "finance_platform_staging_integration_users": [
+    "finplat-agency@staging.example.test",
+    "finplat-customer@staging.example.test"
+  ]
+}
+```
 
-The kit treats the extension as absent until a Site reports it in `frappe.utils.change_log.get_versions`,
-which is why `preflight` fails on a Site where it is not installed.
+The API caller must be a member of the deployment-principal list. The target usernames must exactly equal
+the separately configured integration-account list. These lists must be disjoint. A deployment principal
+is not automatically allowed to administer arbitrary ordinary users. Requests cannot extend the
+allowlist; unknown targets and protected identities (`Administrator`, `Guest`, and `frappe`) are
+refused.
 
-The kit's assumptions about a real Site - the Frappe major, the installed version, the precision method's
-answer shape, the count and paged-read endpoints, and that a posted voucher's GL entries can be read - are
-asserted in `tests/integration/test_frappe_site_contract.py`. Those tests are marked `live` and skip
-unless a Site is configured, so they prove nothing in this repository; they are the check to run on the
-staging host before a gate status is believed.
+All administrative read and mutation methods require the Site-side deployment authority. The
+`version` method is the sole exception and is readable only by an authenticated non-Guest caller, so
+preflight can discover the installed package before administrative authority is exercised.
+
+The extension's assignable role ceiling is `ASSIGNABLE_ROLES`. Roles outside it, including
+`System Manager` and `Administrator`, are refused.
+
+## Exact method contract
+
+Callers must use these fully qualified method names and arguments:
+
+| Method | Arguments | Response / behavior |
+| --- | --- | --- |
+| `finance_platform_staging.api.version` | none | `{app, version}`. |
+| `finance_platform_staging.api.user_roles` | `user` | Role-name list for one allowlisted integration user. |
+| `finance_platform_staging.api.company_permissions` | `users` | Exact user map to full Company User Permission rows. |
+| `finance_platform_staging.api.isolation` | `users` | Strict per-user comparison of expected and actual permission rows. |
+| `finance_platform_staging.api.user_state` | `users` | Exact user map to `{roles, company_permissions}`. |
+| `finance_platform_staging.api.apply_permissions` | `users` | Converges roles and Company User Permission rows. |
+| `finance_platform_staging.api.restore_state` | `state` | Restores exact versioned roles and Company permission state. |
+
+The `users` value is a JSON list of structured objects with `user`, `roles` and `companies`. Every
+method that accepts target users verifies the requested set against the Site-side allowlist. The restore
+method independently validates that its snapshot covers exactly that same target set.
+
+## Frappe 15 Company User Permissions
+
+The extension manages only User Permission rows with `allow="Company"`. Unrelated User Permission rows
+are left untouched.
+
+The converged row contract is:
+
+- `user`: the allowlisted integration account.
+- `allow`: `Company`.
+- `for_value`: one of the configured Company names.
+- `apply_to_all_doctypes`: `1`.
+- `applicable_for`: blank, so the restriction is global.
+- `is_default`: `0`.
+- `hide_descendants`: `1`, so nested-set descendants are not implicitly added.
+
+In Frappe 15, a non-empty `applicable_for` scopes a User Permission to the named DocType; such a row does
+not prove global Company isolation. The User Permission loader expands descendants for nested-set
+DocTypes when `hide_descendants` is false. Default rows also participate in default-document selection.
+The API and the kit therefore compare these behavior fields, not only the Company value.
+
+There must be exactly one canonical Company row per expected Company. Missing, unexpected, duplicate,
+DocType-specific, default or descendant-visible rows make isolation false.
+
+## Snapshot and rollback behavior
+
+The deployment journal stores snapshot schema version `2`. Each target captures its exact role set and
+the complete Company permission rows, including:
+
+`name`, `user`, `allow`, `for_value`, `apply_to_all_doctypes`, `applicable_for`,
+`is_default` and `hide_descendants`.
+
+Rollback replaces only the target user's Company permission rows with the captured records, retaining
+their original record names and access-relevant fields, restores roles, then reads the state back for an
+exact comparison. A v1 or incomplete snapshot is rejected rather than guessed. The endpoint does not
+remove unrelated DocType-specific User Permission rows.
+
+## Deliberate limits
+
+- The extension creates and submits no financial document.
+- It does not implement durable approvals or atomic posting claims. C10 and C11 remain `BLOCKED` until
+  the platform exposes authoritative durable approval state and an exact posting claim.
+- C12 requires an actual submitted voucher and a non-empty, complete, stable GL Entry set. Zero GL rows
+  are never success evidence.
+- Unit tests use doubles for response validation and refusal behavior. Only the live integration tests
+  against an installed Frappe 15 Site can establish actual app/API compatibility. Skipped tests are not
+  live verification.
+
+The extension defines no custom DocType, fixture or scheduler. Its explicit methods write only normal User
+and User Permission records when the authorized deployment call is made.
