@@ -87,8 +87,8 @@ EXTENSION_API_CONTRACT: dict[str, ExtensionEndpoint] = {
         mutating=True,
     ),
     "restore_state": ExtensionEndpoint(
-        arguments=("state",),
-        response="{restored: exact read-back map}",
+        arguments=("state", "expected_current"),
+        response="{restored: exact read-back map after atomic compare-and-swap}",
         authorization="Authenticated Frappe Desk/System User in the deployment-principal list; targets must match the integration allowlist",
         mutating=True,
     ),
