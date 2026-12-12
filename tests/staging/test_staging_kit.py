@@ -46,12 +46,7 @@ def config() -> StagingConfig:
 
 
 class FakeSite:
-    """A Site whose users and Company permissions are real state the kit can converge and restore.
-
-    It implements the extension's own contract, including the authority check, so a test cannot pass
-    on a call the real app would refuse. It is still a double: nothing here proves the app works on a
-    Frappe 15 Site.
-    """
+    """A test double for state convergence and hostile/malformed Site responses, never live evidence."""
 
     def __init__(
         self,
@@ -65,6 +60,12 @@ class FakeSite:
         docstatus: int = 1,
         count_offset: int = 0,
         precision_answer=None,
+        voucher_type: str = "Purchase Invoice",
+        voucher_name: str = "PI-0001",
+        voucher_company: str = "Acme Trading LLC",
+        voucher_exists: bool = True,
+        count_values: list[int] | None = None,
+        gl_read_limit: int | None = None,
     ) -> None:
         self.installed = installed
         self.frappe_version = frappe_version
@@ -75,9 +76,15 @@ class FakeSite:
         self.docstatus = docstatus
         self.count_offset = count_offset
         self.precision_answer = precision_answer
+        self.voucher_type = voucher_type
+        self.voucher_name = voucher_name
+        self.voucher_company = voucher_company
+        self.voucher_exists = voucher_exists
+        self.count_values = list(count_values or [])
+        self.gl_read_limit = gl_read_limit
+        self.count_calls = 0
         self.calls: list[tuple[str, dict[str, Any]]] = []
 
-    # -- what the operator needs -----------------------------------------
     def probe(self) -> SiteFacts:
         apps = {"frappe": self.frappe_version}
         if self.installed:
@@ -85,6 +92,34 @@ class FakeSite:
         return SiteFacts(
             site="https://staging.erp.example.test", frappe_version=self.frappe_version, app_versions=apps
         )
+
+    def _user(self, name: str) -> dict[str, Any]:
+        return self.state.setdefault(name, {"roles": [], "companies": []})
+
+    def _permission_rows(self, name: str) -> list[dict[str, Any]]:
+        state = self._user(name)
+        if "company_permissions" in state:
+            return [dict(row) for row in state["company_permissions"]]
+        return [
+            {
+                "name": f"UP-{name}-{index}",
+                "user": name,
+                "allow": "Company",
+                "for_value": company,
+                "apply_to_all_doctypes": 1,
+                "applicable_for": None,
+                "is_default": 0,
+                "hide_descendants": 1,
+            }
+            for index, company in enumerate(sorted(state.get("companies") or []))
+        ]
+
+    def _user_state(self, name: str) -> dict[str, Any]:
+        state = self._user(name)
+        return {
+            "roles": sorted(state.get("roles") or []),
+            "company_permissions": self._permission_rows(name),
+        }
 
     def read(
         self,
@@ -101,16 +136,32 @@ class FakeSite:
         if doctype == "User":
             name = filters[0][2]
             return [{"name": name, "enabled": 1}]
-        if doctype == "Purchase Invoice":
-            return [{"name": "PI-0001", "docstatus": self.docstatus}]
+        if doctype == self.voucher_type:
+            requested = next(
+                (item[2] for item in filters if item[0] == "name" and item[1] == "="),
+                self.voucher_name,
+            )
+            if self.voucher_exists and requested == self.voucher_name:
+                return [{
+                    "name": self.voucher_name,
+                    "company": self.voucher_company,
+                    "docstatus": self.docstatus,
+                }]
+            return []
         if doctype == "GL Entry":
-            return [dict(row) for row in self.gl_rows[limit_start : limit_start + limit]]
+            selected = self.gl_rows[limit_start : limit_start + limit]
+            if self.gl_read_limit is not None:
+                selected = selected[: self.gl_read_limit]
+            return [dict(row) for row in selected]
         return []
 
     def count(self, doctype: str, *, filters: list[list[Any]]) -> int:
-        if doctype == "GL Entry":
-            return len(self.gl_rows) + self.count_offset
-        return 0
+        if doctype != "GL Entry":
+            return 0
+        self.count_calls += 1
+        if self.count_values:
+            return self.count_values.pop(0)
+        return len(self.gl_rows) + self.count_offset
 
     def call(self, method: str, *, params: Mapping[str, Any] | None = None) -> Any:
         if self.fail_on and method.endswith(self.fail_on):
@@ -129,49 +180,77 @@ class FakeSite:
         if name == "version":
             return {"app": "finance_platform_staging", "version": self.installed or ""}
         if name == "user_roles":
-            return list(self.state.get(str(params.get("user")), {}).get("roles") or [])
-        if name in {"company_permissions", "user_state"}:
+            return list(self._user(str(params.get("user"))).get("roles") or [])
+        if name == "company_permissions":
             users = json.loads(params.get("users") or "[]")
-            out = {}
-            for entry in users:
-                held = self.state.setdefault(
-                    entry["user"], {"roles": [], "companies": []}
-                )
-                out[entry["user"]] = (
-                    sorted(held["companies"]) if name == "company_permissions"
-                    else {"roles": sorted(held["roles"]), "companies": sorted(held["companies"])}
-                )
-            return out
+            return {entry["user"]: self._permission_rows(entry["user"]) for entry in users}
+        if name == "user_state":
+            users = json.loads(params.get("users") or "[]")
+            return {entry["user"]: self._user_state(entry["user"]) for entry in users}
         if name == "isolation":
             users = json.loads(params.get("users") or "[]")
             per_user = {}
             for entry in users:
-                held = sorted(self.state.setdefault(entry["user"], {"roles": [], "companies": []})["companies"])
-                expected = sorted(entry["companies"])
-                if self.verify_mismatch:
-                    held = held[:-1]
-                per_user[entry["user"]] = {
+                user = entry["user"]
+                actual = self._permission_rows(user)
+                if self.verify_mismatch and actual:
+                    actual = actual[:-1]
+                expected = [
+                    {
+                        "user": user,
+                        "allow": "Company",
+                        "for_value": company,
+                        "apply_to_all_doctypes": 1,
+                        "applicable_for": None,
+                        "is_default": 0,
+                        "hide_descendants": 1,
+                    }
+                    for company in sorted(entry["companies"])
+                ]
+                expected_values = {row["for_value"] for row in expected}
+                actual_values = [str(row.get("for_value") or "") for row in actual]
+                missing = sorted(expected_values - set(actual_values))
+                unexpected = sorted(set(actual_values) - expected_values)
+                duplicates = sorted(value for value in set(actual_values) if actual_values.count(value) > 1)
+                invalid = []
+                for row in actual:
+                    if (
+                        row.get("apply_to_all_doctypes") not in (1, True)
+                        or row.get("applicable_for") not in (None, "")
+                        or row.get("is_default") not in (0, False)
+                        or row.get("hide_descendants") not in (1, True)
+                    ):
+                        invalid.append(str(row.get("for_value")))
+                ok = not (missing or unexpected or duplicates or invalid) and len(actual) == len(expected)
+                per_user[user] = {
+                    "ok": ok,
                     "expected": expected,
-                    "held": held,
-                    "isolated": bool(held) and held == expected,
-                    "missing": sorted(set(expected) - set(held)),
-                    "unexpected": sorted(set(held) - set(expected)),
+                    "actual": actual,
+                    "missing": missing,
+                    "unexpected": unexpected,
+                    "duplicates": duplicates,
+                    "invalid": invalid,
                 }
-            return {"isolated": all(row["isolated"] for row in per_user.values()), "per_user": per_user}
+            return {
+                "isolated": bool(per_user) and all(row["ok"] for row in per_user.values()),
+                "per_user": per_user,
+            }
         if name == "apply_permissions":
             for entry in json.loads(params.get("users") or "[]"):
                 self.state[entry["user"]] = {
                     "roles": sorted(entry["roles"]),
                     "companies": sorted(entry["companies"]),
                 }
-            return {"applied": [], "state": {}}
+            return {"applied": [entry["user"] for entry in json.loads(params["users"])]}
         if name == "restore_state":
             for user, snapshot in json.loads(params.get("state") or "{}").items():
+                permissions = [dict(row) for row in snapshot.get("company_permissions") or []]
                 self.state[user] = {
                     "roles": sorted(snapshot.get("roles") or []),
-                    "companies": sorted(snapshot.get("companies") or []),
+                    "company_permissions": permissions,
+                    "companies": sorted({row["for_value"] for row in permissions}),
                 }
-            return {"restored": {}}
+            return {"restored": list(json.loads(params["state"]))}
         return {"ok": True}
 
 
