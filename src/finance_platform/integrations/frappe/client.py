@@ -28,11 +28,14 @@ from urllib.parse import quote, unquote
 from pydantic import SecretStr
 
 from finance_platform.integrations.base import (
+    AuthenticationError,
+    CapabilityReason,
     ForbiddenError,
     HttpAdapter,
     MalformedResponse,
     NotFoundError,
     PermanentError,
+    TransientError,
     document_list,
     json_body,
 )
@@ -60,17 +63,6 @@ def _secret(value: SecretStr | str) -> str:
 
 def _json(value: Any) -> str:
     return json.dumps(value)
-
-
-#: The query parameters each route may carry. A parameter a boundary does not understand is a
-#: parameter it cannot reason about, so the transports that enforce one refuse anything outside it.
-ROUTE_PARAMS: dict[str, frozenset[str]] = {
-    "list": frozenset({"filters", "fields", "limit_page_length", "limit_start", "order_by"}),
-    "count": frozenset({"filters"}),
-    "get": frozenset(),
-    "create": frozenset(),
-    "update": frozenset(),
-}
 
 
 @dataclass(frozen=True)
@@ -130,6 +122,16 @@ ROUTE_AUTHORIZATION: dict[str, str] = {
 
 def _normalise_url(value: str) -> str:
     return (value or "").strip().rstrip("/").lower()
+
+
+@dataclass(frozen=True)
+class DoctypeProbe:
+    """One DocType, whether it is readable, and the reason when it is not."""
+
+    doctype: str
+    available: bool
+    reason: CapabilityReason
+    detail: str = ""
 
 
 class FrappeClient(HttpAdapter):
@@ -234,8 +236,28 @@ class FrappeClient(HttpAdapter):
 
     def _authorize(self, operation: str | None) -> None:
         if operation is None:
-            return
+            raise UnsupportedOperation(
+                self.service,
+                "authorize operation",
+                "this client has no operation mapped to the requested route",
+            )
         self._authorizer.authorize(operation)
+
+    def _authorize_typed_operation(self, doctype: str, operation: str) -> None:
+        """Authorize a typed helper; specialized clients may narrow by DocType."""
+        authority_attribute = {
+            "get": "READ_OPERATION",
+            "list": "READ_OPERATION",
+            "count": "GL_READ_OPERATION",
+            "create": "WRITE_OPERATION",
+            "update": "WRITE_OPERATION",
+            "submit": "SUBMIT_OPERATION",
+        }.get(operation)
+        if authority_attribute is None:
+            raise UnsupportedOperation(
+                self.service, operation, f"no typed authorization mapping exists for {operation!r}"
+            )
+        self._authorize(getattr(self, authority_attribute))
 
     def authorize_route(self, route: ResourceRoute) -> None:
         """Authorize the platform operation a parsed route requires.
@@ -250,7 +272,7 @@ class FrappeClient(HttpAdapter):
 
     # -- reads -----------------------------------------------------------
     def get_document(self, doctype: str, name: str) -> dict[str, Any]:
-        self._authorize(self.READ_OPERATION)
+        self._authorize_typed_operation(doctype, "get")
         path = f"/api/resource/{quote(doctype)}/{quote(name, safe='')}"
         response = self.request("GET", path, idempotent=True, operation=f"get {doctype}")
         body = json_body(response, service=self.service, operation="get_document")
@@ -273,7 +295,7 @@ class FrappeClient(HttpAdapter):
         order_by: str | None = None,
     ) -> list[Mapping[str, Any]]:
         """Read rows matching the filters, with the list envelope validated strictly."""
-        self._authorize(self.READ_OPERATION)
+        self._authorize_typed_operation(doctype, "list")
         params: dict[str, Any] = {"filters": _json(filters), "limit_page_length": limit}
         if fields:
             params["fields"] = _json(list(fields))
@@ -294,7 +316,7 @@ class FrappeClient(HttpAdapter):
         The v1 `frappe.client.get_count` RPC is deprecated upstream and is not used, not even as a
         fallback. The v2 handler wraps its return value as `{"data": <count>}`.
         """
-        self._authorize(self.GL_READ_OPERATION)
+        self._authorize_typed_operation(doctype, "count")
         path = f"/api/v2/doctype/{quote(doctype)}/count"
         response = self.request(
             "GET",
@@ -323,7 +345,7 @@ class FrappeClient(HttpAdapter):
 
     # -- writes ----------------------------------------------------------
     def create_document(self, doctype: str, document: Mapping[str, Any]) -> dict[str, Any]:
-        self._authorize(self.WRITE_OPERATION)
+        self._authorize_typed_operation(doctype, "create")
         path = f"/api/resource/{quote(doctype)}"
         response = self.request(
             "POST", path, json=dict(document), operation=f"create {doctype}"
@@ -340,7 +362,7 @@ class FrappeClient(HttpAdapter):
     def update_document(
         self, doctype: str, name: str, document: Mapping[str, Any]
     ) -> dict[str, Any]:
-        self._authorize(self.WRITE_OPERATION)
+        self._authorize_typed_operation(doctype, "update")
         path = f"/api/resource/{quote(doctype)}/{quote(name, safe='')}"
         response = self.request(
             "PUT", path, json=dict(document), operation=f"update {doctype}"
@@ -376,16 +398,15 @@ class FrappeClient(HttpAdapter):
                 f"submit {doctype}",
                 "this client exposes no submit operation; it creates drafts only",
             )
-        self._authorize(self.SUBMIT_OPERATION)
+        self._authorize_typed_operation(doctype, "submit")
         if self._api_version == "v2":
             path = f"/api/v2/document/{quote(doctype)}/{quote(name, safe='')}/method/submit"
             response = self.request("POST", path, json={}, operation=f"submit {doctype}")
         else:
-            document = self.get_document(doctype, name)
             response = self.request(
                 "POST",
                 "/api/method/frappe.client.submit",
-                json={"doc": document},
+                json={"doc": {"doctype": doctype, "name": name}},
                 operation=f"submit {doctype}",
             )
         body = json_body(response, service=self.service, operation="submit_document")
@@ -394,23 +415,12 @@ class FrappeClient(HttpAdapter):
         return {}
 
     # -- capability probe ------------------------------------------------
-    def doctype_available(self, doctype: str) -> bool:
-        """Whether this credential can read the DocType at all.
+    def probe_doctype(self, doctype: str) -> "DoctypeProbe":
+        """Whether this credential can read the DocType, and why not when it cannot.
 
-        A 404 means the DocType, or the app that ships it, is not installed on this Site. A 403
-        means the credential cannot read it, which is the same answer for readiness: the capability
-        is not available to this integration. Everything else propagates, because a timeout or a
-        rejected credential is "could not tell", and that must never read as either answer.
-
-        A 2xx is not by itself proof: the answer has to be the resource-list envelope with a `data`
-        list, and every row in it has to be an object. A gateway page, an error page served with 200,
-        or a body of the wrong shape is a malformed answer and raises, rather than being counted as
-        "the DocType exists".
-
-        This is a metadata probe, not a business read: it asks for one name column and writes
-        nothing, which is why it is the one call that does not require an operation authorization.
-        What it proves is narrow: the endpoint answered, the credential authenticated, and the
-        DocType is readable. It says nothing about write or submit permission.
+        A 404 is a missing app, a 403 is a Site permission refusal, authentication failures and
+        internal authorization-boundary failures propagate, and transient or malformed answers keep
+        their own capability reasons.
         """
         path = f"/api/resource/{quote(doctype)}"
         try:
@@ -421,11 +431,44 @@ class FrappeClient(HttpAdapter):
                 idempotent=True,
                 operation=f"probe {doctype}",
             )
-        except (NotFoundError, ForbiddenError):
-            return False
-        body = json_body(response, service=self.service, operation=f"probe {doctype}")
-        document_list(body, service=self.service, operation=f"probe {doctype}")
-        return True
+        except AuthenticationError:
+            # A rejected credential is the deployment's problem, not a fact about one DocType.
+            raise
+        except NotFoundError:
+            return DoctypeProbe(
+                doctype, False, CapabilityReason.NOT_INSTALLED,
+                "the DocType is not installed on this Site",
+            )
+        except ForbiddenError:
+            return DoctypeProbe(
+                doctype, False, CapabilityReason.PERMISSION_DENIED,
+                "this credential may not read the DocType",
+            )
+        except TransientError as exc:
+            reason = (
+                CapabilityReason.TIMEOUT
+                if "timeout" in type(exc).__name__.lower() or "timed out" in str(exc).lower()
+                else CapabilityReason.SERVICE_UNAVAILABLE
+            )
+            return DoctypeProbe(doctype, False, reason, f"the Site did not answer: {exc}"[:300])
+        except MalformedResponse as exc:
+            return DoctypeProbe(
+                doctype, False, CapabilityReason.MALFORMED,
+                f"the answer was malformed: {exc}"[:300],
+            )
+        try:
+            body = json_body(response, service=self.service, operation=f"probe {doctype}")
+            document_list(body, service=self.service, operation=f"probe {doctype}")
+        except MalformedResponse as exc:
+            return DoctypeProbe(
+                doctype, False, CapabilityReason.MALFORMED,
+                f"the answer was malformed: {exc}"[:300],
+            )
+        return DoctypeProbe(doctype, True, CapabilityReason.AVAILABLE)
+
+    def doctype_available(self, doctype: str) -> bool:
+        """Whether this credential can read the DocType at all."""
+        return self.probe_doctype(doctype).available
 
     def supports_field(self, doctype: str, fieldname: str) -> bool:
         """Whether this Site can return and filter on `fieldname` for `doctype`.
@@ -454,7 +497,13 @@ def _same_authority(left: OperationAuthorizer, right: OperationAuthorizer) -> bo
         getattr(right, "transport_base_url", "") or ""
     ):
         return False
-    for attribute in ("company", "customer_id"):
+    for attribute in (
+        "company",
+        "company_currency",
+        "legal_entity",
+        "customer_id",
+        "credential_ref",
+    ):
         left_value = getattr(left, attribute, None)
         right_value = getattr(right, attribute, None)
         if left_value != right_value:
@@ -462,4 +511,4 @@ def _same_authority(left: OperationAuthorizer, right: OperationAuthorizer) -> bo
     return True
 
 
-__all__ = ["API_VERSIONS", "FrappeClient", "UnsupportedOperation"]
+__all__ = ["API_VERSIONS", "DoctypeProbe", "FrappeClient", "UnsupportedOperation"]

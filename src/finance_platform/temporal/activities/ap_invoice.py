@@ -138,6 +138,7 @@ class APInvoiceActivities:
             site=record.site.site_name,
             site_base_url=record.site.base_url,
             secret_path=record.site.secret_path,
+            legal_entity=entity.code,
             company=entity.name,
             company_currency=entity.currency,
         )
@@ -151,7 +152,17 @@ class APInvoiceActivities:
         activity resolved, so a client that is reused between calls cannot carry a previous call's
         scope with it.
         """
-        client = self.erpnext_factory(self._binding(request))
+        binding = self._binding(request)
+        from finance_platform.integrations.erpnext.client import ErpNextCompanyBinding
+
+        client = self.erpnext_factory(binding)
+        expected = ErpNextCompanyBinding.from_site_binding(binding)
+        if client.company_binding != expected:
+            raise ApplicationError(
+                "the customer ERPNext factory did not preserve the registry-resolved Company binding",
+                type="CompanyBindingMismatch",
+                non_retryable=True,
+            )
         if authorizer is not None:
             client.bind_authorizer(authorizer)
         return client

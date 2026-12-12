@@ -122,15 +122,182 @@ the verification step depends on.
 | Update a draft | `PUT /api/resource/{doctype}/{name}` | Correct a draft before approval |
 | Submit (default) | `POST /api/v2/document/<DocType>/<name>/method/submit` | Submit after approval, on a Site that exposes v2 |
 | Submit (v1 compatibility) | `POST /api/method/frappe.client.submit` with `{"doc": {...}}` | Submit on a Site without v2; deprecated upstream, removed in v18 |
-| List with filters | `GET /api/resource/{doctype}?filters=[...]&fields=[...]&limit_start=N&order_by=...` | Duplicate detection, and paged reads of GL entries |
+| List with filters | `GET /api/resource/{doctype}?filters=[...]&fields=[...]&limit_start=N&order_by=...` | Ordinary permission-filtered reads and paged reads of GL entries; **not** proof of complete Purchase Invoice matching |
+| Complete Purchase Invoice matching | `GET /api/method/finance_platform.api.find_purchase_invoice_matches?company=...&bill_no=...&supplier=...` | Establish the complete matching set before adoption, through the required Site-side extension |
+| Atomic Purchase Invoice ensure | `POST /api/method/finance_platform.api.ensure_purchase_invoice_draft` (body: `company`, `bill_no`, `supplier`, `document`) | Create the Draft or return the invoice that already owns the identity, in one Site transaction |
+| Identity capability | `GET /api/method/finance_platform.api.purchase_invoice_identity_capability` | Prove at readiness that the Site reserves identities under a database key and implements the ensure contract |
 | Count with filters | `GET /api/v2/doctype/{doctype}/count?filters=[...]` | Prove a paged GL read returned every row |
 | GL entries for a document | `GET /api/resource/GL Entry?filters=[voucher_no, voucher_type, company]` | Verify the accounting effect, not just the document |
 | Precision configuration | `GET /api/method/finance_platform.api.get_company_gl_precision?company=...&currency=...` | Resolve the Company's monetary precision, from a required Site-side extension |
 
-The precision row is not standard Frappe REST: it comes from a narrowly scoped Site-side method that
-has to be installed on the Site, described in
-[the precision extension contract](erpnext-precision-extension.md). Nothing in this repository
-installs it, and precision verification stays unavailable until it exists.
+The last three rows are not standard Frappe REST. They are separate, narrowly scoped Site-side
+methods that must be installed on each customer Site. Their contract, the authorization they enforce
+and the exact response validation are described in
+[the Purchase Invoice identity extension contract](erpnext-purchase-invoice-match-extension.md). The
+app that implements them now lives in this repository at `site_extension/finance_platform_erpnext`,
+but **it is not installed on any Site and has not been run against a Frappe bench**; until a real
+customer Site proves it, `ensure_draft()` refuses to create. The precision method remains a separate
+requirement described in [the precision extension contract](erpnext-precision-extension.md).
+
+### The customer Site's request boundary
+
+`ErpNextClient` is the client a customer Site is read and written through, and it decides at the
+request boundary what it will send - the same shape as the agency transport, on the routes a customer
+Site legitimately needs:
+
+| Route | Method | Required operation | Parameters |
+| --- | --- | --- | --- |
+| `/api/resource/{DocType}` | GET | `erpnext.read_document` for non-GL types; `erpnext.read_gl` for `GL Entry` | `filters`, `fields`, `limit_page_length`, `limit_start`, `order_by` |
+| `/api/resource/{DocType}/{name}` | GET | `erpnext.read_document` for non-GL types; `erpnext.read_gl` for `GL Entry` | none |
+| `/api/resource/{DocType}` | POST | `erpnext.create_draft` | none |
+| `/api/resource/{DocType}/{name}` | PUT | `erpnext.create_draft` | none |
+| `/api/v2/doctype/{DocType}/count` | GET | `erpnext.read_gl` | `filters` |
+| `/api/v2/document/{DocType}/{name}/method/submit` | POST | `erpnext.submit_document` | none, and only on a v2 client |
+| `/api/method/frappe.client.submit` | POST | `erpnext.submit_document` | none, and only on a v1 client |
+| `/api/method/finance_platform.api.get_company_gl_precision` | GET | `erpnext.read_gl` | `company`, `currency`, `field` (debit or credit) |
+| `/api/method/finance_platform.api.find_purchase_invoice_matches` | GET | `erpnext.read_document` | exactly `company`, `bill_no`, `supplier`; Purchase Invoice only |
+| `/api/resource/{DocType}` | GET, metadata probe | `erpnext.read_document` for non-GL types; `erpnext.read_gl` for `GL Entry` | exactly `fields=["name"]` and `limit_page_length=1` |
+
+Everything else is refused before a request is built: an arbitrary `/api/method/...` RPC, the submit
+route of the other API version, a `DELETE`, a traversal, an absolute or protocol-relative URL, a
+parameter the client does not declare, and a `filters` or `fields` value that is not a JSON list. The
+v1 compatibility submit reads the document first, so it needs the read operation as well as the submit
+one. The typed methods authorize as well; the boundary check is the same authority checked again where
+the request is actually built.
+
+The precision method is authorized as a GL read, not a document read: it exists to verify an accounting
+effect, and a caller that may read documents should not thereby be able to read the precision
+configuration.
+
+The GL completeness probe is a separate one-row, name-only `GL Entry` list query with its approved voucher/Company filters and an offset; it requires `erpnext.read_gl`, and is not the metadata probe.
+
+### Registry-derived Company binding
+
+The customer Company boundary is not inferred from an invoice. `APInvoiceActivities._binding()`
+resolves the requested customer and legal-entity code through the trusted `ClientRegistry`, then
+builds `SiteBindingInfo` from the registry's Site name, base URL, credential reference, legal-entity
+code, Company name and currency. The worker's customer factory copies those values into the frozen
+`ErpNextCompanyBinding` with `from_site_binding()`. Before using the client, the activity compares
+the factory's complete binding to the independently resolved expected binding. A factory that
+returns an unbound or differently bound client is refused. The worker also resolves the customer
+credential from that same registry record and checks that its endpoint and secret reference agree.
+
+`CustomerAuthorizer` is bound to that same customer, Site, endpoint, credential reference, legal
+entity, Company and currency; the gateway re-resolves the registry mapping on each authorization.
+The request boundary refuses to bind a customer authority whose identity does not match the
+immutable Company binding. The invoice payload, workflow signal and agent output may describe the
+transaction, but none can select or replace the Company, Site, endpoint, legal entity or credential.
+
+The explicitly Company-scoped DocTypes in this workflow are `Purchase Invoice` and `GL Entry`.
+This is an allowlist, not an assumption that every ERPNext DocType carries a `company` field.
+For these two types, the boundary enforces the bound Company on list and count filters; normal list
+reads also fetch and validate Company attribution. This Company filter is an isolation constraint,
+not proof that a permission-filtered result is complete. A single-document read, create, update and
+submit are checked against the same Company. Create requires the Company in the outbound document
+and validates the response. Update reads and validates ownership before `PUT`, refuses a Company
+change, and validates the response. Submit reads and validates the current document before the
+version-specific submit route. Precision reads require the exact bound Company and currency.
+
+### Complete Purchase Invoice matching is a separate capability
+
+Frappe `get_list` and the REST List route apply the integration principal's read permissions and
+Site-side permission-query conditions. An empty result therefore means only that no matching rows
+were visible to that query; it does not prove that no matching invoice exists in the Company. A
+count or another page applies the same visibility filters and cannot repair that omission.
+
+`ensure_draft()` consequently does not use the normal List API for its business-identity pre-read.
+It calls `finance_platform.api.find_purchase_invoice_matches`, a versioned, narrowly scoped Site-side
+extension. The platform passes only the immutable bound Company, supplier invoice number and Supplier
+name. The method must enforce the authenticated integration principal, a dedicated role and a
+Site-configured Company allowlist before its one-purpose complete query; it must return the exact
+versioned contract documented in
+[the extension specification](erpnext-purchase-invoice-match-extension.md). The Site-side app is
+not present in this repository and no customer Site has been verified. Until it is installed and its
+response is proven, missing, denied, incomplete or malformed lookup results refuse before create.
+
+A complete no-match response is the only pre-read result that allows the write, and the write is no
+longer a generic create POST. It is one call to `finance_platform.api.ensure_purchase_invoice_draft`,
+which decides inside a single Site transaction whether the identity is created or already exists.
+The Site's identity reservation - a DocType whose primary key is the SHA-256 of the exact
+`(company, bill_no, supplier)` tuple - is what prevents a second invoice; the complete-match read is
+now only an adoption step that avoids a pointless write. Every path that returns an existing or newly created Purchase Invoice to the caller proves all
+of the following against the actual document returned by the Site:
+
+- exact `doctype == "Purchase Invoice"`;
+- exact document `name` matching the selected or recorded remote reference;
+- `company` equal to the immutable registry-derived Company;
+- `bill_no` exactly equal to the current logical operation's expected supplier invoice number;
+- `supplier` exactly equal to the current logical operation's expected ERPNext Supplier document name;
+- exact Python integer `docstatus == 0`.
+
+For candidate adoption, the complete-match endpoint's echoed identity and candidate row only identify
+a candidate. The adapter re-reads the document through the same authorized client, then checks the
+actual `bill_no` and `supplier` values in addition to DocType, name, Company and Draft status. The
+returned identity values are compared exactly: no trimming, case-folding or normalization makes a
+mismatch acceptable. Missing, empty, non-string or different values refuse adoption.
+
+A previously completed idempotency key is not an exception. The adapter performs a fresh document
+read and compares both business-identity fields against the current operation before returning the
+recorded document. A key whose recorded document belongs to another supplier invoice or Supplier
+remains recorded as succeeded, but the wrong document is not returned and the key is never reset.
+
+The create response receives the same identity validation, as well as the existing DocType/name,
+Company and exact Draft checks, before a successful `DraftResult` is returned. The request boundary
+performs its response-envelope, Company and Draft validation only after the HTTP client has returned
+a successful POST response. If any of those checks fails, the boundary raises a retryable ambiguous
+write error, so the idempotency writer records `uncertain`, not `failed`. A missing/non-JSON envelope,
+missing or foreign Company, missing/malformed `docstatus`, or any non-Draft status therefore cannot be
+reported as a confirmed no-write. The pre-send route, policy, Company-binding and authorization checks
+remain permanent refusals and do not enter this ambiguous-response branch. Reconciliation may later
+adopt the exact persisted invoice after the complete-match contract and a fresh authorized read prove
+its identity; it cannot trigger a blind second create POST.
+
+Multiple matches or any non-Draft/invalid row refuse. Previously uncertain idempotency records are
+not converted into new create attempts. This closes the permission-filtered-visibility gap and the
+fresh-read identity mismatch in the platform decision path.
+
+It also closes the race between the lookup and the write, because the write no longer depends on the
+lookup: two independent platform requests, or a Desk user and a platform request, cannot commit two
+Purchase Invoices with one identity once the Site app is installed, since the second reservation
+insert fails on the primary key and the losing transaction reads the winner. `DraftResult.created` is
+read from the Site's own `outcome`, so a request that lost the race reports `created=False` even
+though its idempotency callback ran.
+
+What that sentence cannot claim yet: the app is not installed on any Site, and no database-backed
+concurrency test has run against a Frappe bench. Until `tests/integration/test_purchase_invoice_identity_concurrency.py`
+passes on the target Frappe version and engine, the race is closed in code and unproven in practice,
+and release gate C14 stays open.
+
+Two one-column probes are deliberately different from a normal list. The metadata probe is exactly
+`fields=["name"]` and `limit_page_length=1`, with no caller query parameters beyond those two; the
+boundary adds the trusted Company filter, but does not append `company` to the response fields or
+require a Company field in the returned name-only row. The GL completeness probe is a one-row
+`GL Entry` query with the approved voucher and Company filters and an offset; it also requests only
+`name`. Its result is used only to detect a row beyond the counted range, not consumed as an owned
+GL record. Normal GL pages still request Company and reject any row with missing or foreign
+Company attribution. GL list/probe/count requests are authorized as GL reads at the request
+boundary, not merely as ordinary document reads.
+
+Malformed GL response envelopes and row shapes remain `GLResponseMalformed`; a structurally
+readable GL row whose Company attribution is absent or foreign is an isolation failure translated
+by the typed GL adapter to `GLResultIncomplete`, so it cannot be consumed by posting verification.
+Pagination/count disagreement, an extra row beyond the count, and an unreadable completeness probe
+also fail as incomplete. None of these cases is converted to an empty result.
+
+The submit route is tied to the configured API version. A v2 client accepts only the v2 document
+submit route and no caller-supplied document body; a v1 client accepts only
+`frappe.client.submit` with a document reference. In either case the client reads the current Site
+document under the same Company boundary and uses that read-back document, not caller-supplied
+fields. Submission requires both document-read/ownership and submit authorization. A client with
+`SUBMIT_OPERATION = None` cannot submit through either direct or typed paths.
+
+Ownership reads before update or submit are preconditions, not locks. A change at the Site between
+the read and write is a time-of-check/time-of-use window; only the customer's actual ERPNext
+permissions and deployment/network controls can close that window. All checks described here are
+unit-tested against mocked transports. No real customer Site has been tested, so Site permissions,
+atomic isolation, deployment and tenant isolation remain unverified; Gate A18 and the staging
+verification gates remain open.
+
 
 ### The agency transport's own surface
 
@@ -144,7 +311,10 @@ following are refused by the transport itself, before a request is built:
 | Any route other than those DocTypes' `/api/resource` routes and their v2 count | The route is parsed, not pattern-matched: an `/api/method/...` RPC, the v1 or v2 submit route, an encoded or traversing path, a `DELETE` and another DocType's route are refused before a request is built |
 | Any query parameter the boundary does not understand | Each route has an allowlist (`filters`, `fields`, `limit_page_length`, `limit_start`, `order_by` for a list; `filters` for a count; none for a single read or a write). A parameter the boundary cannot reason about - `or_filters` above all - is refused rather than forwarded |
 | A Company-scoped create that does not name the agency's own Company | The Company belongs to the transport, not to the caller |
-| A Company-scoped update whose target belongs to another Company, names none, or cannot be read | Ownership is established by reading the document through the same authorized, Company-checked path before the `PUT`; the update's response is validated too. The read is a precondition, not a lock: Frappe offers no conditional update on a field value, so a Company change in between is closed only by Site permissions (A18) and network policy |
+| A `PUT` to a Company-scoped document, whatever it carries | The REST update path is closed for these DocTypes. A pre-read followed by a `PUT` leaves the document's Company unestablished at the moment of the write, and Frappe offers no conditional update on a field value, so the update goes through one Site-side method instead: `finance_platform_staging.company_update.conditional_update` |
+| A Company-scoped update whose target belongs to another Company, names none, or cannot be read | The Site-side method locks the document, reads the Company that lock protects, and refuses a foreign or unattributed document inside the same transaction; the platform validates the Company in the answer |
+| A Company-scoped update on a Site that does not have the method | The update is refused. There is no fallback to the unlocked path, so a Site without the extension cannot write these documents at all - the operational constraint is reported, not absorbed |
+| A conditional-update payload that names `company`, `name`, `owner`, `modified`, or a field outside the allowlist | Refused before the request is built, and again on the Site |
 | Any route the bound authority does not grant | The parsed route's operation is authorized inside `request()`, so a direct call is decided by the same authority as a typed one |
 | A read of a Company-scoped record that belongs to another Company, or that names none | The record's Company is checked after the answer arrives, so a Site that ignores the filter cannot hand back a foreign row |
 | A caller Company filter that differs from the agency's, or that would loosen it (`!=`, `like`, `in`, `>`) | The filter is checked rather than trusted |
@@ -154,6 +324,45 @@ following are refused by the transport itself, before a request is built:
 asks for specific fields and does not ask for `company`, the field is fetched for the check and removed
 again, so the caller gets what it asked for and the check still happened. This is the platform refusing
 to be the thing that widens the Site's own permissions, not a replacement for them.
+
+## A page is not a set
+
+A validated page is not a complete set. The adapter still has two distinct operations, and
+they are not interchangeable:
+
+| Read | Claims | Use it for |
+| --- | --- | --- |
+| `list_page(doctype, filters, fields=..., limit=..., limit_start=...)` | one page, nothing about the rest | a screen, a preview, a bounded page a caller genuinely wants |
+| `list_complete(doctype, filters, fields=...)` | every matching row, or a refusal | any decision that depends on the set: adopting an existing record, deciding a record is absent, counting |
+
+`list_complete` no longer performs a count-and-page walk over separate HTTP requests.
+It calls exactly one named POST endpoint,
+`finance_platform_staging.agency_reads.complete_read`, and the platform has no fallback to the old
+multi-request algorithm. The Site validates the fixed agency DocType allowlist, filter operators and
+fields against Frappe metadata, then invokes permission-aware `frappe.get_list()` exactly once with
+`order_by="name asc"`, `start=0` and `page_length=501`. The accepted maximum is fixed at 500;
+501 or more visible rows cause immediate refusal. There is no OFFSET pagination, page accumulation,
+second COUNT or overflow query.
+
+Frappe 15's `get_list()` delegates to `DatabaseQuery.execute()`, which checks read permission,
+builds role/User Permission, owner/share and permission-query conditions, applies field-level read
+permissions, and executes the bounded list query. One invocation prevents page-to-page rebuilding of
+those effective conditions. It does not snapshot Redis caches, invalidations or arbitrary permission
+hook state inside MariaDB. Those inputs are evaluated according to Frappe's normal semantics during
+the single call. If field-level permissions remove a requested field, the endpoint refuses the result.
+
+The Site retains its MariaDB, active non-autocommit request transaction, session `REPEATABLE READ`
+and InnoDB prerequisites for the document and checked permission tables. For Company-scoped agency
+DocTypes, the transport supplies its bound Company filter and the Site independently checks it against
+`frappe.conf["finance_platform_staging_agency_company"]`. Frappe's permission-aware list API continues
+to enforce the integration user's document permissions, User Permissions, shares and permission-query
+conditions. No live Frappe Site or MariaDB execution has verified these requirements yet, so Gate A18
+remains `BLOCKED`.
+
+
+The pre-reads that decide whether a record is adopted (`ensure_customer`, `ensure_project`,
+`ensure_task`, and the operation-key reconciliation) are completeness-required, and more than one match
+is a refusal: the platform will not pick one of several candidates and make the duplicate permanent.
 
 All of it lives at one choke point: the private client's `request()`, which every call passes through.
 `AgencySiteTransport` itself is a facade with no `request` and no submit, so holding it does not give a
@@ -472,3 +681,88 @@ fails closed, but no Site runs it, so no precision has ever been resolved from a
 - Frappe's permission model was reviewed at the call site (`doc.check_permission`), not exercised.
   Which role the platform's API user needs for `submit` on a Purchase Invoice is a question for the
   first real Site.
+
+## Customer DocType-operation allowlist (default deny)
+
+The customer ERPNext client has one explicit, immutable policy registry,
+`CUSTOMER_DOCTYPE_POLICY`. A route being supported by Frappe is not authority to use its
+DocType. The request boundary resolves the canonical parsed DocType and operation against this
+registry before authorization or transport. An unknown DocType, or an operation absent from its
+entry, is refused before an HTTP request. The typed helpers use the same registry and cannot widen
+the set.
+
+| Customer DocType | List / GET / metadata probe | Count / GL probe | Create / update | Submit | Company scope |
+| --- | --- | --- | --- | --- | --- |
+| `Purchase Invoice` | `erpnext.read_document` | Not allowed | `erpnext.create_draft` | `erpnext.submit_document` | Mandatory |
+| `GL Entry` | `erpnext.read_gl` | `erpnext.read_gl` | Denied | Denied | Mandatory |
+
+`Purchase Invoice` update also reads and validates the current document using document-read
+authority before writing, refuses Company reassignment, and validates the update response's identity
+and Company. Submit also reads the current Site document and checks ownership before the supported
+version-specific submit call. The V1 submit body is rebuilt from that Site-read document; caller values
+are not forwarded. Existing approval, workflow, service-account, snapshot and idempotency controls
+remain required above this transport boundary.
+
+`GL Entry` is read-only even when the authority also grants draft-write and submit. A write or submit
+route is denied by the DocType policy before transport. Ordinary GL rows must carry the bound Company.
+The one-name metadata probe and the GL completeness probe remain separate request contracts: metadata
+requests only `fields=["name"]` and a one-row limit; the GL completeness probe carries the approved
+Company and voucher filters plus its offset. Both use GL-read for GL Entry, and neither treats the
+name-only response as an ordinary Company-attributed GL row.
+
+Document-read and GL-read are separate authorities. GL list, individual GET, count and completeness
+probes require GL-read alone. Purchase Invoice list, metadata probe and GET require document-read;
+draft create/update require draft-write, with the update ownership read also requiring document-read.
+Submit requires submit plus the existing document-read ownership check. A generic read or write grant
+does not imply access to another DocType or operation.
+
+A future customer DocType must not be added because its endpoint exists or because another client
+already uses it. Its workflow owner must first define the allowed operations, the operation authority
+for each, Company scope and source of Company identity, input constraints, response and ownership
+checks, submission semantics, and the typed workflow that needs it. Add the entry and zero-network
+refusal tests in the same reviewed change. Validate the resulting behavior against a real Site before
+claiming Site permissions or tenant isolation. No such Site verification is established here.
+
+### Draft-only Purchase Invoice writes
+
+The generic customer create and update operations are strictly Draft-only. This is enforced at the
+customer request boundary and is independent of the ERPNext integration user's Site permissions.
+
+- docstatus is a platform-controlled lifecycle field. It is rejected if supplied anywhere in a
+  Purchase Invoice create or update payload, including nested mappings and child-table rows. Even
+  an explicit docstatus: 0 is rejected; callers do not select lifecycle state through generic writes.
+- Create responses must include docstatus as an actual integer equal to 0, as well as the exact
+  bound Company. A missing, boolean, floating-point, string, cancelled, submitted or otherwise
+  malformed status is not accepted as a successfully created Draft.
+- Update first reads the current Purchase Invoice through the same authorized customer client and
+  validates document identity, Company and exact integer docstatus == 0. A submitted, cancelled,
+  missing or malformed status stops before PUT.
+- After PUT, the returned document must again prove the expected identity, Company and exact integer
+  Draft status. HTTP success alone is not proof of a valid Draft update.
+- The dedicated version-specific submit operation remains the only platform route that can request
+  the Draft-to-Submitted transition. It keeps its separate submit authority and document-read
+  ownership verification.
+
+This is a platform-side restriction, not a substitute for ERPNext roles, User Permissions or Site
+network controls. The Frappe v15 and v16 REST v1 implementations pass create request fields into
+frappe.new_doc(...).insert() and update fields into doc.update(...) followed by doc.save().
+Frappe v15's REST v2 exposes the same create and update document operations. Frappe's document
+lifecycle validation recognises a Draft-to-Submitted transition and checks the Site user's Submit
+permission. That server-side permission is not relied on to enforce this platform's WRITE/submit
+separation.
+
+Upstream contract references:
+- [Frappe v15 REST v1 create/update handlers](https://github.com/frappe/frappe/blob/version-15/frappe/api/v1.py#L40-L59)
+- [Frappe v16 REST v1 create/update handlers](https://github.com/frappe/frappe/blob/version-16/frappe/api/v1.py#L40-L59)
+- [Frappe v15 REST v2 document routes](https://github.com/frappe/frappe/blob/version-15/frappe/api/v2.py)
+- [Frappe v15 document lifecycle transitions](https://github.com/frappe/frappe/blob/version-15/frappe/model/document.py#L789-L853)
+- [Frappe v16 document lifecycle transitions](https://github.com/frappe/frappe/blob/version-16/frappe/model/document.py#L1005-L1068)
+- [Frappe REST API documentation](https://docs.frappe.io/framework/user/en/guides/integration/rest_api)
+
+The update ownership read and subsequent PUT are separate requests, not an atomic transaction from
+the platform's perspective. A concurrent Site-side change remains a TOCTOU risk and must be closed
+by Site-side permissions and deployment controls. If a Site-side hook or customization returns a
+non-Draft response after a write, the platform refuses to accept it as a valid Draft; this response
+check is not a rollback mechanism. No real customer Site has been checked, so Gate A18 and the
+staging-dependent verification gates remain open.
+

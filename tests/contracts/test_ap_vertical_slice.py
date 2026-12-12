@@ -7,6 +7,7 @@ approval that is valid at the moment of submission, and no "posted" claim withou
 """
 
 import hashlib
+from dataclasses import replace
 from datetime import date
 from decimal import Decimal
 
@@ -35,7 +36,7 @@ from finance_platform.domain.integration_mappings import (
 )
 from finance_platform.integrations.base import VerificationError
 from finance_platform.domain.idempotency import InMemoryIdempotencyStore
-from finance_platform.integrations.erpnext.client import ErpNextClient
+from finance_platform.integrations.erpnext.client import ErpNextClient, ErpNextCompanyBinding
 from finance_platform.storage import InMemoryObjectStore
 from finance_platform.temporal.activities.ap_invoice import APInvoiceActivities
 from tests.fakes import FakeErpNextSite, FakeEuron, FakeExtractor
@@ -98,6 +99,7 @@ def build(site: FakeErpNextSite | None = None, **overrides):
             "https://erp.example.test",
             api_key="key",
             api_secret="secret",
+            company_binding=ErpNextCompanyBinding.from_site_binding(binding),
             client=site.client(),
             sleep=lambda _s: None,
             idempotency=InMemoryIdempotencyStore(),
@@ -219,6 +221,90 @@ def test_full_slice_reaches_a_verified_posting():
     assert "approval_requested" in kinds
     assert kinds[-1] == "process_completed"
     assert {record.correlation_id for record in acts._evidence_log(req).records} == {CORRELATION}
+
+
+def test_registry_binding_reaches_the_client_used_by_the_customer_workflow():
+    acts, _site = build()
+    req = request()
+    site_binding = acts.resolve_binding(req)
+
+    client = acts._erpnext(req)
+    expected = ErpNextCompanyBinding.from_site_binding(site_binding)
+    assert client.company_binding == expected
+    assert (
+        expected.customer_id, expected.site, expected.site_base_url, expected.secret_path,
+        expected.legal_entity, expected.company, expected.currency,
+    ) == (
+        "cust-a", "acme.frappe.test", "https://erp.example.test",
+        "customers/cust-a/erpnext", "ATL", "Acme Trading LLC", "USD",
+    )
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("customer_id", "cust-b"),
+        ("site", "other.frappe.test"),
+        ("site_base_url", "https://other.example.test"),
+        ("secret_path", "customers/cust-b/erpnext"),
+        ("legal_entity", "OTHER"),
+        ("company", "Another Trading LLC"),
+        ("currency", "EUR"),
+    ],
+)
+def test_factory_cannot_substitute_any_registry_company_binding_field(field, value):
+    acts, site = build()
+    req = request()
+    acts.resolve_binding(req)
+
+    def forged_factory(binding):
+        substituted = replace(ErpNextCompanyBinding.from_site_binding(binding), **{field: value})
+        return ErpNextClient(
+            binding.site_base_url,
+            api_key="key",
+            api_secret="secret",
+            company_binding=substituted,
+            client=site.client(),
+            sleep=lambda _s: None,
+        )
+
+    acts.erpnext_factory = forged_factory
+    with pytest.raises(ApplicationError) as exc:
+        acts._erpnext(req)
+    assert exc.value.type == "CompanyBindingMismatch"
+    assert site.requests == []
+
+
+def test_two_legal_entities_on_one_customer_site_get_distinct_company_bindings():
+    acts, _site = build()
+    current = acts.registry.get("cust-a")
+    second = LegalEntity(
+        "BETA", "Acme Distribution LLC", "AE", "USD",
+        payable_account="Creditors - BETA", default_tax_account="VAT - BETA",
+        default_expense_account="Expenses - BETA", default_cost_center="Main - BETA",
+    )
+    acts.registry.add(
+        CustomerRecord(
+            customer_id=current.customer_id,
+            site=ErpNextSiteBinding(
+                site_name=current.site.site_name, base_url=current.site.base_url,
+                secret_path=current.site.secret_path,
+                legal_entities=current.site.legal_entities + (second,),
+                company_currency=current.site.company_currency,
+            ),
+            euron=current.euron,
+        )
+    )
+
+    atl_client = acts._erpnext(request(legal_entity="ATL"))
+    beta_client = acts._erpnext(request(legal_entity="BETA"))
+    assert atl_client.company_binding is not None and beta_client.company_binding is not None
+    assert atl_client.company_binding.customer_id == beta_client.company_binding.customer_id
+    assert atl_client.company_binding.site == beta_client.company_binding.site
+    assert atl_client.company_binding.site_base_url == beta_client.company_binding.site_base_url
+    assert atl_client.company_binding.secret_path == beta_client.company_binding.secret_path
+    assert atl_client.company_binding.legal_entity != beta_client.company_binding.legal_entity
+    assert atl_client.company_binding.company != beta_client.company_binding.company
 
 
 def test_failed_validation_writes_nothing_to_erpnext():

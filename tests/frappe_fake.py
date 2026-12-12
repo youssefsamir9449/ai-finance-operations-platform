@@ -15,6 +15,14 @@ from urllib.parse import unquote
 
 import httpx
 
+#: The Site-side conditional update the agency transport sends. The fake answers it the way the
+#: staging extension documents: lock the document, check its Company, refuse a reassignment, apply the
+#: allowlisted change and answer with the Company that was validated. It is a double for the client's
+#: handling of that contract, not evidence that the extension works: Gate A18 needs a real Site.
+CONDITIONAL_UPDATE_PATH = "/api/method/finance_platform_staging.company_update.conditional_update"
+COMPLETE_READ_PATH = "/api/method/finance_platform_staging.agency_reads.complete_read"
+COMPANY_SCOPED_DOCTYPES = {"Quotation", "Project", "Timesheet", "Sales Invoice", "Payment Entry"}
+
 
 @dataclass
 class FakeFrappeSite:
@@ -33,6 +41,10 @@ class FakeFrappeSite:
     create_error: str = ""
     #: When set, every request raises a timeout instead of answering.
     timeout: bool = False
+    #: When set, the Site-side conditional update answers with this status instead of applying.
+    conditional_update_status: int | None = None
+    #: Status returned by the Site-side complete-read endpoint, for refusal-path contract tests.
+    complete_read_status: int | None = None
     #: Recorded (method, path, params, json) tuples, in order.
     requests: list[tuple[str, str, dict[str, Any], Any]] = field(default_factory=list)
     _counter: int = 0
@@ -62,6 +74,11 @@ class FakeFrappeSite:
                 return responder(request)
 
         path = request.url.path
+        if path == CONDITIONAL_UPDATE_PATH:
+            return self._conditional_update(payload or {})
+        if path == COMPLETE_READ_PATH:
+            return self._complete_read(payload or {})
+
         if path.startswith("/api/v2/doctype/") and path.endswith("/count"):
             doctype = unquote(path.split("/")[4])
             guard = self._guard(doctype)
@@ -158,6 +175,112 @@ class FakeFrappeSite:
             404, json={"exc_type": "DoesNotExistError", "exception": f"{doctype} {name} not found"}
         )
 
+    def _conditional_update(self, payload: dict[str, Any]) -> httpx.Response:
+        """One locked, Company-checked update of an allowlisted field set."""
+        doctype = str(payload.get("doctype") or "")
+        name = str(payload.get("name") or "")
+        values = payload.get("values") or {}
+        company = str(payload.get("company") or "")
+        if not doctype or not name:
+            return httpx.Response(
+                400, json={"exc_type": "ValidationError", "exception": "doctype and name are required"}
+            )
+        if "company" in values:
+            return httpx.Response(
+                417,
+                json={
+                    "exc_type": "ValidationError",
+                    "exception": "a conditional update does not reassign a document",
+                },
+            )
+        for row in self.rows.get(doctype, []):
+            if str(row.get("name")) != name:
+                continue
+            held = str(row.get("company") or "")
+            if not held or held != company:
+                return httpx.Response(
+                    403,
+                    json={
+                        "exc_type": "PermissionError",
+                        "exception": f"{doctype} {name} is not in Company {company}",
+                    },
+                )
+            if self.conditional_update_status is not None:
+                return httpx.Response(
+                    self.conditional_update_status,
+                    json={"exc_type": "ValidationError", "exception": "refused"},
+                )
+            row.update(values)
+            return httpx.Response(
+                200,
+                json={
+                    "message": {
+                        "updated": True,
+                        "company": held,
+                        "changed": sorted(values),
+                        "doctype": doctype,
+                        "name": name,
+                    }
+                },
+            )
+        return httpx.Response(
+            404, json={"exc_type": "DoesNotExistError", "exception": f"{doctype} {name} not found"}
+        )
+
+    def _complete_read(self, payload: dict[str, Any]) -> httpx.Response:
+        """Contract double for one bounded Site read, not a live permission or DB simulation."""
+        if self.complete_read_status is not None:
+            return httpx.Response(
+                self.complete_read_status,
+                json={"exc_type": "ValidationError", "exception": "complete read refused"},
+            )
+        doctype = str(payload.get("doctype") or "")
+        fields = payload.get("fields")
+        filters = payload.get("filters")
+        company = payload.get("company")
+        if (
+            not doctype
+            or set(payload) != {"doctype", "filters", "fields", "company"}
+            or not isinstance(fields, list)
+            or not isinstance(filters, list)
+        ):
+            return httpx.Response(
+                400, json={"exc_type": "ValidationError", "exception": "malformed complete read"}
+            )
+        if doctype in COMPANY_SCOPED_DOCTYPES:
+            if not company or ["company", "=", company] not in filters:
+                return httpx.Response(
+                    403, json={"exc_type": "PermissionError", "exception": "Company boundary missing"}
+                )
+        elif company not in (None, ""):
+            return httpx.Response(
+                400, json={"exc_type": "ValidationError", "exception": "unexpected Company authority"}
+            )
+
+        guard = self._guard(doctype)
+        if guard is not None:
+            return guard
+        matched = sorted(
+            self._matching(doctype, filters),
+            key=lambda row: str(row.get("name") or ""),
+        )
+        if len(matched) > 500:
+            return httpx.Response(
+                417, json={"exc_type": "ValidationError", "exception": "complete read exceeds maximum"}
+            )
+        result = [{field: row[field] for field in fields if field in row} for row in matched]
+        return httpx.Response(
+            200,
+            json={
+                "message": {
+                    "doctype": doctype,
+                    "company": company if doctype in COMPANY_SCOPED_DOCTYPES else None,
+                    "rows": result,
+                    "read_consistency": "single-permission-aware-query",
+                }
+            },
+        )
+
     # -- assertions ------------------------------------------------------
     def paths(self) -> list[str]:
         return [path for _method, path, _params, _payload in self.requests]
@@ -166,7 +289,7 @@ class FakeFrappeSite:
         return [
             (method, path, payload)
             for method, path, _params, payload in self.requests
-            if method in {"POST", "PUT", "DELETE"}
+            if method in {"POST", "PUT", "DELETE"} and path != COMPLETE_READ_PATH
         ]
 
     def created(self, doctype: str) -> list[dict[str, Any]]:

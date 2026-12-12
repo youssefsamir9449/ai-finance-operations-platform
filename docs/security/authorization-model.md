@@ -125,6 +125,23 @@ Two boundaries exist and are separate objects, not one object with a nullable cu
 | Every Frappe client call | The platform operation the call performs, against the authorizer the client was composed with. The default authorizer is `DenyAll`, so an adapter built without an authorization dependency refuses before it builds a request | implemented, unit-tested |
 | The transport itself | An authorizer names the endpoint it is valid for (`transport_base_url`), and a client bound to it refuses to talk to any other URL. A bound client cannot be rebound to another authority, and the agency transport accepts only an agency boundary | implemented, unit-tested |
 | The agency transport's surface | A facade over one private client, with no `request`, no submit and no scope to open. The boundary is enforced inside that client's `request()` - the single point every call passes through - so reaching the client directly grants nothing: the route, the DocType, the Company filter, the parameters, the Company on a written document and the Company on every returned record are all checked there. There is no submit operation at all | implemented, unit-tested |
+| The customer ERPNext request boundary | `ErpNextClient.request()` parses the path, refuses anything outside its own routes, checks the query parameters against its own policy, and authorizes the route's operation there: non-GL list/get and metadata probes need document-read; every GL Entry list/get and GL completeness probe, plus counts and precision, need GL-read; create/update need write; submit needs submit plus a read-back ownership check. Typed methods retain their own authorization as well. | implemented, unit-tested against mocked transports |
+| Route parameter policies | Each boundary declares its own: `AGENCY_ROUTE_PARAMS`, `CRM_ROUTE_PARAMS` and `ERP_ROUTE_PARAMS`. A parameter added for one is not acceptable at another, and a route with no declared parameters is refused | implemented, unit-tested |
+| Customer Company-binding propagation | The activity resolves customer + legal entity from the registry, the worker factory copies the resulting `SiteBindingInfo` into a frozen `ErpNextCompanyBinding`, and the activity rejects a factory result that differs in customer, Site, URL, credential reference, legal entity, Company or currency. The customer authority is checked against the same binding and the gateway re-resolves it on each authorization | implemented, unit-tested against mocked transports; no real Site verification |
+
+Only `Purchase Invoice` and `GL Entry` are currently Company-scoped in the customer workflow. This
+explicit allowlist avoids assuming that unrelated ERPNext DocTypes have a `company` field. The
+normal list path adds the bound Company filter and verifies Company attribution on each returned
+row. The metadata probe and the GL one-name completeness probe intentionally request only `name`;
+the boundary injects the Company filter but does not add a response column or invent Company
+attribution for a one-column row. The metadata probe uses document-read for non-GL types; GL Entry
+list/get and its completeness probe use GL-read at the request boundary. A normal GL page still
+requires Company attribution. Malformed GL envelopes retain the `GLResponseMalformed` contract;
+readable rows without correct Company attribution are refused at the boundary and surfaced by the
+typed GL adapter as `GLResultIncomplete`. Read-before-write ownership checks are not atomic: the
+Site's own permissions remain necessary to close the TOCTOU window (Gate A18). These are
+mocked-transport tests, not proof of real ERPNext permissions, production isolation or staging
+deployment.
 | The request boundary | Both agency clients authorize the platform operation their parsed route requires inside `request()` itself, so a direct call is decided by the same authority as a typed one: a boundary that grants nothing sends nothing, a read grant does not authorize a write, and a write grant does not authorize a read | implemented, unit-tested |
 | Document reads | The object key is attributed to a customer at read time; another customer's key, a malformed key, a traversing key or bytes that do not match the receipt's digest are refused before extraction | implemented, unit-tested |
 | Workflow activity | The authenticated principal behind the request's assertion, verified by the platform's identity verifier, then that principal's scope minted for this customer, Site and process, then the specific operation | implemented, unit-tested against mocked transports |
@@ -172,31 +189,55 @@ are in the transport rather than in the adapter above it:
   no naming convention changes that. The boundary that holds outside the process is the agency Site
   credential's own role permissions (Gate A18) and the network policy in front of it; neither is
   optional, and neither has been verified against a real Site.
-* **The filters.** `find_documents` and `count_documents` add the agency Company themselves. A caller
-  that supplies a Company filter is checked: a different Company, or an operator that would loosen the
-  result (`!=`, `like`, `in`, `>`), is refused rather than merged.
-* **The answer.** Every returned Company-scoped record is checked against the agency's Company, because
-  a filter is a request and the Site's answer is what a caller actually gets. A row naming another
-  Company, or naming none, is refused. When the caller did not ask for the `company` field, it is
-  fetched for the check and removed again.
+* **Ordinary pages.** `find_documents` and `count_documents` add the agency Company
+  themselves for Company-scoped DocTypes. A caller-supplied Company filter is checked rather than
+  trusted, and each returned Company-scoped row is validated. `list_page` remains ordinary
+  pagination and makes no completeness claim.
+* **Complete sets.** `list_complete`, all `ensure_customer` / `ensure_project` / `ensure_task`
+  pre-reads, and operation-key reconciliation use only
+  `finance_platform_staging.agency_reads.complete_read`, one explicitly named POST endpoint. The old
+  count-plus-page path is not reachable as a fallback. The Site calls permission-aware
+  `frappe.get_list()` exactly once with `start=0`, `page_length=501` and `name asc` ordering. The
+  fixed acceptance maximum is 500; 501 or more visible rows are refused. The existing MariaDB,
+  `REPEATABLE READ`, autocommit-off, active-transaction and InnoDB prerequisites remain enforced.
+  Frappe's normal role/User Permission, owner/share, permission-query and field-level checks run in
+  that single list evaluation, so there are no page-to-page permission re-evaluations. This does not
+  snapshot Redis caches or arbitrary permission-hook state. Duplicate/missing identities, missing
+  requested fields, foreign Company rows and unverifiable prerequisites refuse the operation.
+* **Site authority is independent.** Company-scoped complete reads require the Site setting
+  `finance_platform_staging_agency_company` to match the transport's bound Company. Frappe's
+  `frappe.get_list()` still applies the caller's document permissions, User Permissions, shares and
+  permission-query conditions; the Company setting does not replace them.
 
-The tests are `tests/security/test_agency_company_scoped_reads.py`. They are unit tests against a fake
-Site: no real Site has been read, so nothing here establishes what a Site's own permissions do.
+The tests `tests/security/test_agency_company_scoped_reads.py` and
+`tests/security/test_agency_list_completeness.py` validate the transport contract and execute the
+deployed endpoint against an instrumented fake Frappe API. They prove one `get_list()` invocation,
+the 501-row query arguments and refusal boundaries; they do not execute Frappe's real permission
+engine, Redis cache, MariaDB or Site hooks. No live Site has been tested, so actual permission
+enforcement and the transaction prerequisites remain unverified and Gate A18 stays `BLOCKED`.
 
 ### Updates, and the ownership they require
 
 An update payload that omits `company` says nothing about which Company the document on the Site
-belongs to: the field is simply not changed. So a Company-scoped update first establishes ownership
-through the same authorized, Company-checked read path, and refuses a document that belongs to another
-Company, names none, or cannot be read at all - all before the `PUT` is sent. The response is checked
-again, so an update whose answer names another Company, or names none, is refused rather than reported
-as a successful, verified write. An update therefore needs read authority as well as write authority.
+belongs to: the field is simply not changed. A read followed by a `PUT` cannot close that either: the
+read proves something that may no longer be true when the write lands, and Frappe's REST resource
+routes offer no conditional update on a field value.
 
-This is a precondition check, not a lock. Frappe's REST surface offers no conditional update on a field
-value, so a Company change between that read and the `PUT` is not prevented here. Closing that residual
-needs controls outside this process: the Site's own role permissions (Gate A18, never inspected on a
-real Site) and the network policy in front of it. It is stated here rather than presented as atomicity
-the platform does not have.
+So a Company-scoped document is not written through the resource routes at all. The transport refuses
+that path and sends one named Site-side method instead
+(`finance_platform_staging.company_update.conditional_update`). On Frappe 15 it first verifies
+transactional InnoDB storage, then loads the target with `frappe.get_doc(doctype, name,
+for_update=True)`. It checks Company and document-level write permission against that same locked
+Document object, applies only the existing allowlisted fields and calls normal `save()`. A locking
+current read verifies the saved Company before the row lock is released. It performs no permission
+check by name before locking, no ordinary stale reload and no permission bypass. The client refuses a
+payload outside the allowlist, a response that does not name the transport's Company, or a response
+that does not confirm the change.
+
+What this does not establish: that the Site-side method behaves as documented. It has never run on a
+Site, so the platform treats it as absent until a Site reports it installed and refuses a
+Company-scoped update rather than falling back to the unlocked path. That evidence is Gate A18, and it
+is `BLOCKED`; `docs/security/a18-site-permissions.md` states what would close it.
 
 ### Call sites reviewed, and the ones that stay outside this boundary
 
@@ -206,7 +247,7 @@ listed here with its reason:
 | Path | Disposition |
 | --- | --- |
 | `FrappeClient` (generic) | Authorizes every read, write and submit against its own operation map. Default `DenyAll` |
-| `ErpNextClient` (customer Site) | The generic map, plus GL reads. The worker composes it with the customer's own credential; the activity binds the authenticated principal's scope to it |
+| `ErpNextClient` (customer Site) | The generic map plus GL reads, and its own request boundary: the route, the parameters, the submit route of its configured API version, the one precision method and the metadata probe are all decided there, and the operation is authorized before the request is built. The worker composes it with the customer's own credential; the activity binds the authenticated principal's scope to it |
 | `FrappeCrmClient` | Agency operations only, `SUBMIT_OPERATION = None`, and the same choke point as the agency transport: `request()` authorizes the route's operation, refuses a DocType outside the CRM set, an RPC, a submit route, a traversal and any parameter it does not understand, and applies a default-deny write policy per DocType and per operation, so the generic reads and writes it inherits cannot reach beyond its own records or write a field the platform does not own |
 | `AgencyErpNext` / `AgencySiteTransport` | Agency operations only, Company enforced before any request, no submit path at all |
 | `EuronClient.start_agent_run` | Authorized by the only caller, `analyse_with_agent`, with the customer's own client from the worker factory. The client itself holds no authorizer because there is no second caller; if one is added, it must go through the same activity boundary |
@@ -341,3 +382,52 @@ surface is not built yet. When it is, it must:
 | Customer offboarding | Revoke ERPNext API user and Euron project key, remove platform mappings, retain evidence per the contract, delete documents on the agreed schedule |
 
 None of this is automated yet.
+## Customer ERPNext DocType and operation authority
+
+The customer ERPNext request boundary uses an explicit DocType-operation allowlist. In its initial
+accounting scope only `Purchase Invoice` and `GL Entry` are enabled. Unknown DocTypes and
+unapproved operations are denied before transport even when the caller has a broad platform
+operation grant. Resource-route availability does not imply customer integration authority.
+
+The initial policy is deliberately asymmetric:
+
+- `Purchase Invoice`: list, GET and metadata probe require `erpnext.read_document`; create and
+  update require `erpnext.create_draft`; submit requires `erpnext.submit_document` and the
+  existing document-read ownership check. All are Company-bound. Update requires a checked read
+  before writing and validates the returned document after writing.
+- `GL Entry`: list, individual GET, count, the metadata name-only probe and the GL completeness
+  probe require `erpnext.read_gl`. Create, update and submit are not exposed, regardless of the
+  caller's other grants. Normal result rows require Company attribution.
+
+`READ` and `GL_READ` are intentionally distinct capabilities. A customer GL read must not also
+require document-read, and document-read must not substitute for GL-read. Draft-write does not
+authorize reads. Submit alone is insufficient because current Site ownership must first be read and
+validated. The typed Frappe helpers use a narrow authorization hook; the customer ERPNext override
+resolves it through the same DocType-operation policy used at `request()`. Other Frappe subclasses
+retain their existing generic operation mapping.
+
+The allowlist is a platform-side request guard, not a claim about the ERPNext API user's roles or
+Site-side User Permissions. Real Site verification and the staging-dependent controls remain open.
+### Draft-only Purchase Invoice lifecycle
+
+The customer Purchase Invoice create/update policy is Draft-only. The request boundary rejects a
+caller-supplied docstatus key anywhere in the document payload, including child-table rows. This
+includes docstatus: 0: callers cannot select or change the lifecycle field through generic
+draft-write authority.
+
+Create and update responses must explicitly return integer docstatus == 0. Update also reads the
+current document before PUT and refuses unless identity, immutable Company and exact integer Draft
+status are established. It validates those same identity, Company and Draft conditions on the
+response. Boolean values are not accepted as integers for this check.
+
+Only the separate submit operation may request a Draft-to-Submitted transition, and it retains
+submit authority plus the Site-read ownership check. Frappe v15/v16 REST v1 create/update handlers
+feed request data into document insert/save; Frappe v15 REST v2 exposes the corresponding
+document create/update operations. Frappe's own lifecycle code recognises Draft-to-Submitted
+transitions and checks Site Submit permission. The platform does not rely on that permission to
+protect WRITE-only callers.
+
+These controls do not replace Site roles or User Permissions. The ownership read before PUT is not
+atomic with the subsequent write, and no real Site has been tested; the TOCTOU limitation, Gate A18
+and the other staging gates remain open.
+

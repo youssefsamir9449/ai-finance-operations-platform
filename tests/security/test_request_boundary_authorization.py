@@ -264,7 +264,7 @@ def customer_authorizer():  # type: ignore[no-untyped-def]
             legal_entity="ATL",
             credential_ref=reg.get("cust-a").site.secret_path,
             run_id="run-1",
-            site_base_url=SITE_A,
+            site_base_url=reg.get("cust-a").site.base_url,
         )
     )
 

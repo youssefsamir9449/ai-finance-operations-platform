@@ -10,6 +10,17 @@ Three boundaries are enforced here rather than documented and hoped for:
   caller may not supply a different one, and the refusal happens before any request is built. The
   project pre-read is scoped by Company as well as name, so a project that belongs to another Company
   can never be mistaken for the agency's.
+* **Company on update.** A Company-scoped document is not written through the REST resource routes at
+  all. A pre-read followed by a PUT leaves the document's Company unestablished at the moment of the
+  write, and Frappe's REST surface offers no conditional update to close that, so the PUT is refused
+  and the update goes through one Site-side method (`conditional_company_update`) that locks the
+  document, checks its Company, refuses a reassignment and applies an allowlisted change. A Site that
+  does not have that method refuses the update: the constraint is reported, not papered over.
+* **Completeness.** A list page is not evidence of a complete set. Every completeness-required
+  pre-read and operation-key reconciliation uses one named Site-side POST operation, which calls
+  permission-aware `frappe.get_list()` once with a fixed 501-row limit and refuses overflow. There is
+  no client-side count/page fallback. Ordinary pagination remains a separate method (`list_page`)
+  that claims nothing about the rest of the set.
 * **Authorization.** Every method authorizes its platform operation (`agency_erpnext.read_document`
   or `agency_erpnext.create_draft`) against an `AgencyAuthorizer` before it builds a request. The
   adapter is constructed with the agency's own Site, Company and internal actor, and binds that
@@ -43,9 +54,18 @@ from finance_platform.domain.idempotency import (
     IdempotencyStoreUnavailable,
     WriteResult,
 )
-from finance_platform.integrations.base import PermanentError
+from finance_platform.integrations.base import (
+    ForbiddenError,
+    MalformedResponse,
+    NotFoundError,
+    PermanentError,
+    json_body,
+)
+from finance_platform.integrations.erpnext.completeness import (
+    ResultIncomplete,
+    read_complete,
+)
 from finance_platform.integrations.frappe.client import (
-    ROUTE_PARAMS,
     FrappeClient,
     ResourceRoute,
     _json,
@@ -91,12 +111,57 @@ PAYMENT_TYPES = ("Receive", "Pay", "Internal Transfer")
 AGENCY_READ_OPERATION = "agency_erpnext.read_document"
 AGENCY_WRITE_OPERATION = "agency_erpnext.create_draft"
 
+#: The one RPC route this transport may send. A Frappe Site cannot prove a document's Company at the
+#: moment it writes it through the REST resource routes, so a Company-scoped update goes through a
+#: Site-side method that locks the document, checks its Company and applies an allowlisted change in
+#: one server-side operation. The path is written out in full here and matched exactly: it is a named
+#: exception to "no RPC", not a general escape hatch.
+CONDITIONAL_UPDATE_METHOD = "finance_platform_staging.company_update.conditional_update"
+CONDITIONAL_UPDATE_PATH = f"/api/method/{CONDITIONAL_UPDATE_METHOD}"
+
+#: The only complete-read operation. It is a named POST endpoint, not a general RPC facility.
+AGENCY_COMPLETE_READ_METHOD = "finance_platform_staging.agency_reads.complete_read"
+AGENCY_COMPLETE_READ_PATH = f"/api/method/{AGENCY_COMPLETE_READ_METHOD}"
+
+#: The fields the Site-side conditional update may change on a Company-scoped document. Anything else
+#: is refused on this side and again on the Site, because a field list that lives in one place only is
+#: a field list that widens by accident.
+CONDITIONAL_UPDATE_FIELDS: frozenset[str] = frozenset(
+    {
+        "status",
+        "project_name",
+        "expected_start_date",
+        "expected_end_date",
+        "description",
+        "remarks",
+        "title",
+        "subject",
+        "hours",
+        "notes",
+    }
+)
+
+#: The largest set of rows a completeness-required agency read will verify. Beyond it the read is
+#: refused: a decision that needs the whole set cannot be made on part of one.
+AGENCY_LIST_MAX_ROWS = 500
+
 
 class AgencyRequestRefused(PermanentError):
     """The call was refused before any request: the input cannot be sent honestly."""
 
     def __init__(self, operation: str, message: str) -> None:
         super().__init__("agency_erpnext", operation, message)
+
+
+#: The query parameters each agency route may carry. It is this client's own policy on purpose: a
+#: parameter added for another boundary must never widen what the agency transport will send.
+AGENCY_ROUTE_PARAMS: dict[str, frozenset[str]] = {
+    "list": frozenset({"filters", "fields", "limit_page_length", "limit_start", "order_by"}),
+    "count": frozenset({"filters"}),
+    "get": frozenset(),
+    "create": frozenset(),
+    "update": frozenset(),
+}
 
 
 #: DocTypes whose records belong to one Company on the agency Site. A write to one of these through
@@ -125,7 +190,7 @@ class _AgencySiteClient(FrappeClient):
 
     #: The query parameters each route may carry. Anything else - `or_filters`, a second filter
     #: dialect, a field list on a single read - is refused rather than forwarded to the Site.
-    ALLOWED_PARAMS = ROUTE_PARAMS
+    ALLOWED_PARAMS = AGENCY_ROUTE_PARAMS
 
     @property
     def company(self) -> str:
@@ -165,27 +230,230 @@ class _AgencySiteClient(FrappeClient):
             )
         return parsed
 
-    def _check_update_ownership(self, doctype: str, name: str, operation: str) -> None:
-        """Establish the target document's Company before an update is sent.
+    def _conditional_update_request(self, method, path, *, json, **kw):  # type: ignore[no-untyped-def]
+        """The one RPC this transport sends: a Site-side, Company-checked conditional update.
 
-        A Company field left out of an update payload is a field the update does not change; it says
-        nothing about which Company the document on the Site belongs to. So the document is read
-        first, through the same authorized, Company-checked path, and a document belonging to another
-        Company - or naming none - is refused before the PUT.
+        Everything about the call is decided here, before it is built: the route is this exact path
+        and a POST, the DocType must be one the agency scopes by Company, the document must be named,
+        the change must be a non-empty mapping of allowlisted fields that does not name `company` or
+        `name`, and the Company sent is the transport's own - never a caller's.
 
-        This is a precondition check, not a lock. Frappe's REST surface offers no conditional update
-        on a field value, so a Company change between this read and the PUT is not prevented here;
-        that residual is stated in the docs, and the controls that close it are the Site's own role
-        permissions (Gate A18, unverified) and the network policy in front of it. The response is
-        checked again after the update, so an update that lands on a foreign document is not reported
-        as a success.
+        The answer is not taken on trust either. The Site reports the Company it validated and whether
+        it applied the change; an answer that names another Company, omits the Company, or does not
+        say the change was applied is a refusal. A Site without the endpoint refuses the request
+        (404), which is reported as the operational constraint it is rather than retried as a
+        transport error.
         """
+        if str(method).upper() != "POST":
+            raise AgencyRequestRefused("conditional update", "the Site-side update is a POST")
+        if not isinstance(json, Mapping):
+            raise AgencyRequestRefused(
+                "conditional update", "the Site-side update takes one object of parameters"
+            )
+        unknown = set(json) - {"doctype", "name", "values", "company"}
+        if unknown:
+            raise AgencyRequestRefused(
+                "conditional update", f"the Site-side update does not take {sorted(unknown)}"
+            )
+        doctype = str(json.get("doctype") or "")
+        name = str(json.get("name") or "")
+        values = json.get("values")
+        if doctype not in AGENCY_COMPANY_SCOPED_DOCTYPES:
+            raise AgencyRequestRefused(
+                "conditional update",
+                f"{doctype!r} is not a Company-scoped agency DocType, so there is nothing for this "
+                "operation to establish",
+            )
         if not name:
-            raise AgencyRequestRefused(operation, "an update must name the document it updates")
-        # `get_document` authorizes, reads through this same choke point and refuses a record that
-        # belongs to another Company or names none. A missing document raises from the Site, which is
-        # also a refusal before the PUT.
-        self.get_document(doctype, name)
+            raise AgencyRequestRefused(
+                "conditional update", "an update must name the document it updates"
+            )
+        if not isinstance(values, Mapping) or not values:
+            raise AgencyRequestRefused(
+                "conditional update", "an update must carry the fields it changes"
+            )
+        forbidden = set(values) & {"company", "name", "doctype", "modified", "owner"}
+        if forbidden:
+            raise AgencyRequestRefused(
+                "conditional update",
+                f"the Site-side update does not change {sorted(forbidden)}: a Company-scoped update "
+                "cannot reassign a document",
+            )
+        unsupported = set(values) - CONDITIONAL_UPDATE_FIELDS
+        if unsupported:
+            raise AgencyRequestRefused(
+                "conditional update", f"the Site-side update does not change {sorted(unsupported)}"
+            )
+        company = self.company
+        if not company:
+            raise AgencyRequestRefused(
+                "conditional update", "this transport has no agency Company bound to it"
+            )
+        supplied = str(json.get("company") or "")
+        if supplied and supplied != company:
+            raise AgencyRequestRefused(
+                "conditional update",
+                f"a conditional update for Company {supplied!r} is not one this transport may send; "
+                f"it acts for {company!r}",
+            )
+        self._authorize(self.WRITE_OPERATION)
+        payload = {"doctype": doctype, "name": name, "values": dict(values), "company": company}
+        try:
+            response = super().request("POST", path, json=payload, **kw)
+        except ForbiddenError as exc:
+            # The Site refused it: the document is not in this Company, or the credential may not
+            # write it. Both are answers about the update, not transport failures, so the caller sees
+            # the platform's own refusal carrying the Site's reason.
+            raise AgencyRequestRefused(
+                "conditional update", f"the Site refused the update: {exc}"
+            ) from exc
+        except NotFoundError as exc:
+            raise AgencyRequestRefused(
+                "conditional update",
+                "the Site has no conditional-update endpoint "
+                f"({CONDITIONAL_UPDATE_METHOD}), so an update that checks the document's Company at "
+                "the moment it writes cannot be made here. The document was not changed: deploy the "
+                "staging extension before writing Company-scoped documents",
+            ) from exc
+        body = json_body(response, service=self.service, operation="conditional update")
+        message = body.get("message") if isinstance(body, Mapping) else None
+        if not isinstance(message, Mapping):
+            raise AgencyRequestRefused(
+                "conditional update",
+                "the Site's answer does not carry a result object, so nothing can be confirmed",
+            )
+        answered = str(message.get("company") or "")
+        if answered != company:
+            raise AgencyRequestRefused(
+                "conditional update",
+                f"the Site answered for Company {answered or 'none'!r}, not {company!r}; the update "
+                "is not the one this transport asked for",
+            )
+        if message.get("updated") is not True:
+            raise AgencyRequestRefused(
+                "conditional update",
+                f"the Site did not confirm the update: {message.get('reason') or message!r}",
+            )
+        return dict(message)
+    def _complete_read_request(self, method, path, *, json, **kw):  # type: ignore[no-untyped-def]
+        """Read one complete set through the exact permission-aware Site-side endpoint."""
+        if str(method).upper() != "POST":
+            raise AgencyRequestRefused("complete agency read", "the Site-side complete read is POST-only")
+        if not isinstance(json, Mapping):
+            raise AgencyRequestRefused("complete agency read", "the Site-side read takes one object")
+        allowed = {"doctype", "filters", "fields", "company"}
+        unknown = set(json) - allowed
+        if unknown or set(json) != allowed:
+            raise AgencyRequestRefused(
+                "complete agency read",
+                f"the Site-side read has missing or unsupported arguments: {sorted(unknown)}",
+            )
+
+        doctype = json.get("doctype")
+        if not isinstance(doctype, str) or doctype not in self.ALLOWED_DOCTYPES:
+            raise AgencyRequestRefused("complete agency read", f"{doctype!r} is not an agency DocType")
+        filters = _load_json_param(json.get("filters"), "filters", "complete agency read")
+        fields = _load_json_param(json.get("fields"), "fields", "complete agency read")
+        if not isinstance(filters, list) or not isinstance(fields, list) or not fields:
+            raise AgencyRequestRefused(
+                "complete agency read", "filters and fields must be JSON lists, and fields cannot be empty"
+            )
+        if not all(isinstance(field, str) and field.strip() for field in fields):
+            raise AgencyRequestRefused("complete agency read", "fields must contain non-empty field names")
+        if len(fields) > 40 or len(set(fields)) != len(fields):
+            raise AgencyRequestRefused("complete agency read", "fields are duplicated or exceed the limit")
+        if "name" not in fields:
+            raise AgencyRequestRefused("complete agency read", "the name identity field is required")
+
+        if doctype in self.COMPANY_SCOPED_DOCTYPES:
+            filters = self._scoped_filters(filters, "complete agency read")
+            if "company" not in fields:
+                fields.append("company")
+            supplied_company = json.get("company")
+            if supplied_company not in (None, "", self.company):
+                raise AgencyRequestRefused(
+                    "complete agency read",
+                    "the requested Company is not the transport's independently bound Company",
+                )
+            company = self.company
+        else:
+            if json.get("company") not in (None, ""):
+                raise AgencyRequestRefused(
+                    "complete agency read", "a non-Company-scoped read cannot carry Company authority"
+                )
+            company = None
+
+        self._authorize(self.READ_OPERATION)
+        payload = {
+            "doctype": doctype,
+            "filters": filters,
+            "fields": fields,
+            "company": company,
+        }
+        try:
+            response = super().request("POST", path, json=payload, **kw)
+        except NotFoundError as exc:
+            raise AgencyRequestRefused(
+                "complete agency read",
+                "the Site does not have the required single-query complete-read endpoint "
+                f"({AGENCY_COMPLETE_READ_METHOD}); no multi-request fallback was attempted",
+            ) from exc
+
+        body = json_body(response, service=self.service, operation="complete agency read")
+        message = body.get("message") if isinstance(body, Mapping) else None
+        if not isinstance(message, Mapping) or message.get("doctype") != doctype:
+            raise MalformedResponse(
+                self.service, "complete agency read", "the Site did not return the expected result object"
+            )
+        if message.get("company") != company:
+            raise MalformedResponse(
+                self.service, "complete agency read", "the Site answered for a different Company"
+            )
+        if message.get("read_consistency") != "single-permission-aware-query":
+            raise MalformedResponse(
+                self.service,
+                "complete agency read",
+                "the Site did not attest to one permission-aware list evaluation",
+            )
+        rows = message.get("rows")
+        if not isinstance(rows, list):
+            raise MalformedResponse(
+                self.service, "complete agency read", "the Site result does not contain a row list"
+            )
+        if len(rows) > AGENCY_LIST_MAX_ROWS:
+            raise MalformedResponse(
+                self.service, "complete agency read", "the Site exceeded the 500-row maximum"
+            )
+        for index, row in enumerate(rows):
+            if not isinstance(row, Mapping):
+                raise MalformedResponse(
+                    self.service, "complete agency read", f"row {index} is not an object"
+                )
+            if doctype in self.COMPANY_SCOPED_DOCTYPES:
+                self._check_record_company(doctype, row, "complete agency read")
+        return rows
+
+    def complete_documents(
+        self,
+        doctype: str,
+        filters,
+        *,
+        fields,
+        operation: str,
+    ) -> list[dict[str, Any]]:
+        """One named Site-side request returns the complete bounded set or refuses it."""
+        return self.request(
+            "POST",
+            AGENCY_COMPLETE_READ_PATH,
+            json={
+                "doctype": doctype,
+                "filters": list(filters),
+                "fields": list(fields),
+                "company": self.company if doctype in self.COMPANY_SCOPED_DOCTYPES else None,
+            },
+            idempotent=False,
+            operation=operation,
+        )
 
     def _scoped_filters(self, filters, operation: str):  # type: ignore[no-untyped-def]
         """The caller's filters plus the agency Company, never a caller's Company.
@@ -279,6 +547,10 @@ class _AgencySiteClient(FrappeClient):
         the framework's client. There is no flag to set and no window to open, so reaching this
         method directly grants nothing that the typed methods do not.
         """
+        if str(path) == CONDITIONAL_UPDATE_PATH:
+            return self._conditional_update_request(method, path, json=json, **kw)
+        if str(path) == AGENCY_COMPLETE_READ_PATH:
+            return self._complete_read_request(method, path, json=json, **kw)
         route = self._route(method, path)
         doctype = route.doctype
         operation = f"{route.operation} {doctype}"
@@ -311,17 +583,45 @@ class _AgencySiteClient(FrappeClient):
             elif route.operation == "create":
                 self._check_written_company(doctype, json, operation)
             elif route.operation == "update":
-                # A payload that names another Company is refused outright, and a payload that leaves
-                # `company` out proves nothing: the document's own Company is established first.
-                if isinstance(json, Mapping) and "company" in json:
-                    self._check_written_company(doctype, json, operation)
-                self._check_update_ownership(doctype, route.name, operation)
+                # A Company-scoped document is never written through the resource routes. A payload
+                # that names another Company is refused outright, and a payload that leaves `company`
+                # out proves nothing: a pre-read followed by a PUT leaves the document's Company
+                # unestablished at the moment of the write, and Frappe's REST surface offers no
+                # conditional update to close that. So the path is closed rather than documented as a
+                # residual: Company-scoped updates go through `conditional_company_update`, which the
+                # Site applies in one locked operation.
+                raise AgencyRequestRefused(
+                    operation,
+                    "a Company-scoped document is updated through the Site-side conditional update, "
+                    "not through a PUT: a PUT cannot prove the document's Company at the moment it "
+                    "is written",
+                )
         response = super().request(
             method, path, params=scoped_params or None, json=json, **kw
         )
         if scoped and route.operation in {"get", "list", "create", "update"}:
             self._check_answer(route.operation, doctype, response, operation)
         return response
+
+    # -- the Site-side conditional update ---------------------------------
+    def conditional_company_update(
+        self, doctype: str, name: str, values: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """Change allowlisted fields of a Company-scoped document in one Site-side operation.
+
+        The Company is the transport's own, and the Site answers with the Company it validated. What
+        this proves is what the Site reports: that the document was in the agency's Company when the
+        lock was taken, that the change was applied, and that the document is still in that Company
+        afterwards. What it does not prove is anything about the Site's own correctness - that is Gate
+        A18, which needs a real Site.
+        """
+        return self.request(
+            "POST",
+            CONDITIONAL_UPDATE_PATH,
+            json={"doctype": doctype, "name": name, "values": dict(values), "company": self.company},
+            idempotent=False,
+            operation=f"conditional update {doctype}",
+        )
 
     # -- reads ------------------------------------------------------------
     def find_documents(self, doctype, filters, *, fields=None, **kw):  # type: ignore[no-untyped-def]
@@ -399,11 +699,34 @@ class AgencySiteTransport:
     def create_document(self, doctype: str, document) -> dict[str, Any]:  # type: ignore[no-untyped-def]
         return self.__site.create_document(doctype, document)
 
+    def conditional_company_update(
+        self, doctype: str, name: str, values: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        return self.__site.conditional_company_update(doctype, name, values)
+
+    def complete_documents(
+        self,
+        doctype: str,
+        filters,
+        *,
+        fields,
+        operation: str,
+    ) -> list[dict[str, Any]]:
+        return self.__site.complete_documents(
+            doctype,
+            filters,
+            fields=fields,
+            operation=operation,
+        )
+
     def update_document(self, doctype: str, name: str, document) -> dict[str, Any]:  # type: ignore[no-untyped-def]
         return self.__site.update_document(doctype, name, document)
 
     def doctype_available(self, doctype: str) -> bool:
         return self.__site.doctype_available(doctype)
+
+    def probe_doctype(self, doctype: str):  # type: ignore[no-untyped-def]
+        return self.__site.probe_doctype(doctype)
 
     def supports_field(self, doctype: str, fieldname: str) -> bool:
         return self.__site.supports_field(doctype, fieldname)
@@ -556,13 +879,29 @@ class AgencyErpNext:
         return bool(self._transport.supports_field(doctype, AGENCY_OPERATION_KEY_FIELD))
 
     def _find_by_operation_key(self, doctype: str, key: str) -> str | None:
+        """The document a previous attempt created under this key, or None.
+
+        A `limit=1` read cannot tell one match from five, and this answer decides whether a create is
+        adopted or repeated, so it is a completeness-required read: every matching row is read, and
+        more than one is a refusal rather than a silent choice between them.
+        """
         if not self._supports_operation_key(doctype):
             return None
-        rows = self._transport.find_documents(
-            doctype, [[AGENCY_OPERATION_KEY_FIELD, "=", key]], fields=["name"], limit=1
+        rows = read_complete(
+            self._transport,
+            doctype=doctype,
+            filters=[[AGENCY_OPERATION_KEY_FIELD, "=", key]],
+            fields=["name"],
+            operation=f"find {doctype} by operation key",
         )
         if not rows:
             return None
+        if len(rows) > 1:
+            raise AgencyRequestRefused(
+                f"find {doctype} by operation key",
+                f"{len(rows)} {doctype} records carry the operation key {key!r}; the platform cannot "
+                "tell which one a previous attempt created, so none is adopted",
+            )
         name = rows[0].get("name")
         return str(name) if name else None
 
@@ -905,14 +1244,79 @@ class AgencyErpNext:
         )
         return AgencyRecord(PAYMENT_ENTRY, result.remote_ref, created=result.created)
 
+    # -- list reads ------------------------------------------------------
+    def list_page(
+        self,
+        doctype: str,
+        filters: Sequence[Sequence[Any]],
+        *,
+        fields: Sequence[str],
+        limit: int,
+        limit_start: int = 0,
+        order_by: str = "name asc",
+    ) -> list[dict[str, Any]]:
+        """One page of agency rows. Ordinary pagination: it makes no claim about the rest.
+
+        This is the read for a caller that genuinely needs a bounded page - a screen, a preview, the
+        first match it can name. A caller that decides something from the set as a whole needs
+        `list_complete` instead, because a page cannot tell it whether the set was complete.
+        """
+        if not fields:
+            raise AgencyRequestRefused(f"list {doctype}", "a list read must name the fields it needs")
+        if limit < 1:
+            raise AgencyRequestRefused(f"list {doctype}", "a page must ask for at least one row")
+        if limit_start < 0:
+            raise AgencyRequestRefused(f"list {doctype}", "a page cannot start before the first row")
+        self._authorize(AGENCY_READ_OPERATION)
+        return [
+            dict(row)
+            for row in self._transport.find_documents(
+                doctype,
+                filters,
+                fields=list(fields),
+                limit=limit,
+                limit_start=limit_start,
+                order_by=order_by,
+            )
+        ]
+
+    def list_complete(
+        self,
+        doctype: str,
+        filters: Sequence[Sequence[Any]],
+        *,
+        fields: Sequence[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Every matching agency row, or a refusal. Never part of the set.
+
+        `read_complete` delegates to one named Site-side POST endpoint. The Site evaluates Frappe's
+        permission-aware list query once, bounded to 501 rows, and refuses overflow. The transport
+        supplies its Company filter for Company-scoped DocTypes; it never constructs a complete set
+        from separate count/page requests or re-evaluates permissions across pages.
+        """
+        self._authorize(AGENCY_READ_OPERATION)
+        resolved = list(fields or ("name",))
+        if doctype in AGENCY_COMPANY_SCOPED_DOCTYPES and "company" not in resolved:
+            # Company-scoped rows must be attributable to the transport's independently bound Company.
+            resolved.append("company")
+        return read_complete(
+            self._transport,
+            doctype=doctype,
+            filters=list(filters),
+            fields=resolved,
+            operation=f"list {doctype}",
+        )
+
     # -- readiness -------------------------------------------------------
+    def doctype_probes(self) -> tuple[Any, ...]:
+        """Every agency DocType with the reason it is or is not readable."""
+        return tuple(
+            self._transport.probe_doctype(doctype) for doctype in AGENCY_REQUIRED_DOCTYPES
+        )
+
     def missing_doctypes(self) -> tuple[str, ...]:
         """The agency DocTypes this credential cannot read on this Site."""
-        return tuple(
-            doctype
-            for doctype in AGENCY_REQUIRED_DOCTYPES
-            if not self._transport.doctype_available(doctype)
-        )
+        return tuple(probe.doctype for probe in self.doctype_probes() if not probe.available)
 
     # -- internals -------------------------------------------------------
     def _first_name(
@@ -926,21 +1330,41 @@ class AgencyErpNext:
 
         When a Company is given, a row that came back without that Company is not accepted: the
         pre-read must prove the record belongs to the agency's Company, not merely match a name.
+
+        A `limit=1` read answers "is there at least one" and this pre-read needs "which one", so the
+        read is complete: every matching row is read, each is Company-checked, and more than one match
+        is refused rather than resolved by the Site's ordering. Adopting one of several candidates is
+        how a duplicate customer or project becomes permanent.
         """
-        rows = self._transport.find_documents(doctype, filters, fields=["name", "company"] if company else ["name"], limit=1)
+        rows = read_complete(
+            self._transport,
+            doctype=doctype,
+            filters=list(filters),
+            fields=["name", "company"] if company else ["name"],
+            operation=f"find {doctype}",
+        )
         if not rows:
             return None
-        row = rows[0]
-        if company and str(row.get("company") or "") != company:
+        if company:
+            for row in rows:
+                if str(row.get("company") or "") != company:
+                    raise AgencyRequestRefused(
+                        f"find {doctype}",
+                        f"the {doctype} the Site returned is not in the agency's Company {company!r}",
+                    )
+        if len(rows) > 1:
             raise AgencyRequestRefused(
                 f"find {doctype}",
-                f"the {doctype} the Site returned is not in the agency's Company {company!r}",
+                f"{len(rows)} {doctype} records match this pre-read; the platform cannot tell which "
+                "one it meant, so none is adopted",
             )
-        name = row.get("name")
+        name = rows[0].get("name")
         return str(name) if name else None
 
 
 __all__ = [
+    "AGENCY_COMPANY_SCOPED_DOCTYPES",
+    "AGENCY_LIST_MAX_ROWS",
     "AGENCY_OPERATION_KEY_FIELD",
     "AGENCY_READ_OPERATION",
     "AGENCY_REQUIRED_DOCTYPES",
@@ -949,9 +1373,13 @@ __all__ = [
     "AgencyRecord",
     "AgencyRequestRefused",
     "AgencySiteTransport",
+    "CONDITIONAL_UPDATE_FIELDS",
+    "CONDITIONAL_UPDATE_METHOD",
+    "CONDITIONAL_UPDATE_PATH",
     "CUSTOMER",
     "PAYMENT_ENTRY",
     "PROJECT",
+    "ResultIncomplete",
     "QUOTATION",
     "SALES_INVOICE",
     "TASK",

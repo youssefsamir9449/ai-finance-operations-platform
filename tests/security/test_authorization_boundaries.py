@@ -26,7 +26,7 @@ from finance_platform.integrations.erpnext.agency import (
     AgencyRequestRefused,
     AgencySiteTransport,
 )
-from finance_platform.integrations.erpnext.client import ErpNextClient
+from finance_platform.integrations.erpnext.client import ErpNextClient, ErpNextCompanyBinding
 from finance_platform.integrations.frappe.client import UnsupportedOperation
 from finance_platform.integrations.frappe_crm.client import (
     CRM_ORGANIZATION,
@@ -112,16 +112,29 @@ def customer_scope(
             legal_entity=legal_entity,
             credential_ref=record.site.secret_path,
             run_id=run_id,
+            site_base_url=record.site.base_url,
         )
     )
     return gateway, authorizer
 
 
 def customer_erpnext(site: FakeErpNextSite, authorizer) -> ErpNextClient:
+    company_binding = None
+    if isinstance(authorizer, CustomerAuthorizer):
+        company_binding = ErpNextCompanyBinding(
+            customer_id=authorizer.customer_id,
+            site=authorizer.site,
+            site_base_url=authorizer.transport_base_url,
+            secret_path=authorizer.credential_ref,
+            legal_entity=authorizer.legal_entity,
+            company=authorizer.company,
+            currency=authorizer.company_currency,
+        )
     return ErpNextClient(
         "https://erp.example.test",
         api_key="key",
         api_secret="secret",
+        company_binding=company_binding,
         client=site.client(),
         sleep=lambda _s: None,
         authorizer=authorizer,
@@ -185,6 +198,7 @@ def activities(
             "https://erp.example.test",
             api_key="key",
             api_secret="secret",
+            company_binding=ErpNextCompanyBinding.from_site_binding(binding),
             client=site.client(),
             sleep=lambda _s: None,
             idempotency=InMemoryIdempotencyStore(),
@@ -238,19 +252,18 @@ def test_one_customers_scope_cannot_reach_another_customers_site():
 def test_a_scope_for_one_site_cannot_be_used_against_another_site():
     gateway, _authorizer = customer_scope(site="acme.frappe.test")
     actor = _authorizer.context.actor
-    other_site_authorizer = CustomerAuthorizer(
-        CustomerContext(
-            gateway=gateway,
-            actor=actor,
-            customer_id="cust-a",
-            site="beta.frappe.test",
-            legal_entity="ATL",
-            credential_ref="customers/cust-a/erpnext",
-            run_id="run-tests",
-        )
-    )
     with pytest.raises(AuthorizationError):
-        other_site_authorizer.authorize(READ)
+        CustomerAuthorizer(
+            CustomerContext(
+                gateway=gateway,
+                actor=actor,
+                customer_id="cust-a",
+                site="beta.frappe.test",
+                legal_entity="ATL",
+                credential_ref="customers/cust-a/erpnext",
+                run_id="run-tests",
+            )
+        )
 
 
 # -- 4-5: identity comes from the verifier, never from the payload -------
@@ -368,6 +381,7 @@ def test_an_unauthorized_gl_readback_issues_zero_requests():
             legal_entity="ATL",
             credential_ref=reg.get("cust-a").site.secret_path,
             run_id="run-gl",
+            site_base_url=reg.get("cust-a").site.base_url,
         )
     )
     client = customer_erpnext(site, authorizer)
@@ -457,6 +471,7 @@ def test_the_reviewer_principal_can_read_gl_and_the_preparer_cannot():
             legal_entity="ATL",
             credential_ref=reg.get("cust-a").site.secret_path,
             run_id="run-review",
+            site_base_url=reg.get("cust-a").site.base_url,
         )
     )
     client = customer_erpnext(site, authorizer)
@@ -493,6 +508,54 @@ def test_the_worker_composes_a_gateway_and_a_service_account():
 
     assert not actor.can(Permission.APPROVE_TRANSACTION)
     assert actor.can(Permission.SUBMIT_TO_ERPNEXT)
+
+
+def test_worker_customer_factory_copies_the_registry_binding_to_the_client(monkeypatch):
+    from pydantic import SecretStr
+    from finance_platform.integrations.erpnext.client import ErpNextCompanyBinding
+    from finance_platform.integrations.erpnext.credentials import CustomerCredentials
+    from finance_platform.temporal.worker import build_activities
+
+    reg = registry()
+
+    def credentials_for_customer(registry_, reader, customer_id, *, require_https=True):
+        record = registry_.get(customer_id)
+        return CustomerCredentials(
+            customer_id=customer_id,
+            site_name=record.site.site_name,
+            base_url=record.site.base_url,
+            secret_path=record.site.secret_path,
+            api_key=SecretStr("customer-key"),
+            api_secret=SecretStr("customer-secret"),
+        )
+
+    monkeypatch.setattr(
+        "finance_platform.temporal.worker.resolve_customer_credentials",
+        credentials_for_customer,
+    )
+    settings = Settings(
+        environment=Environment.LOCAL,
+        idempotency_db_path="/tmp/finplat-worker-company-binding.db",
+        euron={"base_url": "https://euron.test", "api_key": "k", "project_id": "p"},  # type: ignore[arg-type]
+        openbao={"base_url": "https://bao.test", "token": "t"},  # type: ignore[arg-type]
+        temporal={"host": "temporal.internal:7233"},  # type: ignore[arg-type]
+    )
+    acts = build_activities(
+        settings, registry=reg, idempotency=InMemoryIdempotencyStore(),
+        gateway=IntegrationGateway(reg),
+    )
+    site_binding = acts._binding(request())
+    client = acts.erpnext_factory(site_binding)
+    assert client.company_binding == ErpNextCompanyBinding.from_site_binding(site_binding)
+    assert client.company_binding is not None
+    assert client.company_binding.customer_id == "cust-a"
+    assert client.company_binding.site == "acme.frappe.test"
+    assert client.company_binding.site_base_url == "https://erp.example.test"
+    assert client.company_binding.secret_path == "customers/cust-a/erpnext"
+    assert client.company_binding.legal_entity == "ATL"
+    assert client.company_binding.company == "Acme Trading LLC"
+    assert client.company_binding.currency == "USD"
+
 
 
 # -- 7: no public raw-client escape from the draft-only adapter ----------

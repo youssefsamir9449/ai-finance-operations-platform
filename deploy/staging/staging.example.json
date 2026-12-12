@@ -1,0 +1,58 @@
+{
+  "site_url": "https://staging.erp.example.test",
+  "site_name": "staging-erp",
+  "frappe_major": "15",
+  "companies": [
+    {
+      "name": "Acme Trading LLC",
+      "currency": "USD"
+    },
+    {
+      "name": "Beta Logistics LLC",
+      "currency": "EUR"
+    }
+  ],
+  "users": [
+    {
+      "name": "finplat-agency@staging.example.test",
+      "roles": [
+        "Accounts User",
+        "Sales User"
+      ],
+      "secret_ref": "env:FINPLAT_STAGING_AGENCY_SECRET"
+    },
+    {
+      "name": "finplat-customer@staging.example.test",
+      "roles": [
+        "Accounts User"
+      ],
+      "secret_ref": "openbao:secret/finplat/staging/customer#password"
+    }
+  ],
+  "extension": {
+    "name": "finance_platform_staging",
+    "version": "0.3.0",
+    "methods": [
+      "finance_platform_staging.api.version",
+      "finance_platform_staging.api.user_roles",
+      "finance_platform_staging.api.company_permissions",
+      "finance_platform_staging.api.isolation",
+      "finance_platform_staging.api.user_state",
+      "finance_platform_staging.api.non_company_permissions",
+      "finance_platform_staging.api.mariadb_runtime",
+      "finance_platform_staging.api.apply_permissions",
+      "finance_platform_staging.api.restore_state"
+    ]
+  },
+  "evidence_dir": "evidence",
+  "gates": [
+    "A18",
+    "C10",
+    "C11",
+    "C12"
+  ],
+  "deployment_authority": {
+    "secret_ref": "openbao:secret/finplat/staging/deployment#api_key",
+    "api_secret_ref": "openbao:secret/finplat/staging/deployment#api_secret"
+  }
+}

@@ -21,44 +21,78 @@ from __future__ import annotations
 import asyncio
 import inspect
 from dataclasses import dataclass, field
-from typing import Protocol
+from typing import Any, Mapping, Protocol, Sequence
 
+from finance_platform.integrations.base import CapabilityReason
 from finance_platform.config import (
     READINESS_UNVERIFIED,
+    Environment,
     IntegrationState,
     ReadinessReport,
     ReadinessState,
     Settings,
 )
 from finance_platform.integrations.erpnext.agency import (
-    AGENCY_REQUIRED_DOCTYPES,
     AgencyErpNext,
     AgencySiteTransport,
 )
-from finance_platform.integrations.frappe_crm.client import (
-    CRM_REQUIRED_DOCTYPES,
-    FrappeCrmClient,
-)
+from finance_platform.integrations.frappe_crm.client import FrappeCrmClient
 from finance_platform.security.authorization import (
     AgencyAuthorizer,
     AgencyContext,
 )
-from finance_platform.security.context import ActorContext, ActorKind, Permission
+from finance_platform.security.context import (
+    ActorContext,
+    ActorKind,
+    AuthorizationError,
+    Permission,
+)
+
+
+#: What each reason means for a readiness answer. Nothing maps to a ready state except an answer.
+REASON_STATES: dict[CapabilityReason, ReadinessState] = {
+    CapabilityReason.AVAILABLE: ReadinessState.HEALTHY,
+    CapabilityReason.NOT_INSTALLED: ReadinessState.CAPABILITY_UNAVAILABLE,
+    CapabilityReason.PERMISSION_DENIED: ReadinessState.PERMISSION_DENIED,
+    CapabilityReason.AUTHORIZATION_UNAVAILABLE: ReadinessState.AUTHORIZATION_UNAVAILABLE,
+    CapabilityReason.MALFORMED: ReadinessState.MALFORMED_RESPONSE,
+    CapabilityReason.TIMEOUT: ReadinessState.SERVICE_UNAVAILABLE,
+    CapabilityReason.SERVICE_UNAVAILABLE: ReadinessState.SERVICE_UNAVAILABLE,
+    CapabilityReason.NOT_ESTABLISHED: ReadinessState.NOT_ESTABLISHED,
+    CapabilityReason.NOT_PROBED: ReadinessState.NOT_PROBED,
+}
 
 
 @dataclass(frozen=True)
 class CapabilityCheck:
-    """One capability, and whether it was established."""
+    """One capability, whether it was established, and why not when it was not."""
 
     name: str
     available: bool
     detail: str = ""
+    reason: CapabilityReason | None = None
+
+    def __post_init__(self) -> None:
+        if self.reason is None:
+            object.__setattr__(
+                self,
+                "reason",
+                CapabilityReason.AVAILABLE if self.available else CapabilityReason.NOT_ESTABLISHED,
+            )
+        elif self.available != (self.reason is CapabilityReason.AVAILABLE):
+            raise ValueError(
+                "available capabilities must use reason AVAILABLE, and unavailable "
+                "capabilities must use a non-AVAILABLE reason"
+            )
+
+    @property
+    def effective_reason(self) -> CapabilityReason:
+        assert self.reason is not None
+        return self.reason
 
     @property
     def state(self) -> ReadinessState:
-        return (
-            ReadinessState.HEALTHY if self.available else ReadinessState.CAPABILITY_UNAVAILABLE
-        )
+        return REASON_STATES[self.effective_reason]
 
 
 @dataclass(frozen=True)
@@ -78,6 +112,14 @@ class CapabilityReport:
             check.name: ("available" if check.available else "missing")
             for check in self.checks
         }
+
+    def reasons(self) -> dict[str, str]:
+        """Why each capability answered the way it did, for an operator reading /readyz."""
+        return {check.name: check.effective_reason.value for check in self.checks}
+
+    def details(self) -> dict[str, str]:
+        """The same, with the detail line, which never carries a secret: the probes read metadata."""
+        return {check.name: check.detail for check in self.checks if check.detail}
 
 
 class TemporalProbe(Protocol):
@@ -153,18 +195,9 @@ def check_agency_frappe(
     """
     checks: list[CapabilityCheck] = []
     if crm is not None:
-        checks.extend(
-            _checks("crm", CRM_REQUIRED_DOCTYPES, crm.missing_doctypes(), "CRM DocType")
-        )
+        checks.extend(_checks("crm", crm.doctype_probes(), "CRM DocType"))
     if agency is not None:
-        checks.extend(
-            _checks(
-                "agency_erpnext",
-                AGENCY_REQUIRED_DOCTYPES,
-                agency.missing_doctypes(),
-                "DocType",
-            )
-        )
+        checks.extend(_checks("agency_erpnext", agency.doctype_probes(), "DocType"))
     return CapabilityReport(tuple(checks))
 
 
@@ -175,34 +208,103 @@ def check_temporal(probe: TemporalProbe | None) -> CapabilityCheck:
             "temporal:connectivity",
             False,
             "no Temporal connectivity probe was configured, so reachability was not established",
+            reason=CapabilityReason.NOT_PROBED,
         )
     try:
         probe.probe()
     except TemporalUnreachable as exc:
-        return CapabilityCheck("temporal:connectivity", False, str(exc)[:300])
+        return CapabilityCheck(
+            "temporal:connectivity", False, str(exc)[:300],
+            reason=CapabilityReason.SERVICE_UNAVAILABLE,
+        )
     except Exception as exc:  # noqa: BLE001 - an unexpected failure is still not a pass
         return CapabilityCheck(
             "temporal:connectivity",
             False,
             f"the Temporal probe failed: {type(exc).__name__}: {exc}"[:300],
+            reason=CapabilityReason.NOT_ESTABLISHED,
         )
-    return CapabilityCheck("temporal:connectivity", True)
+    return CapabilityCheck(
+        "temporal:connectivity", True, reason=CapabilityReason.AVAILABLE
+    )
+
+
+def check_customer_purchase_invoice_matching(client: object, *, index: int = 1) -> CapabilityCheck:
+    """Verify the required per-customer complete-match Site capability, not a List or count probe."""
+    name = f"customer_erpnext:purchase_invoice_complete_match:{index}"
+    binding = getattr(client, "company_binding", None)
+    if binding is None:
+        return CapabilityCheck(name, False, "the client has no immutable registry-derived Company binding")
+    binding_fields = ("customer_id", "site", "site_base_url", "secret_path", "legal_entity", "company", "currency")
+    if any(not isinstance(getattr(binding, field, None), str) or not getattr(binding, field).strip() for field in binding_fields):
+        return CapabilityCheck(name, False, "the customer binding is incomplete or malformed")
+    probe = getattr(client, "probe_purchase_invoice_match_capability", None)
+    if not callable(probe):
+        return CapabilityCheck(name, False, "the client does not implement the versioned complete-match probe")
+    try:
+        probe()
+    except AuthorizationError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - missing, forbidden or malformed is unavailable
+        return CapabilityCheck(
+            name,
+            False,
+            f"the bound customer Site did not establish complete Purchase Invoice matching: {type(exc).__name__}: {exc}"[:300],
+        )
+    return CapabilityCheck(name, True, "the versioned complete-match endpoint answered for the immutable Company binding")
+
+
+def check_customer_purchase_invoice_identity(client: object, *, index: int = 1) -> CapabilityCheck:
+    """Verify the required per-customer identity reservation capability, before any write needs it.
+
+    A Site that cannot reserve a supplier invoice identity in its database cannot honour the atomic
+    ensure contract, and the platform would only find out when it tried to create an invoice. This
+    probe makes that a readiness failure instead.
+    """
+    name = f"customer_erpnext:purchase_invoice_identity_reservation:{index}"
+    binding = getattr(client, "company_binding", None)
+    if binding is None:
+        return CapabilityCheck(name, False, "the client has no immutable registry-derived Company binding")
+    probe = getattr(client, "probe_purchase_invoice_ensure_capability", None)
+    if not callable(probe):
+        return CapabilityCheck(
+            name, False, "the client does not implement the versioned identity capability probe"
+        )
+    try:
+        answer = probe()
+    except AuthorizationError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - missing, forbidden or malformed is unavailable
+        return CapabilityCheck(
+            name,
+            False,
+            f"the bound customer Site did not establish the Purchase Invoice identity reservation: "
+            f"{type(exc).__name__}: {exc}"[:300],
+        )
+    if not isinstance(answer, Mapping):
+        return CapabilityCheck(name, False, "the Site's capability answer was not an object")
+    return CapabilityCheck(
+        name,
+        True,
+        "the Site reserves Purchase Invoice identities under a database primary key and exposes the "
+        "versioned ensure contract",
+    )
 
 
 def _checks(
     prefix: str,
-    required: tuple[str, ...],
-    missing: tuple[str, ...],
+    probes: tuple[Any, ...],
     label: str,
 ) -> list[CapabilityCheck]:
-    absent = set(missing)
+    """One check per DocType, carrying the reason the probe recorded."""
     return [
         CapabilityCheck(
-            name=f"{prefix}:{doctype}",
-            available=doctype not in absent,
-            detail="" if doctype not in absent else f"the {label} is not readable",
+            name=f"{prefix}:{probe.doctype}",
+            available=probe.available,
+            detail=probe.detail,
+            reason=probe.reason,
         )
-        for doctype in required
+        for probe in probes
     ]
 
 
@@ -253,7 +355,10 @@ def agency_clients(settings: Settings) -> tuple[FrappeCrmClient, AgencyErpNext]:
 
 
 def deployment_capabilities(
-    settings: Settings, *, temporal_probe: TemporalProbe | None = None
+    settings: Settings,
+    *,
+    temporal_probe: TemporalProbe | None = None,
+    customer_erpnext_clients: Sequence[object] | None = None,
 ) -> CapabilityReport:
     """The capability probe a deployment actually runs: the agency Site, and Temporal.
 
@@ -266,6 +371,8 @@ def deployment_capabilities(
         try:
             crm, agency = agency_clients(settings)
             checks.extend(check_agency_frappe(crm=crm, agency=agency).checks)
+        except AuthorizationError:
+            raise
         except Exception as exc:  # noqa: BLE001 - a probe that cannot run is not a pass
             checks.append(
                 CapabilityCheck(
@@ -273,6 +380,28 @@ def deployment_capabilities(
                     False,
                     f"the agency Site probe could not be taken: {type(exc).__name__}: {exc}"[:300],
                 )
+            )
+    if settings.environment in {Environment.STAGING, Environment.PRODUCTION}:
+        if customer_erpnext_clients is None:
+            checks.append(CapabilityCheck(
+                "customer_erpnext:purchase_invoice_complete_match:not_probed",
+                False,
+                "no registry-resolved customer Site clients were supplied; per-customer complete matching is not verified",
+            ))
+        elif not customer_erpnext_clients:
+            checks.append(CapabilityCheck(
+                "customer_erpnext:purchase_invoice_complete_match:not_probed",
+                False,
+                "the customer registry supplied no Site clients to verify",
+            ))
+        else:
+            checks.extend(
+                check_customer_purchase_invoice_matching(client, index=index)
+                for index, client in enumerate(customer_erpnext_clients, start=1)
+            )
+            checks.extend(
+                check_customer_purchase_invoice_identity(client, index=index)
+                for index, client in enumerate(customer_erpnext_clients, start=1)
             )
     if settings.temporal.state() is IntegrationState.CONFIGURED:
         probe = temporal_probe or TemporalConnectionProbe(
@@ -322,6 +451,8 @@ def deployment_readiness(
         states=base.states,
         required_missing=base.required_missing,
         capabilities=CapabilityReport(capabilities_only).as_dict(),
+        capability_reasons=CapabilityReport(capabilities_only).reasons(),
+        capability_details=CapabilityReport(capabilities_only).details(),
         capability_missing=tuple(check.name for check in capabilities_only if not check.available),
         dependencies=dependencies,
         dependency_missing=dependency_missing,
@@ -343,6 +474,8 @@ __all__ = [
     "TemporalUnreachable",
     "agency_authorizer_for",
     "agency_clients",
+    "check_customer_purchase_invoice_matching",
+    "check_customer_purchase_invoice_identity",
     "check_agency_frappe",
     "check_temporal",
     "deployment_capabilities",

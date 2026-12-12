@@ -1,0 +1,135 @@
+name: staging-live-acceptance
+
+on:
+  workflow_dispatch:
+    inputs:
+      acceptance_mode:
+        description: Read-only checks or explicitly authorized disposable-Site mutation tests.
+        required: true
+        type: choice
+        options: [read-only, mutating]
+      mutation_confirmation:
+        description: Explicit operator authorization for mutating tests.
+        required: true
+        type: choice
+        options: [NOT_CONFIRMED, CONFIRM_MUTATING_TESTS]
+      disposable_site_confirmation:
+        description: Confirm this exact Site is isolated and disposable.
+        required: true
+        type: choice
+        options: [NOT_CONFIRMED, CONFIRM_DISPOSABLE_SITE]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: staging-live-acceptance
+  cancel-in-progress: false
+
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate dispatch confirmations before Site access
+        env:
+          ACCEPTANCE_MODE: ${{ inputs.acceptance_mode }}
+          MUTATION_CONFIRMATION: ${{ inputs.mutation_confirmation }}
+          DISPOSABLE_CONFIRMATION: ${{ inputs.disposable_site_confirmation }}
+        run: |
+          set -euo pipefail
+          if [[ "$ACCEPTANCE_MODE" == "read-only" ]]; then
+            [[ "$MUTATION_CONFIRMATION" == "NOT_CONFIRMED" && "$DISPOSABLE_CONFIRMATION" == "NOT_CONFIRMED" ]] || { echo "::error::Read-only mode must not carry mutation authorization."; exit 1; }
+          elif [[ "$ACCEPTANCE_MODE" == "mutating" ]]; then
+            [[ "$MUTATION_CONFIRMATION" == "CONFIRM_MUTATING_TESTS" ]] || { echo "::error::Explicit mutation confirmation missing."; exit 1; }
+            [[ "$DISPOSABLE_CONFIRMATION" == "CONFIRM_DISPOSABLE_SITE" ]] || { echo "::error::Disposable-Site confirmation missing."; exit 1; }
+          else
+            echo "::error::Unknown acceptance mode."
+            exit 1
+          fi
+          echo "Dispatch confirmations validated; this job has not contacted a Site."
+
+  read_only:
+    needs: guard
+    if: ${{ inputs.acceptance_mode == 'read-only' || inputs.acceptance_mode == 'mutating' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: staging-live-acceptance
+    env:
+      FINPLAT_FRAPPE_SITE_URL: ${{ secrets.FINPLAT_FRAPPE_SITE_URL }}
+      FINPLAT_FRAPPE_API_KEY: ${{ secrets.FINPLAT_FRAPPE_API_KEY }}
+      FINPLAT_FRAPPE_API_SECRET: ${{ secrets.FINPLAT_FRAPPE_API_SECRET }}
+      FINPLAT_STAGING_USERS: ${{ secrets.FINPLAT_STAGING_USERS }}
+      FINPLAT_FRAPPE_COMPANY: ${{ secrets.FINPLAT_FRAPPE_COMPANY }}
+      FINPLAT_FRAPPE_CURRENCY: ${{ secrets.FINPLAT_FRAPPE_CURRENCY }}
+      FINPLAT_FRAPPE_VOUCHER_TYPE: ${{ secrets.FINPLAT_FRAPPE_VOUCHER_TYPE || 'Sales Invoice' }}
+      FINPLAT_FRAPPE_VOUCHER: ${{ secrets.FINPLAT_FRAPPE_VOUCHER }}
+      FINPLAT_STAGING_EXTENSION_VERSION: "0.3.0"
+      ACCEPTANCE_MODE: ${{ inputs.acceptance_mode == 'mutating' && 'preflight' || 'read-only' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+          persist-credentials: false
+      - name: Verify checked-out ref and exact commit
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          actual_sha="$(git rev-parse HEAD)"
+          [[ "$actual_sha" == "$EXPECTED_SHA" ]] || { echo "::error::Checked-out commit differs from dispatched SHA."; exit 1; }
+          printf 'Checked-out ref: %s\n' "$GITHUB_REF"
+          printf 'Checked-out commit: %s\n' "$actual_sha"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install existing project test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+      - name: Run read-only live acceptance
+        run: python -m finance_platform.staging.acceptance --mode "$ACCEPTANCE_MODE"
+
+  mutating:
+    needs: [guard, read_only]
+    if: ${{ inputs.acceptance_mode == 'mutating' && needs.guard.result == 'success' && needs.read_only.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: staging-live-acceptance
+    env:
+      FINPLAT_FRAPPE_SITE_URL: ${{ secrets.FINPLAT_FRAPPE_SITE_URL }}
+      FINPLAT_FRAPPE_API_KEY: ${{ secrets.FINPLAT_FRAPPE_API_KEY }}
+      FINPLAT_FRAPPE_API_SECRET: ${{ secrets.FINPLAT_FRAPPE_API_SECRET }}
+      FINPLAT_STAGING_USERS: ${{ secrets.FINPLAT_STAGING_USERS }}
+      FINPLAT_FRAPPE_COMPANY: ${{ secrets.FINPLAT_FRAPPE_COMPANY }}
+      FINPLAT_FRAPPE_CURRENCY: ${{ secrets.FINPLAT_FRAPPE_CURRENCY }}
+      FINPLAT_FRAPPE_VOUCHER_TYPE: ${{ secrets.FINPLAT_FRAPPE_VOUCHER_TYPE || 'Sales Invoice' }}
+      FINPLAT_FRAPPE_VOUCHER: ${{ secrets.FINPLAT_FRAPPE_VOUCHER }}
+      FINPLAT_STAGING_EXTENSION_VERSION: "0.3.0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+          persist-credentials: false
+      - name: Verify checked-out ref and exact commit
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          actual_sha="$(git rev-parse HEAD)"
+          [[ "$actual_sha" == "$EXPECTED_SHA" ]] || { echo "::error::Checked-out commit differs from dispatched SHA."; exit 1; }
+          printf 'Checked-out ref: %s\n' "$GITHUB_REF"
+          printf 'Checked-out commit: %s\n' "$actual_sha"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install existing project test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+      - name: Run explicitly authorized disposable-Site tests
+        env:
+          FINPLAT_STAGING_ALLOW_MUTATING_LIVE_TESTS: ${{ inputs.mutation_confirmation == 'CONFIRM_MUTATING_TESTS' && '1' || '' }}
+          FINPLAT_STAGING_DISPOSABLE_SITE_CONFIRMED: ${{ inputs.disposable_site_confirmation == 'CONFIRM_DISPOSABLE_SITE' && '1' || '' }}
+        run: python -m finance_platform.staging.acceptance --mode mutating

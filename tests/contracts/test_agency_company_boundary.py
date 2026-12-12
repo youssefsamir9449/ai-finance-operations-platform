@@ -7,11 +7,13 @@ Company too, so a project that belongs to someone else's books can never be adop
 
 from __future__ import annotations
 
+import httpx
 import pytest
 
 from finance_platform.domain.idempotency import InMemoryIdempotencyStore
 from finance_platform.integrations.erpnext.agency import (
     AGENCY_REQUIRED_DOCTYPES,
+    AGENCY_COMPLETE_READ_PATH,
     AgencyErpNext,
     AgencyRequestRefused,
     AgencySiteTransport,
@@ -174,25 +176,20 @@ def test_a_project_in_another_company_is_never_adopted():
     assert payload["company"] == AGENCY
 
 
-def test_the_project_lookup_filters_by_company():
+def test_the_project_lookup_uses_one_complete_read_with_the_company_filter():
     site = site_with_doctypes()
     adapter(site).ensure_project("Acme onboarding", naming_series="PROJ-.####")
-    lookups = [
-        params
-        for method, path, params, _payload in site.requests
-        if method == "GET" and path.endswith("/api/resource/Project")
+    reads = [
+        payload
+        for method, path, _params, payload in site.requests
+        if method == "POST" and path == AGENCY_COMPLETE_READ_PATH
     ]
-    assert lookups, "the adapter did not pre-read the project"
-    pre_reads = [
-        params for params in lookups if "project_name" in params.get("filters", "")
-    ]
-    assert pre_reads, "the adapter did not pre-read the project by name"
-    for params in pre_reads:
-        # Both the project identity and the configured Company are in the lookup, so a project in
-        # another Company cannot be returned as a match.
-        assert "project_name" in params["filters"]
-        assert "company" in params["filters"]
-        assert AGENCY in params["filters"]
+    assert len(reads) == 1, "the adapter did not use its single complete-read operation"
+    filters = reads[0]["filters"]
+    assert ["project_name", "=", "Acme onboarding"] in filters
+    assert ["company", "=", AGENCY] in filters
+    assert reads[0]["fields"] == ["name", "company"]
+    assert set(reads[0]) == {"doctype", "filters", "fields", "company"}
 
 
 def test_a_project_the_site_returns_for_another_company_is_refused():
@@ -203,22 +200,17 @@ def test_a_project_the_site_returns_for_another_company_is_refused():
 
     # A Site that ignores the company filter and returns the other Company's row must not be
     # mistaken for the agency's project.
-    original = site.handle
-
-    def handle(request):  # type: ignore[no-untyped-def]
-        response = original(request)
-        if request.method == "GET" and request.url.path.endswith("/api/resource/Project"):
-            return __import__("httpx").Response(
-                200,
-                json={
-                    "data": [
-                        {"name": "PROJ-OTHER-1", "company": OTHER},
-                    ]
-                },
-            )
-        return response
-
-    site.handle = handle  # type: ignore[assignment]
+    site.overrides[AGENCY_COMPLETE_READ_PATH] = lambda _request: httpx.Response(
+        200,
+        json={
+            "message": {
+                "doctype": PROJECT,
+                "company": AGENCY,
+                "rows": [{"name": "PROJ-OTHER-1", "company": OTHER}],
+                "read_consistency": "single-permission-aware-query",
+            }
+        },
+    )
     with pytest.raises(AgencyRequestRefused):
         adapter(site).ensure_project("Acme onboarding", naming_series="PROJ-.####")
     assert site.created(PROJECT) == []

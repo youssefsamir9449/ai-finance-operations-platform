@@ -34,7 +34,7 @@ from finance_platform.domain.approvals import (
 from finance_platform.domain.idempotency import IdempotencyStore
 from finance_platform.domain.integration_mappings import ClientRegistry, InMemoryClientRegistry
 from finance_platform.integrations.base import RetryPolicy
-from finance_platform.integrations.erpnext.client import ErpNextClient
+from finance_platform.integrations.erpnext.client import ErpNextClient, ErpNextCompanyBinding
 from finance_platform.integrations.erpnext.credentials import (
     assert_not_the_agency_credential,
     resolve_customer_credentials,
@@ -194,6 +194,7 @@ def build_activities(
             api_secret=credentials.api_secret,
             api_version=settings.frappe_client.api_version,
             timeout=settings.frappe_client.timeout_seconds,
+            company_binding=ErpNextCompanyBinding.from_site_binding(binding),
             idempotency=idempotency,
         )
 

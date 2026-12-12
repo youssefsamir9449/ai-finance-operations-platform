@@ -171,6 +171,15 @@ class CustomerContext:
             if not value or not str(value).strip():
                 raise AuthorizationError(f"a customer scope requires an explicit {label}")
 
+    def resolve_legal_entity(self) -> object:
+        return self.gateway.resolve_legal_entity(
+            customer_id=self.customer_id,
+            site=self.site,
+            legal_entity=self.legal_entity,
+            credential_ref=self.credential_ref,
+            site_base_url=self.site_base_url,
+        )
+
     def authorize_operation(self, operation: str) -> None:
         self.gateway.authorize(
             GatewayRequest(
@@ -192,8 +201,30 @@ class CustomerAuthorizer:
 
     def __init__(self, context: CustomerContext) -> None:
         self.context = context
+        # Snapshot the registry-resolved mapping. Each operation checks it has not changed.
+        self._legal_entity_binding = context.resolve_legal_entity()
+
+    @property
+    def company(self) -> str:
+        return self._legal_entity_binding.name
+
+    @property
+    def company_currency(self) -> str:
+        return self._legal_entity_binding.currency.strip().upper()
+
+    @property
+    def legal_entity(self) -> str:
+        return self.context.legal_entity
+
+    @property
+    def credential_ref(self) -> str:
+        return self.context.credential_ref
 
     def authorize(self, operation: str) -> None:
+        if self.context.resolve_legal_entity() != self._legal_entity_binding:
+            raise AuthorizationError(
+                "the customer legal-entity Company binding changed after this authority was composed"
+            )
         self.context.authorize_operation(operation)
 
     @property
@@ -211,6 +242,10 @@ class CustomerAuthorizer:
     @property
     def run_id(self) -> str:
         return self.context.run_id
+
+    @property
+    def site_base_url(self) -> str:
+        return self.context.site_base_url
 
     def __repr__(self) -> str:  # pragma: no cover - diagnostics only
         return (

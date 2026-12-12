@@ -48,6 +48,13 @@ class PermissiveAuthorizer:
 
     def __init__(self, boundary: AuthorizationBoundary = AuthorizationBoundary.CUSTOMER) -> None:
         self.boundary = boundary
+        self.customer_id = "cust-a"
+        self.site = "acme.frappe.test"
+        self.transport_base_url = "https://erp.example.test"
+        self.legal_entity = "ATL"
+        self.company = "Acme Trading LLC"
+        self.company_currency = "USD"
+        self.credential_ref = "customers/cust-a/erpnext"
 
     def authorize(self, operation: str) -> None:
         return None
