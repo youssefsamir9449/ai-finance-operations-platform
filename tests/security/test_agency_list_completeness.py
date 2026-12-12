@@ -225,6 +225,62 @@ def test_a_missing_requested_field_is_refused():
         read(reader)
 
 
+def test_an_empty_complete_result_is_a_valid_empty_set():
+    reader = StaticReader([])
+
+    assert read(reader) == []
+    assert len(reader.calls) == 1
+
+
+def test_the_identity_field_must_be_requested_before_calling_the_site():
+    reader = StaticReader([{"company": AGENCY}])
+
+    with pytest.raises(ResultIncomplete, match="name identity field"):
+        read_complete(
+            reader,
+            doctype=PROJECT,
+            filters=[["company", "=", AGENCY]],
+            fields=["company"],
+            operation="list Project",
+        )
+
+    assert reader.calls == []
+
+
+def test_exactly_500_rows_are_allowed():
+    reader = StaticReader(rows(*(f"PROJ-{index:04d}" for index in range(500))))
+
+    assert len(read(reader)) == 500
+
+
+def test_a_site_response_without_the_expected_message_is_refused():
+    fake = FakeFrappeSite()
+    fake.overrides[AGENCY_COMPLETE_READ_PATH] = lambda _request: httpx.Response(
+        200, json={"data": [{"name": "PROJ-0001", "company": AGENCY}]}
+    )
+
+    with pytest.raises(Exception, match="expected result object"):
+        _client(fake).list_complete(PROJECT, [])
+
+
+def test_a_site_response_without_a_row_list_is_refused():
+    fake = FakeFrappeSite()
+    fake.overrides[AGENCY_COMPLETE_READ_PATH] = lambda _request: httpx.Response(
+        200,
+        json={
+            "message": {
+                "doctype": PROJECT,
+                "company": AGENCY,
+                "snapshot": "mariadb-innodb-repeatable-read",
+                "rows": None,
+            }
+        },
+    )
+
+    with pytest.raises(Exception, match="row list"):
+        _client(fake).list_complete(PROJECT, [])
+
+
 @pytest.mark.parametrize("result", [None, {}, "not rows", [None], ["PROJ-0001"]])
 def test_malformed_complete_read_results_are_refused(result):
     with pytest.raises(ResultIncomplete):
