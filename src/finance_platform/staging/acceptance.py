@@ -84,6 +84,14 @@ def parse_pytest_result(name: str, return_code: int, output: str) -> Outcome:
         return Outcome(name, "SKIP", reason or "pytest skipped this test without a reason")
     if return_code == 0:
         return Outcome(name, "PASS")
+    failure_line = next(
+        (line.strip() for line in output.splitlines()
+         if line.strip().startswith(("FAILED ", "ERROR "))),
+        None,
+    )
+    if failure_line is not None:
+        reason = failure_line.rsplit(" - ", 1)[-1] if " - " in failure_line else failure_line
+        return Outcome(name, "FAIL", reason)
     return Outcome(name, "FAIL", f"pytest exited with status {return_code}")
 
 
@@ -374,7 +382,7 @@ def run_suite(
             print(f"[SKIP] {name}: {sanitize(outcome.reason, env)}")
             ok = False
         else:
-            print(f"[FAIL] {name}: {outcome.reason}")
+            print(f"[FAIL] {name}: {sanitize(outcome.reason, env)}")
             ok = False
 
         if fail_fast and outcome.status in {"FAIL", "SKIP"}:

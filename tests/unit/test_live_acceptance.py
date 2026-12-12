@@ -96,11 +96,13 @@ def test_pytest_result_parser_distinguishes_pass_skip_and_failure() -> None:
         "s\nSKIPPED [1] tests/integration/test_frappe_site_contract.py:99: no non-Company rows",
     )
     failed = parse_pytest_result(
-        "bad_runtime", 1, "FAILED tests/integration/test_frappe_site_contract.py::bad_runtime"
+        "bad_runtime", 1,
+        "FAILED tests/integration/test_frappe_site_contract.py::bad_runtime - AssertionError: "
+        "the confirmed Site state did not match the expected state",
     )
     assert [(passed.status, skipped.status, failed.status)] == [("PASS", "SKIP", "FAIL")]
     assert skipped.reason == "no non-Company rows"
-    assert failed.reason == "pytest exited with status 1"
+    assert failed.reason == "AssertionError: the confirmed Site state did not match the expected state"
 
 
 
