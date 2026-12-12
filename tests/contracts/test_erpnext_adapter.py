@@ -555,8 +555,36 @@ def test_ensure_draft_refuses_multiple_matching_invoices_without_choosing_one():
             {"name": "PI-EXISTING", "doctype": "Purchase Invoice", "company": "Acme Trading LLC"},
             "Draft",
         ),
+        (
+            {"name": "PI-EXISTING", "doctype": "Purchase Invoice", "company": "Acme Trading LLC", "docstatus": 0, "bill_no": "INV-OTHER", "supplier": "SUP-1"},
+            "bill_no",
+        ),
+        (
+            {"name": "PI-EXISTING", "doctype": "Purchase Invoice", "company": "Acme Trading LLC", "docstatus": 0, "bill_no": "INV-1", "supplier": "SUP-OTHER"},
+            "supplier",
+        ),
+        (
+            {"name": "PI-EXISTING", "doctype": "Purchase Invoice", "company": "Acme Trading LLC", "docstatus": 0, "supplier": "SUP-1"},
+            "bill_no",
+        ),
+        (
+            {"name": "PI-EXISTING", "doctype": "Purchase Invoice", "company": "Acme Trading LLC", "docstatus": 0, "bill_no": "INV-1"},
+            "supplier",
+        ),
+        (
+            {"name": "PI-EXISTING", "doctype": "Purchase Invoice", "company": "Acme Trading LLC", "docstatus": 0, "bill_no": 42, "supplier": "SUP-1"},
+            "bill_no",
+        ),
+        (
+            {"name": "PI-EXISTING", "doctype": "Purchase Invoice", "company": "Acme Trading LLC", "docstatus": 0, "bill_no": "INV-1", "supplier": ["SUP-1"]},
+            "supplier",
+        ),
     ],
-    ids=["identity-changed", "company-changed", "submitted-on-read-back", "status-missing-on-read-back"],
+    ids=[
+        "identity-changed", "company-changed", "submitted-on-read-back", "status-missing-on-read-back",
+        "bill-no-changed", "supplier-changed", "bill-no-missing", "supplier-missing",
+        "bill-no-malformed", "supplier-malformed",
+    ],
 )
 def test_ensure_draft_refuses_candidate_when_fresh_document_read_does_not_prove_identity_company_and_draft(
     read_back, message
@@ -870,8 +898,193 @@ def test_completed_idempotency_record_requires_fresh_identity_company_and_exact_
         erp.ensure_draft(
             "Purchase Invoice", document, match_filters=[], idempotency_key=key
         )
-    assert store.get(key).state is OperationState.SUCCEEDED
+    completed = store.get(key)
+    assert completed.state is OperationState.SUCCEEDED
+    assert completed.remote_ref == "PI-RECORDED"
+    assert completed.detail == "previously completed"
     assert ("GET", "/api/resource/Purchase Invoice/PI-RECORDED") in site.requests
     assert not site.match_requests
     assert not [path for method, path in site.requests if method == "POST"]
     assert len(site.documents) == 1
+
+
+
+@pytest.mark.parametrize(
+    ("read_back", "field_name"),
+    [
+        (
+            {"name": "PI-RECORDED", "doctype": "Purchase Invoice", "company": "Acme Trading LLC",
+             "docstatus": 0, "bill_no": "INV-OTHER", "supplier": "SUP-1"},
+            "bill_no",
+        ),
+        (
+            {"name": "PI-RECORDED", "doctype": "Purchase Invoice", "company": "Acme Trading LLC",
+             "docstatus": 0, "bill_no": "INV-1", "supplier": "SUP-OTHER"},
+            "supplier",
+        ),
+        (
+            {"name": "PI-RECORDED", "doctype": "Purchase Invoice", "company": "Acme Trading LLC",
+             "docstatus": 0, "supplier": "SUP-1"},
+            "bill_no",
+        ),
+        (
+            {"name": "PI-RECORDED", "doctype": "Purchase Invoice", "company": "Acme Trading LLC",
+             "docstatus": 0, "bill_no": "INV-1"},
+            "supplier",
+        ),
+        (
+            {"name": "PI-RECORDED", "doctype": "Purchase Invoice", "company": "Acme Trading LLC",
+             "docstatus": 0, "bill_no": 17, "supplier": "SUP-1"},
+            "bill_no",
+        ),
+        (
+            {"name": "PI-RECORDED", "doctype": "Purchase Invoice", "company": "Acme Trading LLC",
+             "docstatus": 0, "bill_no": "INV-1", "supplier": ["SUP-1"]},
+            "supplier",
+        ),
+    ],
+    ids=[
+        "wrong-bill-no", "wrong-supplier", "missing-bill-no", "missing-supplier",
+        "malformed-bill-no", "malformed-supplier",
+    ],
+)
+def test_completed_idempotency_record_refuses_wrong_supplier_invoice_business_identity(read_back, field_name):
+    store = InMemoryIdempotencyStore()
+    document = payload().to_erpnext_document()
+    key = "completed-record-business-identity"
+    store.claim(
+        key=key,
+        operation="erpnext.ensure_draft.Purchase Invoice",
+        fingerprint=fingerprint_of(document),
+    )
+    store.transition(
+        key, expected=(OperationState.PENDING,), state=OperationState.SUCCEEDED,
+        remote_ref="PI-RECORDED", detail="previously completed",
+    )
+    site = FakeErpNextSite()
+    site.documents["PI-RECORDED"] = {
+        "name": "PI-RECORDED", "doctype": "Purchase Invoice", "company": "Acme Trading LLC",
+        "docstatus": 0, "bill_no": "INV-1", "supplier": "SUP-1",
+    }
+    original = site.handle
+
+    def handle(request):
+        if request.method == "GET" and request.url.path.endswith("/PI-RECORDED"):
+            site.requests.append(("GET", "/api/resource/Purchase Invoice/PI-RECORDED"))
+            site.query_requests.append(dict(request.url.params))
+            return httpx.Response(200, json={"data": read_back})
+        return original(request)
+
+    site.handle = handle
+    erp = client(site, idempotency_store=store)
+    with pytest.raises(ErpRequestRefused, match=field_name):
+        erp.ensure_draft(
+            "Purchase Invoice", document, match_filters=[], idempotency_key=key
+        )
+
+    completed = store.get(key)
+    assert completed.state is OperationState.SUCCEEDED
+    assert completed.remote_ref == "PI-RECORDED"
+    assert completed.detail == "previously completed"
+    assert ("GET", "/api/resource/Purchase Invoice/PI-RECORDED") in site.requests
+    assert not site.match_requests
+    assert not [path for method, path in site.requests if method == "POST"]
+    assert len(site.documents) == 1
+
+
+def test_completed_idempotency_record_reuses_only_exact_supplier_invoice_identity():
+    store = InMemoryIdempotencyStore()
+    document = payload().to_erpnext_document()
+    key = "completed-record-exact-business-identity"
+    store.claim(
+        key=key,
+        operation="erpnext.ensure_draft.Purchase Invoice",
+        fingerprint=fingerprint_of(document),
+    )
+    store.transition(
+        key, expected=(OperationState.PENDING,), state=OperationState.SUCCEEDED,
+        remote_ref="PI-RECORDED", detail="previously completed",
+    )
+    site = FakeErpNextSite()
+    site.documents["PI-RECORDED"] = {
+        "name": "PI-RECORDED", "doctype": "Purchase Invoice", "company": "Acme Trading LLC",
+        "docstatus": 0, "bill_no": "INV-1", "supplier": "SUP-1",
+    }
+    erp = client(site, idempotency_store=store)
+
+    result = erp.ensure_draft(
+        "Purchase Invoice", document, match_filters=[], idempotency_key=key
+    )
+
+    assert result.created is False
+    assert result.document["name"] == "PI-RECORDED"
+    assert result.document["bill_no"] == "INV-1"
+    assert result.document["supplier"] == "SUP-1"
+    assert ("GET", "/api/resource/Purchase Invoice/PI-RECORDED") in site.requests
+    assert not site.match_requests
+    assert not [path for method, path in site.requests if method == "POST"]
+    assert store.get(key).state is OperationState.SUCCEEDED
+
+
+@pytest.mark.parametrize(
+    ("field_name", "returned_value"),
+    [
+        ("bill_no", "INV-OTHER"),
+        ("supplier", "SUP-OTHER"),
+        ("bill_no", None),
+        ("supplier", None),
+        ("bill_no", 17),
+        ("supplier", ["SUP-1"]),
+    ],
+    ids=[
+        "changed-bill-no", "changed-supplier", "missing-bill-no", "missing-supplier",
+        "malformed-bill-no", "malformed-supplier",
+    ],
+)
+def test_create_response_business_identity_mismatch_is_uncertain_and_never_retried(
+    field_name, returned_value
+):
+    store = InMemoryIdempotencyStore()
+    site = FakeErpNextSite()
+    original = site.handle
+
+    def handle(request):
+        response = original(request)
+        if request.method == "POST" and request.url.path == "/api/resource/Purchase Invoice":
+            body = response.json()
+            returned = dict(body["data"])
+            returned[field_name] = returned_value
+            site.documents[returned["name"]][field_name] = returned_value
+            return httpx.Response(response.status_code, json={"data": returned})
+        return response
+
+    site.handle = handle
+    erp = client(site, idempotency_store=store)
+    document = payload().to_erpnext_document()
+    key = f"create-response-{field_name}"
+
+    with pytest.raises(ErpRequestRefused, match=field_name):
+        erp.ensure_draft(
+            "Purchase Invoice", document, match_filters=[], idempotency_key=key
+        )
+
+    record = store.get(key)
+    assert record is not None and record.state is OperationState.UNCERTAIN
+    assert len(site.documents) == 1
+    create_posts = [
+        path for method, path in site.requests
+        if method == "POST" and path == "/api/resource/Purchase Invoice"
+    ]
+    assert len(create_posts) == 1
+
+    with pytest.raises(UncertainOperation):
+        erp.ensure_draft(
+            "Purchase Invoice", document, match_filters=[], idempotency_key=key
+        )
+    assert store.get(key).state is OperationState.UNCERTAIN
+    assert len(site.documents) == 1
+    create_posts = [
+        path for method, path in site.requests
+        if method == "POST" and path == "/api/resource/Purchase Invoice"
+    ]
+    assert len(create_posts) == 1
