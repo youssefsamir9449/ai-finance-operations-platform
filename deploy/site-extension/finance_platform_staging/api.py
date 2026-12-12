@@ -49,8 +49,10 @@ def _configured_names(key):
         configured = [part.strip() for part in configured.split(",") if part.strip()]
     if not isinstance(configured, (list, tuple, set, frozenset)):
         _refuse(f"{key} must be a Site-side list of usernames")
-    names = [str(value).strip() for value in configured]
-    if not names or any(not name for name in names) or len(set(names)) != len(names):
+    if not all(isinstance(value, str) and value.strip() for value in configured):
+        _refuse(f"{key} must contain only non-empty usernames")
+    names = [value.strip() for value in configured]
+    if not names or len(set(names)) != len(names):
         _refuse(f"{key} must contain a non-empty list of unique usernames")
     if set(names) & PROTECTED_USERS:
         _refuse(f"{key} contains a protected system identity")
@@ -94,8 +96,8 @@ def _integration_users(users):
     out = []
     supplied = []
     for entry in parsed:
-        if not isinstance(entry, dict):
-            _refuse("each integration user must be an object")
+        if not isinstance(entry, dict) or set(entry) != {"user", "roles", "companies"}:
+            _refuse("each integration user must contain exactly user, roles and companies")
         user = str(entry.get("user") or "").strip()
         if not user:
             _refuse("each integration user must name the user")
@@ -305,6 +307,8 @@ def user_state(users=None):
 def apply_permissions(users=None):
     _require_authority()
     entries = _integration_users(users)
+    if any(not entry["roles"] for entry in entries):
+        _refuse("every integration account must retain at least one assigned role")
     if any(not entry["companies"] for entry in entries):
         _refuse("every integration account must be assigned at least one Company")
 
@@ -367,9 +371,7 @@ def restore_state(state=None):
             _refuse(f"the snapshot for {target} lacks complete Company permission rows")
         permission_names = set()
         for row in permissions:
-            if not isinstance(row, dict) or any(
-                field not in row for field in PERMISSION_FIELDS
-            ):
+            if not isinstance(row, dict) or set(row) != set(PERMISSION_FIELDS):
                 _refuse(f"the snapshot for {target} contains an incomplete permission row")
             if row.get("user") != target or row.get("allow") != "Company":
                 _refuse(f"the snapshot for {target} contains a foreign permission row")
