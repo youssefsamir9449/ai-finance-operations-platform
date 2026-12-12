@@ -1,12 +1,14 @@
 """Hooks for the staging extension: no fixtures, no scheduler, nothing automatic.
 
-Everything this app does is an explicit whitelisted method the deployment kit calls. It installs no
-DocTypes, changes no schema and runs no scheduled job, so `bench uninstall-app` leaves the Site as it
-was apart from the role and permission rows the kit recorded and can restore.
+Frappe 15's get_versions() reads app_title and app_description directly from app hooks.
+The application version itself has one source in __init__.py.
 """
 
 from finance_platform_staging import __version__
 
 app_name = "finance_platform_staging"
 app_title = "Finance Platform Staging"
+app_description = (
+    "Controlled staging deployment operations for Finance Platform integration accounts."
+)
 app_version = __version__
