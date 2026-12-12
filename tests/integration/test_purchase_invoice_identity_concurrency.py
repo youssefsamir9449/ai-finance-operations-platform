@@ -648,6 +648,6 @@ def test_the_capability_answer_matches_the_installed_app(bench):
         answer = api.purchase_invoice_identity_capability()
         assert answer["ensure_contract"] == "finance-platform.purchase-invoice-ensure.v1"
         assert answer["uniqueness"] == "database primary key of the identity DocType"
-        assert answer["database"] in {"mariadb", "postgres"}
+        assert answer["database"] == "mariadb"
     finally:
         _destroy()
