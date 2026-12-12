@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import os
 import threading
+import time
 import uuid
 from typing import Any
 
@@ -211,6 +212,8 @@ def _run_worker(
         connected = True
         frappe.set_user(INTEGRATION_USER)
         state.update(_database_evidence(frappe))
+        # Bound lock waits so a failed contention test cannot strand a non-daemon worker forever.
+        frappe.db.sql("SET SESSION innodb_lock_wait_timeout = 35")
         expected = os.environ.get("FINPLAT_EXPECTED_DB", "").strip().lower()
         if expected and state["database_engine"] != expected:
             raise AssertionError(
@@ -291,19 +294,31 @@ def _run_together(bill_no: str, *, native: bool = False) -> tuple[list, list[dic
         ),
     ]
     try:
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join(timeout=65)
-        alive = [thread.name for thread in threads if thread.is_alive()]
-        if alive:
-            barrier.abort()
+        deadline = time.monotonic() + 65
+        started = []
+        try:
             for thread in threads:
+                thread.start()
+                started.append(thread)
+        except Exception:
+            barrier.abort()
+            raise
+
+        for thread in started:
+            thread.join(timeout=max(0, deadline - time.monotonic()))
+            if thread.is_alive():
+                barrier.abort()
+        alive = [thread.name for thread in started if thread.is_alive()]
+        if alive:
+            # Workers have bounded database lock waits. Drain them before failing so the test never
+            # leaves a live non-daemon thread or an open worker connection behind.
+            for thread in started:
                 if thread.is_alive():
-                    thread.join(timeout=10)
-            still_alive = [thread.name for thread in threads if thread.is_alive()]
+                    thread.join()
+            still_alive = [thread.name for thread in started if thread.is_alive()]
             raise AssertionError(
-                f"concurrency workers did not terminate after join timeout: {alive}; still alive: {still_alive}"
+                f"concurrency workers exceeded the 65-second deadline: {alive}; "
+                f"still alive after cleanup: {still_alive}"
             )
     finally:
         if barrier.n_waiting:
