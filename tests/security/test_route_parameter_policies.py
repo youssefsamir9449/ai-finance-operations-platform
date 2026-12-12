@@ -129,6 +129,7 @@ def test_the_customer_policy_covers_the_routes_only_it_has():
         "count",
         "submit",
         "precision",
+        "match",
         "probe",
     }
     # The routes the other boundaries do not have are not silently shared with them.
