@@ -99,6 +99,8 @@ class FakeSite:
         self.malformed_apply_response = malformed_apply_response
         self.malformed_restore_response = malformed_restore_response
         self.apply_called = False
+        self.restore_calls = 0
+        self.restore_mutations: list[tuple[str, str]] = []
         self.count_calls = 0
         self.calls: list[tuple[str, dict[str, Any]]] = []
 
@@ -320,16 +322,38 @@ class FakeSite:
             }
             return {"applied": response["applied"]} if self.malformed_apply_response else response
         if name == "restore_state":
-            for user, snapshot in json.loads(params.get("state") or "{}").items():
+            self.restore_calls += 1
+            desired = json.loads(params.get("state") or "{}")
+            expected_current = json.loads(params.get("expected_current") or "{}")
+            if not expected_current or set(expected_current) != set(desired):
+                raise SiteUnavailable("restore_state answered 409: rollback conflict; expected_current is incomplete")
+            actual = {
+                user: self._user_state(user)
+                for user in expected_current
+            }
+            if actual != expected_current:
+                raise SiteUnavailable(
+                    "restore_state answered 409: rollback conflict; current roles or Company permission rows drifted"
+                )
+            for user, snapshot in desired.items():
+                old_state = self._user_state(user)
                 permissions = [dict(row) for row in snapshot.get("company_permissions") or []]
-                self.state[user] = {
+                wanted = {
                     "roles": sorted(snapshot.get("roles") or []),
-                    "company_permissions": permissions,
-                    "companies": sorted({row["for_value"] for row in permissions}),
+                    "company_permissions": sorted(permissions, key=lambda row: row["name"]),
                 }
+                if old_state["roles"] != wanted["roles"]:
+                    self.restore_mutations.append((user, "roles"))
+                if old_state["company_permissions"] != wanted["company_permissions"]:
+                    self.restore_mutations.append((user, "company_permissions"))
+                if old_state != wanted:
+                    self.state[user] = {
+                        **wanted,
+                        "companies": sorted({row["for_value"] for row in permissions}),
+                    }
             restored = {
                 user: self._user_state(user)
-                for user in json.loads(params["state"])
+                for user in desired
             }
             return (
                 {"restored": list(restored)}
