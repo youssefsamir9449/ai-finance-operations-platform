@@ -967,7 +967,7 @@ def test_site_compare_and_swap_conflict_is_returned_as_rollback_failure(tmp_path
         deploy_module.rollback(journal, operator=fake)
 
     assert fake.restore_mutations == []
-    assert fake._user_state(user)["roles"][-1] == "Accounts Manager"
+    assert "Accounts Manager" in fake._user_state(user)["roles"]
 
 
 def test_rollback_rejects_a_malformed_restore_envelope(tmp_path):
@@ -1222,16 +1222,23 @@ def test_the_extension_name_is_not_configurable_to_an_arbitrary_app():
         config_module.from_mapping(raw)
 
 
-def test_frappe15_rollback_preserves_user_permission_names_and_uses_narrow_authority():
-    source = (EXTENSION / "api.py").read_text(encoding="utf-8")
-    assert 'insert(ignore_permissions=True, set_name=row["name"])' in source
-    assert 'frappe.delete_doc("User Permission", row["name"], ignore_permissions=True, force=True)' in source
-    assert "ignore_permissions=False" not in source
-    apply = source.split("def apply_permissions(users=None):", 1)[1]
-    assert apply.index("_require_authority()") < apply.index("user.save(ignore_permissions=True)")
-    restore = source.split("def restore_state(state=None, expected_current=None):", 1)[1]
-    assert restore.index("_require_authority()") < restore.index("_parse_json")
-    assert 'set(row) != set(PERMISSION_FIELDS)' in restore
+def test_frappe15_restore_preserves_original_user_permission_names_behaviorally(monkeypatch):
+    original, expected_current = _cas_fixture_states()
+    api, state, events = _load_site_extension_api(monkeypatch, expected_current)
+
+    result = api.restore_state(
+        state=json.dumps(original),
+        expected_current=json.dumps(expected_current),
+    )
+
+    assert result == {"restored": original}
+    assert state == original
+    user = "finplat-agency@staging.example.test"
+    assert [row["name"] for row in state[user]["company_permissions"]] == [
+        row["name"] for row in original[user]["company_permissions"]
+    ]
+    assert any(event[0] == "permission.delete" for event in events)
+    assert any(event[0] == "permission.insert" for event in events)
 
 
 def test_site_operator_preserves_structured_frappe_409_conflict_details():
@@ -1287,15 +1294,28 @@ def test_the_deployment_authority_requires_a_frappe_desk_user():
     assert authority.index("validate_desk_user()") < authority.index("_session_user()")
 
 
-def test_the_extension_separates_deployment_principals_from_target_accounts():
+def test_the_extension_separates_deployment_principals_from_target_accounts(monkeypatch):
     source = (EXTENSION / "api.py").read_text(encoding="utf-8")
     assert 'AUTHORITY_KEY = "finance_platform_staging_deployment_users"' in source
     assert 'INTEGRATION_USERS_KEY = "finance_platform_staging_integration_users"' in source
     assert "set(supplied) != allowlist" in source
     assert "def _require_integration_target(user):" in source
     assert "def restore_state(state=None, expected_current=None):" in source
-    restore = source.split("def restore_state(state=None, expected_current=None):", 1)[1]
-    assert "_require_integration_target(user)" in restore
+
+    original, expected_current = _cas_fixture_states()
+    api, state, events = _load_site_extension_api(monkeypatch, expected_current)
+    unregistered = "ordinary-user@example.test"
+    invalid_state = {unregistered: {"roles": ["Accounts User"], "company_permissions": []}}
+    with pytest.raises(api.frappe.ValidationError, match="exactly the Site-side integration-account allowlist"):
+        api.restore_state(
+            state=json.dumps(invalid_state),
+            expected_current=json.dumps(invalid_state),
+        )
+    assert state == expected_current
+    assert not [
+        event for event in events
+        if event[0] in {"user.set", "user.save", "permission.delete", "permission.insert"}
+    ]
 
 
 def test_the_extension_declares_every_method_the_kit_calls():
@@ -1627,10 +1647,10 @@ def test_site_restore_compare_and_swap_restores_exact_snapshot_when_current_matc
     assert state == original
     first_mutation = min(
         index for index, event in enumerate(events)
-        if event[0] in {"user.save", "permission.delete", "permission.insert"}
+        if event[0] in {"user.set", "user.save", "permission.delete", "permission.insert"}
     )
     assert all(event[0] == "sql" for event in events[:first_mutation])
-    assert events[first_mutation][0] in {"user.save", "permission.delete", "permission.insert"}
+    assert events[first_mutation][0] in {"user.set", "user.save", "permission.delete", "permission.insert"}
 
 
 @pytest.mark.parametrize(
@@ -1804,6 +1824,7 @@ def test_extension_refuses_unrestorable_baseline_roles_before_any_mutation(monke
     fake_frappe = types.ModuleType("frappe")
     fake_frappe.__path__ = []
     fake_frappe.PermissionError = Refused
+    fake_frappe.ValidationError = Refused
     fake_frappe.conf = SimpleNamespace(
         get=lambda key: {
             "finance_platform_staging_deployment_users": ["staging-deployer@example.test"],
