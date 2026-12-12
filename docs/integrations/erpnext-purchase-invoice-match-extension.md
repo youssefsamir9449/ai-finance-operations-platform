@@ -120,11 +120,19 @@ Then, in one transaction:
 | Reservation whose owner no longer carries the tuple | fail closed |
 | Concurrent insert won | roll back to the savepoint, read the winner, prove it, return `existing` |
 
-The concurrency case is the delicate one. A duplicate primary key raises
-`frappe.DuplicateEntryError`, and on PostgreSQL the transaction is unusable until it is rolled back
-to a savepoint. So the reservation insert runs inside its own savepoint, the failure rolls back to
-that savepoint, and only then is the winner read. The endpoint's own creation attempt runs inside a
-second savepoint, for the same reason.
+The concurrency case is the delicate one. A duplicate reservation primary key raises
+`frappe.DuplicateEntryError`. The insert runs inside a savepoint; after the collision the loser
+rolls back to that savepoint, then reads the reservation with `for_update=True` and validates
+its exact tuple. It then reads the named Purchase Invoice directly with `cache=False` and
+`for_update=True`, without an ordinary `db.exists()` prerequisite, and verifies the returned
+name, Company, supplier invoice number, Supplier and Draft `docstatus == 0`. The endpoint's
+creation attempt is protected by its own savepoint. A missing or inconsistent winner fails closed.
+
+These current reads are intended for MariaDB REPEATABLE READ with
+`innodb_snapshot_isolation=OFF`. If `innodb_snapshot_isolation=ON`, MariaDB can reject a
+locking read for a row outside the transaction's earlier read view with `ER_CHECKREAD`; the
+transaction is rolled back. Capability therefore reports the real setting and refuses readiness
+when it is ON. The app does not change global or session settings on behalf of the customer.
 
 `frappe.db.commit()` is never called in the endpoint or the hook: the reservation and the invoice
 share the request's transaction, and the framework commits it once.
@@ -250,18 +258,23 @@ DocType table, while a Patch Log record may survive. The endpoint is read-only; 
 backfill work.
 
 Supported Frappe/ERPNext versions are major v15 and v16, with MariaDB only: v15 requires MariaDB
-10.6.6+ and v16 requires MariaDB 11.8. PostgreSQL is deliberately rejected. Although Frappe contains
-a PostgreSQL adapter and a locking-read API, that does not make ERPNext v15/v16 PostgreSQL-supported.
-The current Frappe installation matrix lists MariaDB for v15/v16, and an ERPNext maintainer stated
-that PostgreSQL is unsupported on v16 and only available on `develop`. This release gate therefore
-covers MariaDB only. A future released ERPNext version with official PostgreSQL support must be added
-to the explicit compatibility matrix and independently tested before PostgreSQL is accepted.
+10.6.6+ and v16 requires MariaDB 11.8. PostgreSQL is deliberately rejected. Isolation is detected
+using `tx_isolation` before MariaDB 11.1 and `transaction_isolation` from 11.1 onward. The
+Capability contract v3 also reports the actual `innodb_snapshot_isolation` session value. On
+releases containing that variable, only `OFF` is supported; `ON` refuses readiness. MariaDB
+11.8 defaults it to ON, so that release requires an explicit database configuration change before
+the Site can be advertised as ready. Older releases that predate the variable report
+`not_available` only when the version is a known pre-introduction release. Unknown release lines
+or uninspectable values fail closed.
 
-The Platform rejects missing or malformed version, engine, isolation, schema, Patch Log, coverage and
-readiness fields. It does not accept a capability response that only names the expected DocType or
-uniqueness mechanism.
+The runtime hook readiness check uses the merged `frappe.get_hooks("doc_events", {})` registry
+available in Frappe v15 and v16, requires the exact Purchase Invoice `validate` dotted path once,
+and resolves it to the installed app's `identity.reserve_on_validate` function. A source file on
+disk is not runtime-registration evidence. The Platform rejects missing or malformed version,
+engine, isolation, snapshot setting, hook, schema, Patch Log, coverage and readiness fields. It
+does not accept a capability response that only names the expected DocType or uniqueness mechanism.
 
-Upstream compatibility references: [Frappe installation prerequisites](https://docs.frappe.io/framework/user/en/installation) and [ERPNext issue #56865](https://github.com/frappe/erpnext/issues/56865).
+Upstream compatibility references: [Frappe installation prerequisites](https://docs.frappe.io/framework/user/en/installation), [MariaDB system variables](https://mariadb.com/docs/server/server-management/variables-and-modes/server-system-variables), [MariaDB InnoDB system variables](https://mariadb.com/docs/server/server-usage/storage-engines/innodb/innodb-system-variables), and [ERPNext issue #56865](https://github.com/frappe/erpnext/issues/56865).
 
 ## Complete-match response contract v2
 
@@ -285,13 +298,17 @@ complete and does not fetch an unbounded set.
 
 ## What has not been proven
 
-That two independent database transactions cannot commit two Purchase Invoices with one identity.
-That needs a real bench, a real database, and concurrent connections:
-`tests/integration/test_purchase_invoice_identity_concurrency.py`, marked `live`, skipped unless a
-bench is configured. `.github/workflows/site-extension.yml` runs them on a self-hosted bench runner
-and **fails the job if they skip**, so a green run of that job is evidence and a green run of the
-hosted job is not.
+That two independent database transactions cannot commit two Purchase Invoices with one identity
+and that the loser returns the real winner. That needs a real Bench, a real supported MariaDB
+release, REPEATABLE READ, `innodb_snapshot_isolation=OFF` wherever the variable exists, and
+concurrent connections. The live workflow is manual-dispatch-only on the self-hosted
+`[self-hosted, frappe-bench]` runner. It requires exactly five unique evidence scenarios, validates
+the server/version/isolation/snapshot/hook/connection/run/commit metadata and persisted counts, and
+fails on skips or absent artifacts.
 
-Until that has run on the target Frappe version and database engine, the database guarantee is
-unproven. The implementation and deterministic test harness are not a substitute for the two-connection
-database evidence; gate C14 stays open.
+The harness still invokes the Site Python API directly and races it against native
+`Document.insert()`. It does not exercise the real Platform HTTP request to the Site endpoint,
+Frappe REST authentication, or actual Desk/REST creation routes. A real customer-Site installation
+and Backfill have also not been verified. No live Bench run was obtained in this review. The
+database guarantee, HTTP routing/authentication and customer-Site evidence remain outstanding;
+C13 and C14 stay open.
