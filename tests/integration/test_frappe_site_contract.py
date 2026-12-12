@@ -356,6 +356,79 @@ def _non_company_rows(site: HttpSiteOperator, users_json: str, expected_names: s
     return normalized
 
 
+def _record_confirmed_apply_state(
+    site: HttpSiteOperator,
+    users_json: str,
+    applied: object,
+    expected_users: set[str],
+    non_company_original: dict,
+    known_test_states: list[dict],
+) -> dict:
+    if (
+        not isinstance(applied, dict)
+        or set(applied) != {"applied", "state"}
+        or applied.get("applied") != [entry["user"] for entry in INTEGRATION_USERS]
+    ):
+        raise SiteUnavailable("apply_permissions returned an incomplete response")
+    try:
+        applied_state = deploy_module._validate_user_state_map(
+            applied["state"], expected_users, label="apply_permissions response state"
+        )
+        current = deploy_module._validate_user_state_map(
+            site.call(
+                extension_api_method(EXTENSION, "user_state"),
+                params={"users": users_json},
+            ),
+            expected_users,
+            label="independent post-apply user_state read-back",
+        )
+    except (TypeError, ValueError) as exc:
+        raise SiteUnavailable(f"post-apply state could not be verified: {exc}") from exc
+    if applied_state != current:
+        raise SiteUnavailable("apply response and independent user_state read-back disagree")
+    if _non_company_rows(site, users_json, expected_users) != non_company_original:
+        raise SiteUnavailable(
+            "non-Company User Permission records changed during apply; manual reconciliation is required"
+        )
+    known_test_states.extend([applied_state, current])
+    return current
+
+
+def _record_confirmed_restore_state(
+    site: HttpSiteOperator,
+    users_json: str,
+    restore_answer: object,
+    expected_target: dict,
+    expected_users: set[str],
+    non_company_original: dict,
+    known_test_states: list[dict],
+) -> dict:
+    if not isinstance(restore_answer, dict) or set(restore_answer) != {"restored"}:
+        raise SiteUnavailable("restore_state returned an incomplete response")
+    try:
+        endpoint_state = deploy_module._validate_user_state_map(
+            restore_answer["restored"], expected_users, label="restore_state response"
+        )
+        independent_state = deploy_module._validate_user_state_map(
+            site.call(
+                extension_api_method(EXTENSION, "user_state"),
+                params={"users": users_json},
+            ),
+            expected_users,
+            label="independent post-restore user_state read-back",
+        )
+    except (TypeError, ValueError) as exc:
+        raise SiteUnavailable(f"post-restore state could not be verified: {exc}") from exc
+    if endpoint_state != expected_target or independent_state != expected_target:
+        raise SiteUnavailable("restore response or independent read-back differs from its submitted target")
+    if _non_company_rows(site, users_json, expected_users) != non_company_original:
+        raise SiteUnavailable(
+            "non-Company User Permission records changed during restore; manual reconciliation is required"
+        )
+    known_test_states.extend([endpoint_state, independent_state])
+    return independent_state
+
+
 @needs_site
 def test_the_site_is_frappe_15_and_reports_the_installed_extension(site: HttpSiteOperator) -> None:
     facts = site.probe()
