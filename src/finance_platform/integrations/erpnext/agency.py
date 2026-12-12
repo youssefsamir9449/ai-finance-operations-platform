@@ -16,10 +16,11 @@ Three boundaries are enforced here rather than documented and hoped for:
   and the update goes through one Site-side method (`conditional_company_update`) that locks the
   document, checks its Company, refuses a reassignment and applies an allowlisted change. A Site that
   does not have that method refuses the update: the constraint is reported, not papered over.
-* **Completeness.** A list read is not evidence of a complete set. The pre-reads that decide whether a
-  record is adopted, and the reads that answer "which one", are completeness-required: count, walk in
-  a stable order, probe past the count, re-read the count, and refuse anything unprovable. Ordinary
-  pagination is a separate method (`list_page`) that claims nothing about the rest of the set.
+* **Completeness.** A list page is not evidence of a complete set. Every completeness-required
+  pre-read and operation-key reconciliation uses one named Site-side POST operation, which reads all
+  pages in one verified MariaDB Repeatable Read transaction or refuses. There is no client-side
+  count/page fallback. Ordinary pagination remains a separate method (`list_page`) that claims
+  nothing about the rest of the set.
 * **Authorization.** Every method authorizes its platform operation (`agency_erpnext.read_document`
   or `agency_erpnext.create_draft`) against an `AgencyAuthorizer` before it builds a request. The
   adapter is constructed with the agency's own Site, Company and internal actor, and binds that
@@ -1303,9 +1304,10 @@ class AgencyErpNext:
     ) -> list[dict[str, Any]]:
         """Every matching agency row, or a refusal. Never part of the set.
 
-        The walk is `finance_platform.integrations.erpnext.completeness.read_complete`: the count, the
-        pages, the probe past the count and the re-read of the count. The Company filter is added once,
-        by the transport, for the count and for every page alike.
+        `read_complete` delegates to one named Site-side POST endpoint. The Site validates the
+        request and reads all permission-aware pages inside one verified MariaDB Repeatable Read
+        transaction. The transport supplies its Company filter for Company-scoped DocTypes; it never
+        constructs a complete set from separate count and page requests.
         """
         self._authorize(AGENCY_READ_OPERATION)
         resolved = list(fields or ("name",))
