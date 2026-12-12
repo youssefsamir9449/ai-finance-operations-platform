@@ -581,6 +581,16 @@ def _lock_restore_targets(users, permission_names):
             )
         for table in ('"tabUser"', '"tabHas Role"', '"tabUser Permission"'):
             frappe.db.sql(f"LOCK TABLE {table} IN SHARE ROW EXCLUSIVE MODE")
+        locked_users = frappe.db.sql(
+            f'SELECT "name" FROM "tabUser" WHERE "name" IN ({placeholders}) FOR UPDATE',
+            tuple(users),
+            as_dict=True,
+        )
+        if {str(row.get("name") or "") for row in locked_users} != set(users):
+            raise RollbackConflictError(
+                "rollback conflict: one or more integration User records changed or disappeared; "
+                "no Site state was modified"
+            )
         return
 
     _refuse(
