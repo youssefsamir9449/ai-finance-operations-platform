@@ -609,10 +609,72 @@ def _permission_changes(
     return changes
 
 
+def _validate_user_state_map(
+    state: Any, expected_users: set[str], *, label: str
+) -> dict[str, dict[str, Any]]:
+    """Validate a complete roles + full Company permission read-back without inventing state."""
+    permission_fields = {
+        "name", "user", "allow", "for_value", "apply_to_all_doctypes",
+        "applicable_for", "is_default", "hide_descendants",
+    }
+    if not isinstance(state, Mapping) or set(state) != expected_users:
+        raise ValueError(f"{label} does not contain the exact integration-user set")
+
+    permission_names: set[str] = set()
+    normalized: dict[str, dict[str, Any]] = {}
+    for user in sorted(expected_users):
+        user_state = state[user]
+        if not isinstance(user_state, Mapping) or set(user_state) != {"roles", "company_permissions"}:
+            raise ValueError(f"{label} for {user} is missing roles or Company permission rows")
+        roles = user_state["roles"]
+        rows = user_state["company_permissions"]
+        if (
+            not isinstance(roles, list)
+            or not all(isinstance(role, str) and role for role in roles)
+            or len(roles) != len(set(roles))
+            or roles != sorted(roles)
+            or set(roles) - ASSIGNABLE_ROLES
+        ):
+            raise ValueError(f"{label} for {user} contains malformed or unrestorable roles")
+        if not isinstance(rows, list):
+            raise ValueError(f"{label} for {user} lacks a Company permission list")
+        copied_rows = []
+        for row in rows:
+            if not isinstance(row, Mapping) or set(row) != permission_fields:
+                raise ValueError(f"{label} for {user} contains an incomplete Company permission row")
+            if (
+                row.get("user") != user
+                or row.get("allow") != "Company"
+                or not isinstance(row.get("name"), str)
+                or not row.get("name")
+                or not isinstance(row.get("for_value"), str)
+                or not row.get("for_value")
+            ):
+                raise ValueError(f"{label} for {user} contains a foreign or unidentified permission row")
+            if row["name"] in permission_names:
+                raise ValueError(f"{label} contains duplicate User Permission identities")
+            permission_names.add(row["name"])
+            if any(
+                not (_flag_is(row.get(field), 0) or _flag_is(row.get(field), 1))
+                for field in ("apply_to_all_doctypes", "is_default", "hide_descendants")
+            ):
+                raise ValueError(f"{label} for {user} contains invalid permission behavior flags")
+            if row.get("applicable_for") not in (None, "") and not isinstance(row.get("applicable_for"), str):
+                raise ValueError(f"{label} for {user} contains invalid DocType applicability")
+            copied_rows.append(dict(row))
+        if [row["name"] for row in copied_rows] != sorted(row["name"] for row in copied_rows):
+            raise ValueError(f"{label} for {user} has non-canonical permission row order")
+        normalized[user] = {
+            "roles": list(roles),
+            "company_permissions": copied_rows,
+        }
+    return normalized
+
+
 def rollback(
     journal: Journal, *, operator: SiteOperator | None, dry_run: bool = False
 ) -> list[str]:
-    """Put the users back to the snapshot the journal captured, and verify it afterwards."""
+    """Restore only from a confirmed post-deployment state, using Site-side compare-and-swap."""
     _validate_journal(journal)
     if dry_run:
         return [f"{APPLY_PERMISSIONS} -> {RESTORE_STATE} (not sent)"]
@@ -633,38 +695,88 @@ def rollback(
             f"the Site reports {journal.extension} {installed or 'not at all'}, and the journal was "
             f"written against {journal.extension_version}",
         )
+
+    expected_users = set(journal.snapshot)
+    users = _snapshot_users(journal.snapshot)
+    latest = journal.entries[-1] if journal.entries else None
+    if latest is None or latest.step != APPLY_PERMISSIONS or latest.state != CONFIRMED:
+        # An attempted, failed or uncertain request has no trustworthy post-deployment baseline.
+        # Reconcile it without writing. Only an already-restored original state is safe to accept.
+        try:
+            current_answer = operator.call(
+                extension_api_method(journal.extension, "user_state"),
+                params={"users": json.dumps(users)},
+            )
+            current = _validate_user_state_map(
+                current_answer, expected_users, label="the current Site reconciliation read-back"
+            )
+        except ValueError as exc:
+            raise SiteUnavailable(
+                f"automatic rollback refused because the uncertain journal could not be reconciled: {exc}"
+            ) from exc
+        if current == journal.snapshot:
+            return [
+                f"{APPLY_PERMISSIONS} -> {RESTORE_STATE}: the original state is already present; "
+                "no mutation was sent"
+            ]
+        raise SiteUnavailable(
+            "automatic rollback refused: the journal has no confirmed post-deployment read-back "
+            "(latest state is "
+            f"{latest.state if latest else 'missing'}); the Site differs from the original snapshot. "
+            "Inspect and reconcile the Site manually; no restore request was sent."
+        )
+
+    expected_current = _validate_user_state_map(
+        latest.readback,
+        expected_users,
+        label="the confirmed post-deployment journal read-back",
+    )
     restore_answer = operator.call(
         extension_api_method(journal.extension, "restore_state"),
-        params={"state": json.dumps(dict(journal.snapshot))},
+        params={
+            "state": json.dumps(dict(journal.snapshot), sort_keys=True),
+            "expected_current": json.dumps(expected_current, sort_keys=True),
+        },
     )
     restored = operator.call(
         extension_api_method(journal.extension, "user_state"),
-        params={"users": json.dumps(_snapshot_users(journal.snapshot))},
+        params={"users": json.dumps(users)},
     )
-    expected_users = set(journal.snapshot)
+    try:
+        independent_readback = _validate_user_state_map(
+            restored, expected_users, label="the independent rollback read-back"
+        )
+    except ValueError as exc:
+        raise SiteUnavailable(f"the Site returned malformed state after rollback: {exc}") from exc
+
     if (
-        not isinstance(restored, Mapping)
-        or set(restored) != expected_users
-        or not isinstance(restore_answer, Mapping)
+        not isinstance(restore_answer, Mapping)
         or set(restore_answer) != {"restored"}
         or not isinstance(restore_answer.get("restored"), Mapping)
         or set(restore_answer["restored"]) != expected_users
     ):
         raise SiteUnavailable("the Site returned an incomplete or malformed rollback response")
-    if restore_answer["restored"] != restored:
+    try:
+        endpoint_readback = _validate_user_state_map(
+            restore_answer["restored"],
+            expected_users,
+            label="the restore endpoint response",
+        )
+    except ValueError as exc:
+        raise SiteUnavailable(f"the restore endpoint returned malformed state: {exc}") from exc
+    if endpoint_readback != independent_readback:
         raise SiteUnavailable("the restore response contradicts the independent user_state read-back")
     mismatched = [
         user
         for user, state in journal.snapshot.items()
-        if dict(restored[user]) != dict(state)
+        if independent_readback[user] != dict(state)
     ]
     if mismatched:
         raise SiteUnavailable(
-            "the rollback was sent but the Site does not show the captured state for "
+            "the Site accepted the restore request but does not show the captured original state for "
             + ", ".join(sorted(mismatched))
         )
     return [f"{APPLY_PERMISSIONS} -> {RESTORE_STATE}: restored {len(journal.snapshot)} user(s)"]
-
 
 def _snapshot_users(snapshot: Mapping[str, Any]) -> list[dict[str, Any]]:
     return [
@@ -737,6 +849,12 @@ def _validate_journal(journal: Journal) -> None:
             raise ValueError(f"the journal names a step this kit cannot undo: {entry.step!r}")
         if entry.state not in ENTRY_STATES:
             raise ValueError(f"the journal entry {entry.step!r} is in an unknown state")
+        if entry.state == CONFIRMED:
+            _validate_user_state_map(
+                entry.readback,
+                set(journal.snapshot),
+                label=f"confirmed journal read-back for {entry.step}",
+            )
 
 
 def load_journal(path: str | Path) -> Journal:
