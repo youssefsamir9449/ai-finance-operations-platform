@@ -15,6 +15,8 @@ from __future__ import annotations
 import asyncio
 from typing import Callable
 
+from finance_platform.domain.finance_processes.ap_invoice import ExtractedDocument
+
 from temporalio.client import Client
 from temporalio.contrib.pydantic import pydantic_data_converter
 from temporalio.worker import Worker
@@ -47,7 +49,7 @@ from finance_platform.security.gateway import IntegrationGateway
 from finance_platform.storage import ObjectStore
 from finance_platform.storage.sql_approvals import SqlApprovalStore
 from finance_platform.storage.sql_idempotency import SqlIdempotencyStore
-from finance_platform.temporal.activities.ap_invoice import APInvoiceActivities
+from finance_platform.temporal.activities.ap_invoice import APInvoiceActivities, Extractor
 from finance_platform.temporal.workflows.ap_invoice import SupplierInvoiceWorkflow
 
 log = get_logger("finance_platform.worker")
@@ -108,7 +110,7 @@ def build_activities(
     *,
     registry: InMemoryClientRegistry | None = None,
     store: ObjectStore | None = None,
-    extractor: object | None = None,
+    extractor: Extractor | None = None,
     idempotency: IdempotencyStore | None = None,
     gateway: IntegrationGateway | None = None,
     service_account: ActorContext | None = None,
@@ -255,11 +257,13 @@ def build_approval_service(settings: Settings | None = None) -> ApprovalService:
     return ApprovalService(store=approval_store(settings))
 
 
-def _unconfigured_extractor() -> Callable[..., object]:
-    def convert(*args: object, **kwargs: object) -> object:
+class _UnconfiguredExtractor:
+    def convert(self, data: bytes, *, filename: str) -> ExtractedDocument:
         raise ConfigurationError("the Docling conversion service is not configured")
 
-    return convert
+
+def _unconfigured_extractor() -> Extractor:
+    return _UnconfiguredExtractor()
 
 
 async def main() -> None:
