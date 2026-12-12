@@ -183,7 +183,8 @@ if [[ -e "$SITE_CONFIG" ]]; then
     configure_crm_settings
     printf 'CRM settings applied to the existing Agency Site by explicit request.\n'
   else
-    printf 'Apps are present. To apply the approved CRM settings after completing ERPNext setup, set AGENCY_APPLY_CRM_SETTINGS=1 and AGENCY_ERPNext_COMPANY.\n'
+    printf 'Apps are present, but CRM settings are not yet confirmed. Set AGENCY_APPLY_CRM_SETTINGS=1 and AGENCY_ERPNext_COMPANY after completing ERPNext setup.\n' >&2
+    exit 3
   fi
   exit 0
 fi
