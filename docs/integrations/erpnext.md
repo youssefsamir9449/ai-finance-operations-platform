@@ -235,11 +235,15 @@ recorded document. A key whose recorded document belongs to another supplier inv
 remains recorded as succeeded, but the wrong document is not returned and the key is never reset.
 
 The create response receives the same identity validation, as well as the existing DocType/name,
-Company and exact Draft checks, before a successful `DraftResult` is returned. Since the remote POST
-may already have succeeded when the returned document fails validation, the idempotency writer
-records that outcome as `uncertain`, not as safely retryable. Reconciliation may later establish the
-same exact business identity; it cannot turn a mismatch or no-match into permission for a second
-create attempt.
+Company and exact Draft checks, before a successful `DraftResult` is returned. The request boundary
+performs its response-envelope, Company and Draft validation only after the HTTP client has returned
+a successful POST response. If any of those checks fails, the boundary raises a retryable ambiguous
+write error, so the idempotency writer records `uncertain`, not `failed`. A missing/non-JSON envelope,
+missing or foreign Company, missing/malformed `docstatus`, or any non-Draft status therefore cannot be
+reported as a confirmed no-write. The pre-send route, policy, Company-binding and authorization checks
+remain permanent refusals and do not enter this ambiguous-response branch. Reconciliation may later
+adopt the exact persisted invoice after the complete-match contract and a fresh authorized read prove
+its identity; it cannot trigger a blind second create POST.
 
 Multiple matches or any non-Draft/invalid row refuse. Previously uncertain idempotency records are
 not converted into new create attempts. This closes the permission-filtered-visibility gap and the
