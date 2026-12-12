@@ -66,6 +66,12 @@ class FakeSite:
         voucher_exists: bool = True,
         count_values: list[int] | None = None,
         gl_read_limit: int | None = None,
+        ignore_role_update: bool = False,
+        extra_role_remains: bool = False,
+        missing_role_remains: bool = False,
+        ignore_company_update: bool = False,
+        partial_user_update: bool = False,
+        readback_fails: bool = False,
     ) -> None:
         self.installed = installed
         self.frappe_version = frappe_version
@@ -82,6 +88,13 @@ class FakeSite:
         self.voucher_exists = voucher_exists
         self.count_values = list(count_values or [])
         self.gl_read_limit = gl_read_limit
+        self.ignore_role_update = ignore_role_update
+        self.extra_role_remains = extra_role_remains
+        self.missing_role_remains = missing_role_remains
+        self.ignore_company_update = ignore_company_update
+        self.partial_user_update = partial_user_update
+        self.readback_fails = readback_fails
+        self.apply_called = False
         self.count_calls = 0
         self.calls: list[tuple[str, dict[str, Any]]] = []
 
@@ -169,6 +182,8 @@ class FakeSite:
         self.calls.append((method, dict(params or {})))
         name = method.rsplit(".", 1)[-1]
         params = dict(params or {})
+        if self.readback_fails and self.apply_called and name == "user_state":
+            raise SiteUnavailable("read-back transport failed after mutation")
         if method == "finance_platform.api.get_company_gl_precision":
             if self.precision_answer is not None:
                 return self.precision_answer(params)
@@ -236,12 +251,24 @@ class FakeSite:
                 "per_user": per_user,
             }
         if name == "apply_permissions":
-            for entry in json.loads(params.get("users") or "[]"):
-                self.state[entry["user"]] = {
-                    "roles": sorted(entry["roles"]),
-                    "companies": sorted(entry["companies"]),
-                }
-            return {"applied": [entry["user"] for entry in json.loads(params["users"])]}
+            entries = json.loads(params.get("users") or "[]")
+            for index, entry in enumerate(entries):
+                if self.partial_user_update and index == len(entries) - 1:
+                    continue
+                current = self._user(entry["user"])
+                roles = sorted(current.get("roles") or []) if self.ignore_role_update else sorted(entry["roles"])
+                if self.extra_role_remains:
+                    roles = sorted(set(roles) | {"Stock User"})
+                if self.missing_role_remains and roles:
+                    roles = roles[:-1]
+                companies = (
+                    sorted(current.get("companies") or [])
+                    if self.ignore_company_update
+                    else sorted(entry["companies"])
+                )
+                self.state[entry["user"]] = {"roles": roles, "companies": companies}
+            self.apply_called = True
+            return {"applied": [entry["user"] for entry in entries]}
         if name == "restore_state":
             for user, snapshot in json.loads(params.get("state") or "{}").items():
                 permissions = [dict(row) for row in snapshot.get("company_permissions") or []]
@@ -555,12 +582,33 @@ def test_a_step_is_journalled_before_it_is_sent_and_confirmed_after(tmp_path):
     ]
 
 
-def test_a_step_the_site_does_not_show_is_failed_not_confirmed(tmp_path):
-    fake = FakeSite(state={}, verify_mismatch=True)
+@pytest.mark.parametrize(
+    "mismatch",
+    [
+        {"ignore_role_update": True},
+        {"extra_role_remains": True},
+        {"missing_role_remains": True},
+        {"ignore_company_update": True},
+        {"partial_user_update": True},
+        {"verify_mismatch": True},
+    ],
+)
+def test_deploy_never_confirms_silent_or_partial_permission_convergence(tmp_path, mismatch):
+    fake = FakeSite(state={}, **mismatch)
+    journal_path = tmp_path / "journal.json"
     with pytest.raises(SiteUnavailable):
-        deploy_module.deploy(config(), operator=fake, journal_path=tmp_path / "journal.json")
-    written = json.loads((tmp_path / "journal.json").read_text())
+        deploy_module.deploy(config(), operator=fake, journal_path=journal_path)
+    written = json.loads(journal_path.read_text())
     assert written["entries"][0]["state"] == deploy_module.FAILED
+
+
+def test_deploy_keeps_readback_failure_uncertain_after_remote_mutation(tmp_path):
+    fake = FakeSite(state={}, readback_fails=True)
+    journal_path = tmp_path / "journal.json"
+    with pytest.raises(SiteUnavailable):
+        deploy_module.deploy(config(), operator=fake, journal_path=journal_path)
+    written = json.loads(journal_path.read_text())
+    assert written["entries"][0]["state"] == deploy_module.UNCERTAIN
 
 
 def test_an_ambiguous_failure_is_recorded_as_uncertain(tmp_path):
@@ -835,10 +883,11 @@ def test_c11_does_not_compare_gl_to_untrusted_local_content(tmp_path):
     assert "authoritative durable ApprovalStore" in result.reason
 
 
-def test_c11_is_blocked_when_the_voucher_is_not_posted(tmp_path):
-    result = verify_module.verify("C11", posting_config(tmp_path), operator=gl_site(docstatus=0))
-    assert result.status == verify_module.OPEN
-    assert "posted" in result.reason
+def test_c11_is_blocked_before_reading_a_voucher_without_durable_approval(tmp_path):
+    fake = gl_site(docstatus=0)
+    result = verify_module.verify("C11", posting_config(tmp_path), operator=fake)
+    assert result.status == verify_module.BLOCKED
+    assert not fake.calls
 
 
 def test_configuration_refuses_a_filesystem_snapshot_as_approval_evidence(tmp_path):
@@ -917,6 +966,76 @@ def test_c12_is_open_when_a_row_exists_past_the_reported_count(tmp_path):
 def test_c12_is_blocked_when_no_posting_is_configured():
     result = verify_module.verify("C12", config(), operator=gl_site())
     assert result.status == verify_module.BLOCKED
+
+
+def test_c12_rejects_an_empty_gl_entry_set(tmp_path):
+    result = verify_module.verify("C12", posting_config(tmp_path), operator=gl_site(gl_rows=[]))
+    assert result.status == verify_module.BLOCKED
+    assert "zero GL Entry rows" in result.reason
+
+
+def test_c12_blocks_when_voucher_is_missing(tmp_path):
+    result = verify_module.verify(
+        "C12", posting_config(tmp_path), operator=gl_site(voucher_exists=False)
+    )
+    assert result.status == verify_module.BLOCKED
+    assert "not available" in result.reason
+
+
+@pytest.mark.parametrize("docstatus", [0, 2])
+def test_c12_does_not_accept_draft_or_cancelled_vouchers(tmp_path, docstatus):
+    result = verify_module.verify(
+        "C12", posting_config(tmp_path), operator=gl_site(docstatus=docstatus)
+    )
+    assert result.status == verify_module.BLOCKED
+    check = next(check for check in result.checks if check.name == "voucher:identity_and_submitted")
+    assert not check.ok
+
+
+def test_c12_rejects_a_voucher_attributed_to_another_company(tmp_path):
+    result = verify_module.verify(
+        "C12",
+        posting_config(tmp_path),
+        operator=gl_site(voucher_company="Other Company"),
+    )
+    assert result.status == verify_module.BLOCKED
+    check = next(check for check in result.checks if check.name == "voucher:identity_and_submitted")
+    assert not check.ok
+
+
+def test_c12_rejects_the_wrong_voucher_type(tmp_path):
+    raw = raw_config()
+    raw["posting"] = {
+        "company": "Acme Trading LLC",
+        "currency": "USD",
+        "voucher_type": "Sales Invoice",
+        "voucher_no": "PI-0001",
+    }
+    result = verify_module.verify(
+        "C12", config_module.from_mapping(raw), operator=gl_site()
+    )
+    assert result.status == verify_module.BLOCKED
+    assert "not available" in result.reason
+
+
+def test_c12_blocks_when_pagination_omits_reported_rows(tmp_path):
+    result = verify_module.verify(
+        "C12", posting_config(tmp_path), operator=gl_site(count_offset=1)
+    )
+    assert result.status == verify_module.BLOCKED
+
+
+def test_c12_detects_a_count_change_during_pagination(tmp_path):
+    from tests.unit.test_gl import correct_entries
+
+    result = verify_module.verify(
+        "C12",
+        posting_config(tmp_path),
+        operator=gl_site(gl_rows=correct_entries(), count_values=[2, 1]),
+    )
+    assert result.status == verify_module.BLOCKED
+    stable = next(check for check in result.checks if check.name == "count:stable")
+    assert not stable.ok
 
 
 def test_a_gate_never_closes_on_a_fixture_the_kit_cannot_verify():
