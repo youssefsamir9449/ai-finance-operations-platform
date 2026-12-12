@@ -77,6 +77,11 @@ def _require_transactional_storage(doctype):
     asked for rather than assumed. Anything the check cannot establish - an unknown engine, a database
     that does not answer the question - is a refusal.
     """
+    if getattr(frappe.db, "db_type", None) != "mariadb":
+        frappe.throw(
+            "a conditional update requires MariaDB; the database engine is not verified",
+            frappe.ValidationError,
+        )
     table = f"tab{doctype}"
     try:
         rows = frappe.db.sql(
@@ -119,42 +124,41 @@ def conditional_update(doctype=None, name=None, values=None, company=None):
     if unknown:
         _refuse(f"a conditional update does not change {unknown}")
 
-    # The caller's own permission, checked before anything is locked. A user who may not write this
-    # DocType learns that here, not after the transaction has begun.
-    if not frappe.has_permission(doctype, "write", doc=name):
-        _refuse(f"this user may not write {doctype} {name}")
-
     _require_transactional_storage(doctype)
 
-    # The lock, and the Company it protects, from the same statement inside the request's transaction.
-    locked = frappe.db.sql(
-        f"select name, company from `tab{doctype}` where name = %s for update",
-        (name,),
-        as_dict=True,
-    )
-    if not locked:
-        frappe.throw(f"{doctype} {name} does not exist", frappe.DoesNotExistError)
-    held = str((locked[0] or {}).get("company") or "")
+    # Frappe 15's get_doc(..., for_update=True) passes FOR UPDATE through load_from_db(),
+    # including child-table reads. The object used for permission checks and save is therefore loaded
+    # only after the locking read has acquired the row lock.
+    document = frappe.get_doc(doctype, name, for_update=True)
+    held = str(getattr(document, "company", "") or "")
     if not held or held != company:
         _refuse(f"{doctype} {name} is not in Company {company}")
 
-    document = frappe.get_doc(doctype, name)
-    # Read again from the document rather than trusting the row: the two must agree, and a document
-    # whose Company is empty or different is refused before a single field is written.
-    if str(getattr(document, "company", "") or "") != company:
-        _refuse(f"{doctype} {name} is not in Company {company}")
+    # Check document-level permission against the very same locked Document instance. Do not pass a
+    # name here: that makes Frappe load another document and reopens the stale-read window.
+    if not frappe.has_permission(doctype, "write", doc=document):
+        _refuse(f"this user may not write {doctype} {name}")
 
     for field, value in values.items():
         if not document.meta.has_field(field):
             _refuse(f"{doctype} has no field {field!r}")
         setattr(document, field, value)
 
+    # Save normally. Frappe rechecks write permission; ignore_permissions is never enabled.
     document.flags.ignore_permissions = False
     document.save()
 
-    # The document is read back inside the same transaction, so the answer describes what was written.
-    after = str(getattr(frappe.get_doc(doctype, name), "company", "") or "")
-    if after != company:
+    # A locking read is a current read under InnoDB REPEATABLE READ, unlike a normal reload. It
+    # verifies the Company after controller hooks/save logic while the original lock is still held.
+    after_rows = frappe.db.sql(
+        f"select company from `tab{doctype}` where name = %s for update",
+        (name,),
+        as_dict=True,
+    )
+    if not after_rows:
+        _refuse(f"{doctype} {name} disappeared during the conditional update")
+    after = str((after_rows[0] or {}).get("company") or "")
+    if after != company or str(getattr(document, "company", "") or "") != company:
         _refuse(f"{doctype} {name} is no longer in Company {company} after the update")
 
     return {
