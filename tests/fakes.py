@@ -456,6 +456,9 @@ class FakeErpNextSite:
             "schema_verified": True,
             "backfill_patch": "finance_platform_erpnext.patches.v1_0.backfill_purchase_invoice_identities",
             "backfill_completed": True,
+            "backfill_coverage_verified": True,
+            "backfill_invoice_count": 0,
+            "backfill_reservation_count": 0,
             "ready": True,
             "authorized_as": "finplat-integration@example.test",
         }
