@@ -210,17 +210,19 @@ class FakeErpNextSite:
                         "company": stored.get("company", self.company),
                         "docstatus": stored.get("docstatus"),
                     })
-            complete = True
-            if self.match_lookup_page_cap is not None and len(matches) > self.match_lookup_page_cap:
-                matches = matches[: self.match_lookup_page_cap]
-                complete = False
+            exact_count = len(matches)
+            row_limit = self.match_lookup_page_cap if self.match_lookup_page_cap is not None else 2
+            matches = matches[:row_limit]
+            overflow = exact_count > 2
+            complete = not overflow and exact_count == len(matches)
             message = {
-                "contract": "finance-platform.purchase-invoice-match.v1",
+                "contract": "finance-platform.purchase-invoice-match.v2",
                 "authorized": True,
                 "company": params.get("company"),
                 "identity": {"bill_no": params.get("bill_no"), "supplier": params.get("supplier")},
                 "complete": complete,
-                "match_count": len(matches) if complete else len(matches) + 1,
+                "overflow": overflow,
+                "match_count": exact_count,
                 "matches": matches,
             }
             return httpx.Response(200, json={"message": message})
@@ -432,12 +434,27 @@ class FakeErpNextSite:
 
     def _capability_message(self) -> dict[str, Any]:
         return {
-            "contract": "finance-platform.purchase-invoice-identity-capability.v1",
-            "match_contract": "finance-platform.purchase-invoice-match.v1",
+            "contract": "finance-platform.purchase-invoice-identity-capability.v2",
+            "match_contract": "finance-platform.purchase-invoice-match.v2",
             "ensure_contract": "finance-platform.purchase-invoice-ensure.v1",
             "identity_doctype": "Finance Platform Purchase Invoice Identity",
             "uniqueness": "database primary key of the identity DocType",
             "database": "mariadb",
+            "database_version": "10.11.8-MariaDB",
+            "transaction_isolation": "REPEATABLE-READ",
+            "frappe_version": "15.130.1",
+            "doctype_installed": True,
+            "schema_columns": [
+                "name", "reservation_key", "identity_tuple", "company",
+                "bill_no", "supplier", "purchase_invoice",
+            ],
+            "identity_primary_key": ["name"],
+            "identity_autoname": "field:reservation_key",
+            "identity_unique_field": "reservation_key",
+            "schema_verified": True,
+            "backfill_patch": "finance_platform_erpnext.patches.v1_0.backfill_purchase_invoice_identities",
+            "backfill_completed": True,
+            "ready": True,
             "authorized_as": "finplat-integration@example.test",
         }
 
