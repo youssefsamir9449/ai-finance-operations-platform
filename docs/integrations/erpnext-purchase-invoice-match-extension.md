@@ -249,15 +249,19 @@ current coverage. That second check matters because Frappe v15/v16 app uninstall
 DocType table, while a Patch Log record may survive. The endpoint is read-only; it never performs
 backfill work.
 
-Supported Frappe versions are major v15 and v16. The code checks MariaDB v15 at 10.6.6+ and v16 at
-11.8+; it recognizes PostgreSQL 9+ only at `READ COMMITTED`. PostgreSQL's repeatable-read snapshot
-cannot be treated as a MariaDB `FOR UPDATE` current read after a concurrent insert. A matching version
-string is a runtime eligibility check, not evidence that a specific ERPNext/Frappe combination is
-certified; the database-backed gate is still required.
+Supported Frappe/ERPNext versions are major v15 and v16, with MariaDB only: v15 requires MariaDB
+10.6.6+ and v16 requires MariaDB 11.8. PostgreSQL is deliberately rejected. Although Frappe contains
+a PostgreSQL adapter and a locking-read API, that does not make ERPNext v15/v16 PostgreSQL-supported.
+The current Frappe installation matrix lists MariaDB for v15/v16, and an ERPNext maintainer stated
+that PostgreSQL is unsupported on v16 and only available on `develop`. This release gate therefore
+covers MariaDB only. A future released ERPNext version with official PostgreSQL support must be added
+to the explicit compatibility matrix and independently tested before PostgreSQL is accepted.
 
 The Platform rejects missing or malformed version, engine, isolation, schema, Patch Log, coverage and
 readiness fields. It does not accept a capability response that only names the expected DocType or
 uniqueness mechanism.
+
+Upstream compatibility references: [Frappe installation prerequisites](https://docs.frappe.io/framework/user/en/installation) and [ERPNext issue #56865](https://github.com/frappe/erpnext/issues/56865).
 
 ## Complete-match response contract v2
 
