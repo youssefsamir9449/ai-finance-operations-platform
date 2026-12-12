@@ -225,10 +225,10 @@ def _converge_company_permissions(entry):
                 or int(keeper.get("is_default") or 0) != 0
                 or int(keeper.get("hide_descendants") or 0) != 1
             ):
-                doc.save(ignore_permissions=False)
+                doc.save(ignore_permissions=True)
             for duplicate in existing[1:]:
                 frappe.delete_doc(
-                    "User Permission", duplicate["name"], ignore_permissions=False, force=True
+                    "User Permission", duplicate["name"], ignore_permissions=True, force=True
                 )
         else:
             frappe.get_doc(
@@ -242,7 +242,7 @@ def _converge_company_permissions(entry):
                     "is_default": 0,
                     "hide_descendants": 1,
                 }
-            ).insert(ignore_permissions=False)
+            ).insert(ignore_permissions=True)
 
     for unexpected_rows in grouped.values():
         for row in unexpected_rows:
@@ -328,7 +328,7 @@ def apply_permissions(users=None):
         user, current = baselines[entry["user"]]
         if current != roles:
             user.set("roles", [{"role": role} for role in roles])
-            user.save(ignore_permissions=False)
+            user.save(ignore_permissions=True)
         _converge_company_permissions(entry)
         applied.append(entry["user"])
     state = {
@@ -394,16 +394,16 @@ def restore_state(state=None):
         wanted_roles = sorted(snapshot["roles"])
         if sorted(str(row.role) for row in document.roles) != wanted_roles:
             document.set("roles", [{"role": role} for role in wanted_roles])
-            document.save(ignore_permissions=False)
+            document.save(ignore_permissions=True)
 
         current = _company_rows(user)
         for row in current:
-            frappe.delete_doc("User Permission", row["name"], ignore_permissions=False, force=True)
+            frappe.delete_doc("User Permission", row["name"], ignore_permissions=True, force=True)
 
         for row in snapshot["company_permissions"]:
             values = {field: row[field] for field in PERMISSION_FIELDS}
             values["doctype"] = "User Permission"
-            frappe.get_doc(values).insert(ignore_permissions=False)
+            frappe.get_doc(values).insert(ignore_permissions=True, set_name=row["name"])
 
         restored[user] = _user_state(user)
     return {"restored": restored}
