@@ -857,19 +857,27 @@ def _declared_methods() -> set[str]:
 
 
 def test_the_extension_api_parameters_match_the_declared_contract():
+    from finance_platform.staging.config import EXTENSION_API_CONTRACT, extension_api_method
+
     tree = ast.parse((EXTENSION / "api.py").read_text(encoding="utf-8"))
     signatures = {
         node.name: [argument.arg for argument in node.args.args]
         for node in tree.body
         if isinstance(node, ast.FunctionDef)
     }
-    assert signatures["version"] == []
-    assert signatures["user_roles"] == ["user"]
-    assert signatures["company_permissions"] == ["users"]
-    assert signatures["isolation"] == ["users"]
-    assert signatures["user_state"] == ["users"]
-    assert signatures["apply_permissions"] == ["users"]
-    assert signatures["restore_state"] == ["state"]
+    for method_name, contract in EXTENSION_API_CONTRACT.items():
+        assert signatures[method_name] == list(contract.arguments)
+        assert extension_api_method("finance_platform_staging", method_name) == (
+            f"finance_platform_staging.api.{method_name}"
+        )
+    assert {
+        name for name, contract in EXTENSION_API_CONTRACT.items() if contract.mutating
+    } == {"apply_permissions", "restore_state"}
+    assert EXTENSION_API_CONTRACT["version"].authorization == "authenticated non-Guest user"
+    assert all(
+        contract.response and contract.authorization
+        for contract in EXTENSION_API_CONTRACT.values()
+    )
 
 
 def test_the_extension_separates_deployment_principals_from_target_accounts():
