@@ -21,10 +21,10 @@ import argparse
 import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
 from typing import Sequence
 
 from finance_platform.domain.approvals import (
+    ApprovalState,
     ApprovalStatus,
     ApprovalStore,
     ConcurrentModification,
@@ -59,7 +59,7 @@ class ContentionResult:
         return not self.problems
 
 
-def run(store: ApprovalStore, state, *, attempts: int = 8) -> ContentionResult:  # type: ignore[no-untyped-def]
+def run(store: ApprovalStore, state: ApprovalState, *, attempts: int = 8) -> ContentionResult:
     """Claim one approved approval from `attempts` threads at once, and report what happened."""
     if attempts < 2:
         raise ValueError("a contention check needs at least two attempts")
@@ -149,7 +149,9 @@ def _worker_failure(failures: list[BaseException]) -> BaseException:
     return first
 
 
-def _persisted_problems(*, final, winners: tuple[str, ...]) -> tuple[str, ...]:  # type: ignore[no-untyped-def]
+def _persisted_problems(
+    *, final: ApprovalState | None, winners: tuple[str, ...]
+) -> tuple[str, ...]:
     """Every reason the persisted approval does not prove the winner that was reported."""
     if len(winners) != 1:
         return ()
