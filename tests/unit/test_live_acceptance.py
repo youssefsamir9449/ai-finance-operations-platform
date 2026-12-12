@@ -8,7 +8,7 @@ import pytest
 
 from finance_platform.staging.acceptance import (
     AcceptanceError, CORE_READ_ONLY, MUTATION, MUTATING_TESTS, build_mutating_user_targets,
-    OutcomeCollector, build_read_only_test_plan, sanitize, validate_environment,
+    build_read_only_test_plan, parse_pytest_result, sanitize, validate_environment,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -86,27 +86,20 @@ def test_configured_optional_read_only_evidence_is_selected() -> None:
     assert "test_submitted_voucher_and_nonempty_gl_set_are_complete_and_company_attributed" in selected
 
 
-def test_pytest_result_collector_keeps_exact_skip_and_failure_reasons() -> None:
-    from types import SimpleNamespace
+def test_pytest_result_parser_distinguishes_pass_skip_and_failure() -> None:
+    passed = parse_pytest_result("read_check", 0, ". 1 passed in 0.01s")
+    skipped = parse_pytest_result(
+        "missing_rows", 0,
+        "s\nSKIPPED [1] tests/integration/test_frappe_site_contract.py:99: no non-Company rows",
+    )
+    failed = parse_pytest_result(
+        "bad_runtime", 1, "FAILED tests/integration/test_frappe_site_contract.py::bad_runtime"
+    )
+    assert [(passed.status, skipped.status, failed.status)] == [("PASS", "SKIP", "FAIL")]
+    assert skipped.reason == "no non-Company rows"
+    assert failed.reason == "pytest exited with status 1"
 
-    collector = OutcomeCollector()
-    collector.pytest_runtest_logreport(SimpleNamespace(
-        nodeid="tests/integration/test_frappe_site_contract.py::read_check",
-        when="call", passed=True, skipped=False, failed=False, longrepr=None,
-    ))
-    collector.pytest_runtest_logreport(SimpleNamespace(
-        nodeid="tests/integration/test_frappe_site_contract.py::missing_rows",
-        when="setup", passed=False, skipped=True, failed=False,
-        longrepr=("tests/integration/test_frappe_site_contract.py", 99, "Skipped: no non-Company rows"),
-    ))
-    collector.pytest_runtest_logreport(SimpleNamespace(
-        nodeid="tests/integration/test_frappe_site_contract.py::bad_runtime",
-        when="call", passed=False, skipped=False, failed=True, longrepr="wrong session isolation",
-    ))
-    assert [(item.name, item.status) for item in collector.outcomes.values()] == [
-        ("read_check", "PASS"), ("missing_rows", "SKIP"), ("bad_runtime", "FAIL")
-    ]
-    assert collector.outcomes["missing_rows"].reason.startswith("Skipped: no non-Company rows")
+
 
 
 def test_failure_details_are_redacted() -> None:

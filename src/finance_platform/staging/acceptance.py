@@ -2,18 +2,16 @@
 from __future__ import annotations
 
 import argparse
-import contextlib
-import io
 import json
 import os
 import re
 import sys
+import subprocess
 import tempfile
 import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 
-import pytest
 from typing import Mapping, Sequence
 
 from .config import ASSIGNABLE_ROLES
@@ -74,30 +72,19 @@ class Outcome:
     reason: str = ""
 
 
-class OutcomeCollector:
-    """Collect test results in memory so reports never serialize Site data."""
-
-    def __init__(self) -> None:
-        self.outcomes: dict[str, Outcome] = {}
-
-    def pytest_runtest_logreport(self, report) -> None:
-        name = report.nodeid.rsplit("::", 1)[-1].split("[", 1)[0]
-        if report.when == "call":
-            status = "PASS" if report.passed else "SKIP" if report.skipped else "FAIL"
-        elif report.skipped:
-            status = "SKIP"
-        elif report.failed:
-            status = "ERROR"
-        else:
-            return
-        reason = ""
-        if status != "PASS":
-            longrepr = getattr(report, "longrepr", None)
-            if status == "SKIP" and isinstance(longrepr, tuple) and len(longrepr) >= 3:
-                reason = str(longrepr[2])
-            else:
-                reason = str(longrepr).splitlines()[0] if longrepr is not None else "no reason supplied"
-        self.outcomes[name] = Outcome(name, status, reason)
+def parse_pytest_result(name: str, return_code: int, output: str) -> Outcome:
+    """Interpret one isolated pytest invocation without writing its output to disk."""
+    skip_line = next(
+        (line.strip() for line in output.splitlines() if line.strip().startswith("SKIPPED [")),
+        None,
+    )
+    if skip_line is not None:
+        match = re.search(r":\d+:\s*(.*)$", skip_line)
+        reason = match.group(1) if match else skip_line
+        return Outcome(name, "SKIP", reason or "pytest skipped this test without a reason")
+    if return_code == 0:
+        return Outcome(name, "PASS")
+    return Outcome(name, "FAIL", f"pytest exited with status {return_code}")
 
 
 def parse_users(raw: str) -> list[dict]:
@@ -263,39 +250,33 @@ def evidence_summary(data: Mapping, sha: str = "") -> str:
     return "\n".join(lines)
 
 
-def run_suite(label: str, names: Sequence[str], env: Mapping[str, str], evidence_path: Path) -> bool:
-    collector = OutcomeCollector()
-    arguments = [
-        "-o", "addopts=", "-q", "-rs", "--tb=no",
-        *(f"{(ROOT / TEST_FILE).as_posix()}::{name}" for name in names),
-    ]
-    output = io.StringIO()
-    previous_directory = Path.cwd()
-    try:
-        os.chdir(ROOT)
-        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
-            exit_code = pytest.main(arguments, plugins=[collector])
-    except Exception as exc:
-        print(f"{label}: pytest could not start ({type(exc).__name__}).")
-        return False
-    finally:
-        os.chdir(previous_directory)
-
-    by_name = collector.outcomes
-    ok = int(exit_code) == 0
+def run_suite(label: str, names: Sequence[str], env: Mapping[str, str]) -> bool:
+    ok = True
     for name in names:
-        item = by_name.get(name)
-        if item is None:
-            print(f"[NOT EXECUTED] {name}: pytest did not report this selected test.")
+        command = [
+            sys.executable, "-m", "pytest", "-o", "addopts=", "-q", "-rs", "--tb=no",
+            f"{(ROOT / TEST_FILE).as_posix()}::{name}",
+        ]
+        try:
+            result = subprocess.run(
+                command, cwd=ROOT, env=dict(env), capture_output=True, text=True, check=False
+            )
+        except OSError as exc:
+            print(f"[ERROR] {name}: pytest could not start ({type(exc).__name__}).")
             ok = False
-        elif item.status == "PASS":
+            continue
+
+        # Captured test output exists only in memory and is never printed or saved.
+        outcome = parse_pytest_result(name, result.returncode, result.stdout + "\n" + result.stderr)
+        if outcome.status == "PASS":
             print(f"[PASS] {name}")
-        else:
-            print(f"[{item.status}] {name}: {sanitize(item.reason, env)}")
+        elif outcome.status == "SKIP":
+            print(f"[SKIP] {name}: {sanitize(outcome.reason, env)}")
             ok = False
-    for extra in sorted(set(by_name) - set(names)):
-        print(f"[UNEXPECTED RESULT] {extra}")
-        ok = False
+        else:
+            print(f"[FAIL] {name}: {outcome.reason}")
+            ok = False
+
     print(f"{label}: " + ("PASS" if ok else "INCOMPLETE/FAILED; skips are not passes"))
     return ok
 
@@ -318,7 +299,7 @@ def run_acceptance(mode: str, environ: Mapping[str, str] | None = None) -> int:
         readonly_env.pop(MUTATION[1], None)
         readonly_env["FINPLAT_LIVE_ACCEPTANCE_EVIDENCE_PATH"] = str(path)
         label = "Read-only acceptance" if mode == "read-only" else "Read-only preflight"
-        if not run_suite(label, readonly_names, readonly_env, path):
+        if not run_suite(label, readonly_names, readonly_env):
             print("No mutation started because read-only preconditions failed.")
             return 1
         try:
@@ -340,7 +321,7 @@ def run_acceptance(mode: str, environ: Mapping[str, str] | None = None) -> int:
         mutation_env = dict(configured)
         mutation_env["FINPLAT_LIVE_ACCEPTANCE_EVIDENCE_PATH"] = str(path)
         mutation_env[MUTATION[0]] = mutation_env[MUTATION[1]] = "1"
-        if not run_suite("Mutating acceptance", MUTATING_TESTS, mutation_env, path):
+        if not run_suite("Mutating acceptance", MUTATING_TESTS, mutation_env):
             try:
                 print(evidence_summary(json.loads(path.read_text(encoding="utf-8")), str(env.get("GITHUB_SHA", ""))))
             except (OSError, json.JSONDecodeError):
