@@ -159,8 +159,16 @@ def _unauthorized():  # type: ignore[no-untyped-def]
 
 
 class CompleteMatchProbeClient:
-    def __init__(self, *, error: Exception | None = None, binding: object | None = object()) -> None:
-        self.company_binding = binding
+    def __init__(self, *, error: Exception | None = None, binding: object | None = None) -> None:
+        from types import SimpleNamespace
+
+        self.company_binding = binding if binding is not None else SimpleNamespace(
+            customer_id="cust-a", site="customer-site", site_base_url="https://erp.example.test",
+            secret_path="customers/cust-a/erpnext", legal_entity="ATL",
+            company="Acme Trading LLC", currency="USD",
+        )
+        if isinstance(binding, str) and binding == "missing":
+            self.company_binding = None
         self.error = error
         self.calls = 0
 
@@ -181,7 +189,7 @@ def test_customer_readiness_requires_the_versioned_complete_match_probe():
 @pytest.mark.parametrize(
     "client",
     [
-        CompleteMatchProbeClient(binding=None),
+        CompleteMatchProbeClient(binding="missing"),
         CompleteMatchProbeClient(error=RuntimeError("404 endpoint missing")),
         CompleteMatchProbeClient(error=PermissionError("403 forbidden")),
         object(),
