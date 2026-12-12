@@ -118,7 +118,10 @@ class FakeSite:
     def _permission_rows(self, name: str) -> list[dict[str, Any]]:
         state = self._user(name)
         if "company_permissions" in state:
-            return [dict(row) for row in state["company_permissions"]]
+            return sorted(
+                (dict(row) for row in state["company_permissions"]),
+                key=lambda row: str(row.get("name") or ""),
+            )
         return [
             {
                 "name": f"UP-{name}-{index}",
