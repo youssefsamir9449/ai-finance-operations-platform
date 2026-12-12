@@ -409,6 +409,7 @@ def _record_concurrency_evidence(
             {str(worker.get("innodb_snapshot_isolation") or "") for worker in workers}
         ),
         "runtime_hook_registered": all(worker.get("runtime_hook_registered") is True for worker in workers),
+        "runtime_hook_handlers": sorted({handler for worker in workers for handler in worker.get("runtime_hook_handlers", [])}),
         "workers": workers,
         "operations": [describe(result) for result in results],
         "persisted": {
