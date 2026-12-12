@@ -164,7 +164,6 @@ def test_the_capability_probe_reads_the_sites_contract():
         ("uniqueness", "a python lock"),
         ("database", "sqlite"),
         ("database", "postgres"),
-        ("transaction_isolation", "REPEATABLE-READ"),
         ("frappe_version", "17.0.0"),
         ("frappe_version", "not-a-version"),
         ("database_version", "10.5.9-MariaDB"),
@@ -179,7 +178,7 @@ def test_the_capability_probe_reads_the_sites_contract():
         ("backfill_completed", False),
         ("backfill_coverage_verified", False),
         ("backfill_invoice_count", -1),
-        ("backfill_reservation_count", 0),
+        ("backfill_reservation_count", -1),
         ("ready", False),
         ("authorized_as", ""),
     ],
@@ -202,6 +201,18 @@ def test_postgres_capability_requires_read_committed_and_reports_the_runtime_eng
     answer = client(site).probe_purchase_invoice_ensure_capability()
     assert answer["database"] == "postgres"
     assert answer["transaction_isolation"] == "read committed"
+
+
+def test_postgres_capability_refuses_repeatable_read():
+    site = FakeErpNextSite()
+    site.capability_response = {
+        **site._capability_message(),
+        "database": "postgres",
+        "database_version": "15.6",
+        "transaction_isolation": "REPEATABLE-READ",
+    }
+    with pytest.raises(ErpRequestRefused, match="PostgreSQL identity recovery requires READ COMMITTED"):
+        client(site).probe_purchase_invoice_ensure_capability()
 
 
 def test_capability_rejects_missing_readiness_fields():
