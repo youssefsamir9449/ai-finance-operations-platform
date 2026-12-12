@@ -225,7 +225,7 @@ def test_the_readme_documents_the_environment_lock_and_how_to_verify_it() -> Non
     readme = README_PATH.read_text(encoding="utf-8")
     assert "environment.lock.json" in readme
     for expected in (
-        "python3 --version",
+        "python3.14 --version",
         "bench --version",
         "mariadb --version",
         "redis-server --version",
