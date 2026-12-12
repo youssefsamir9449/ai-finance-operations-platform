@@ -243,12 +243,6 @@ def _run_worker(
                 state["destroyed"] = True
             except Exception as destroy_error:  # noqa: BLE001
                 state["destroy_error"] = f"{type(destroy_error).__name__}: {destroy_error}"
-        else:
-            try:
-                _destroy()
-                state["destroyed"] = True
-            except Exception as destroy_error:  # noqa: BLE001
-                state["destroy_error"] = f"{type(destroy_error).__name__}: {destroy_error}"
 
 
 def _ensure_in_thread(
@@ -312,6 +306,7 @@ def _run_together(bill_no: str, *, native: bool = False) -> tuple[list, list[dic
     assert not barrier.broken, "reservation-boundary barrier broke or timed out"
     assert all(item.get("reservation_boundary_reached") for item in evidence), evidence
     assert all(item.get("destroyed") for item in evidence), evidence
+    assert all(item.get("connection_rolled_back_before_destroy") is True for item in evidence), evidence
     assert all("rollback_error" not in item and "final_rollback_error" not in item for item in evidence), evidence
     assert all("destroy_error" not in item and "restore_error" not in item for item in evidence), evidence
     assert len({item.get("connection_id") for item in evidence}) == 2, evidence
