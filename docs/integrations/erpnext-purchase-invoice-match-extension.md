@@ -48,8 +48,8 @@ accountant.
 
 **The uniqueness primitive is the primary key.** Not a `SELECT` followed by an `INSERT`, not a Python
 lock, not an advisory lock. Two transactions that try to reserve one identity both attempt an insert;
-the database commits one and rejects the other. A DocType name is the primary key in Frappe on both
-MariaDB and PostgreSQL, which is why the key is the name.
+the database commits one and rejects the other. A DocType name is the primary key in Frappe. This release's supported ERPNext v15/v16 runtime is
+MariaDB only; PostgreSQL is rejected by the capability contract.
 
 The stored tuple is always checked against the requested tuple after loading. The hash is a key, not
 a proof: a row whose `identity_tuple` does not reproduce its key is refused, not trusted.
