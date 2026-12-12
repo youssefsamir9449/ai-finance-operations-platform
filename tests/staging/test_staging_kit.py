@@ -323,6 +323,24 @@ def test_the_shipped_template_is_valid():
     assert loaded.deployment_authority.secret_ref.startswith("openbao:")
 
 
+def test_the_extension_configuration_requires_the_exact_api_contract():
+    raw = raw_config()
+    raw["extension"]["methods"] = [
+        method for method in raw["extension"]["methods"]
+        if not method.endswith(".isolation")
+    ]
+    with pytest.raises(config_module.StagingConfigError, match="method contract is incompatible"):
+        config_module.from_mapping(raw)
+
+    raw = raw_config()
+    raw["extension"]["methods"] = [
+        method.replace(".company_permissions", ".company_isolation")
+        for method in raw["extension"]["methods"]
+    ]
+    with pytest.raises(config_module.StagingConfigError, match="method contract is incompatible"):
+        config_module.from_mapping(raw)
+
+
 def test_a_literal_secret_in_the_configuration_is_refused():
     raw = raw_config()
     raw["users"][0]["password"] = "hunter2"
