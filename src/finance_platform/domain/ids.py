@@ -11,6 +11,8 @@ from decimal import Decimal
 from enum import Enum
 from typing import Any, Iterable, Mapping
 
+from pydantic import BaseModel
+
 
 def new_correlation_id() -> str:
     return f"fin-{uuid.uuid4().hex}"
@@ -33,7 +35,7 @@ def _normalise(value: Any) -> Any:
         return {str(key): _normalise(item) for key, item in value.items()}
     if isinstance(value, (list, tuple, set)):
         return [_normalise(item) for item in value]
-    if hasattr(value, "model_dump"):
+    if isinstance(value, BaseModel):
         return _normalise(value.model_dump(mode="python"))
     return value
 
