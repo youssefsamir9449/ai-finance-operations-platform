@@ -89,12 +89,12 @@ def read_complete(
     for index, row in enumerate(result):
         if not isinstance(row, Mapping):
             raise _refuse(operation, f"row {index} is not an object")
-        missing = [field for field in fields if field not in row]
-        if missing:
-            raise _refuse(operation, f"row {index} is missing requested fields: {', '.join(missing)}")
         name = row.get(identity)
         if not isinstance(name, str) or not name.strip():
             raise _refuse(operation, f"row {index} has no usable document identity")
+        missing = [field for field in fields if field not in row]
+        if missing:
+            raise _refuse(operation, f"row {index} is missing requested fields: {', '.join(missing)}")
         if name in seen:
             raise _refuse(operation, f"duplicate document identity {name!r} was returned")
         seen.add(name)
