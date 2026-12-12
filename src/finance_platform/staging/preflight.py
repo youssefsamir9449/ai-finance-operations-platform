@@ -167,7 +167,7 @@ def _method_arguments(config: StagingConfig, name: str) -> dict[str, object]:
 
 def _answer_is_usable(name: str, answer: object, config: StagingConfig) -> tuple[bool, str]:
     """Validate endpoint envelopes and exact target sets, never only their truthiness."""
-    from finance_platform.staging.verify import _permission_contract
+    from finance_platform.staging.verify import _flag_is, _permission_contract
 
     expected_users = {user.name for user in config.users}
     expected_companies = {company.name for company in config.companies}
@@ -222,33 +222,67 @@ def _answer_is_usable(name: str, answer: object, config: StagingConfig) -> tuple
         if not isinstance(per_user, Mapping) or set(per_user) != expected_users:
             return False, "isolation omitted or added per-user results"
         details = []
+        expected_fields = {
+            "user", "allow", "for_value", "apply_to_all_doctypes",
+            "applicable_for", "is_default", "hide_descendants",
+        }
+        required = {"ok", "expected", "actual", "missing", "unexpected", "duplicates", "invalid"}
         for user in config.users:
             item = per_user[user.name]
-            required = {"ok", "expected", "actual", "missing", "unexpected", "duplicates", "invalid"}
             if not isinstance(item, Mapping) or set(item) != required:
                 details.append(f"{user.name}: isolation response is incomplete")
                 continue
+            list_fields = ("expected", "actual", "missing", "unexpected", "duplicates", "invalid")
             if not isinstance(item.get("ok"), bool) or any(
-                not isinstance(item.get(field), list)
-                for field in ("expected", "actual", "missing", "unexpected", "duplicates", "invalid")
+                not isinstance(item.get(field), list) for field in list_fields
             ) or any(
                 not all(isinstance(value, str) for value in item[field])
                 for field in ("missing", "unexpected", "duplicates", "invalid")
             ):
                 details.append(f"{user.name}: isolation response has invalid field types")
                 continue
-            if not all(isinstance(row, Mapping) for row in item["expected"] + item["actual"]):
-                details.append(f"{user.name}: isolation permission rows are malformed")
+            expected_rows = item["expected"]
+            if not all(isinstance(row, Mapping) and set(row) == expected_fields for row in expected_rows):
+                details.append(f"{user.name}: expected permission rows are malformed")
                 continue
+            expected_values = {str(row.get("for_value") or "") for row in expected_rows}
+            if expected_values != expected_companies or len(expected_rows) != len(expected_companies):
+                details.append(f"{user.name}: expected permission rows do not match configured Companies")
+            if any(
+                row.get("user") != user.name
+                or row.get("allow") != "Company"
+                or not _flag_is(row.get("apply_to_all_doctypes"), 1)
+                or row.get("applicable_for") not in (None, "")
+                or not _flag_is(row.get("is_default"), 0)
+                or not _flag_is(row.get("hide_descendants"), 1)
+                for row in expected_rows
+            ):
+                details.append(f"{user.name}: expected permission rows have non-global behavior")
+            try:
+                actual_ok, actual_detail = _permission_contract(
+                    user.name, expected_companies, item["actual"]
+                )
+            except SiteUnavailable as exc:
+                details.append(f"{user.name}: {exc}")
+                continue
+            calculated_ok = (
+                actual_ok
+                and not any(item[field] for field in ("missing", "unexpected", "duplicates", "invalid"))
+                and expected_values == expected_companies
+                and len(expected_rows) == len(expected_companies)
+            )
+            if item["ok"] is not calculated_ok:
+                details.append(f"{user.name}: isolation ok contradicts the returned permission rows")
             if not item["ok"]:
                 details.append(
-                    f"{user.name}: missing {item['missing']}, unexpected {item['unexpected']}, "
-                    f"duplicates {item['duplicates']}, invalid {item['invalid']}"
+                    f"{user.name}: {actual_detail}; missing {item['missing']}, "
+                    f"unexpected {item['unexpected']}, duplicates {item['duplicates']}, "
+                    f"invalid {item['invalid']}"
                 )
         summary_matches = answer["isolated"] == all(
-            per_user[user.name]["ok"]
+            isinstance(per_user[user.name], Mapping)
+            and per_user[user.name].get("ok") is True
             for user in config.users
-            if isinstance(per_user[user.name], Mapping) and isinstance(per_user[user.name].get("ok"), bool)
         )
         if not summary_matches:
             details.append("the isolation summary contradicts its per-user results")
@@ -282,7 +316,10 @@ def _probe_method(operator: SiteOperator, config: StagingConfig, method: str) ->
         answer = operator.call(method, params=_method_arguments(config, name))
     except SiteUnavailable as exc:
         return Check(f"method:{method}", False, str(exc))
-    usable, detail = _answer_is_usable(name, answer, config)
+    try:
+        usable, detail = _answer_is_usable(name, answer, config)
+    except SiteUnavailable as exc:
+        return Check(f"method:{method}", False, str(exc))
     return Check(f"method:{method}", usable, detail)
 
 
