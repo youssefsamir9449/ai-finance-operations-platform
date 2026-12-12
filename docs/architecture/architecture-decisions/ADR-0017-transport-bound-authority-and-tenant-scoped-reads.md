@@ -93,20 +93,27 @@ a readable row with missing or foreign Company attribution is an isolation refus
 `GLResultIncomplete`; count/page disagreement and extra rows are also incomplete results. No
 malformed or unreadable response is converted to an empty set.
 
-**2e. A complete agency pre-read is one Site snapshot, not a client-side count.** The agency
-`list_complete`, its identity pre-reads and operation-key reconciliation call only the named POST
-operation `finance_platform_staging.agency_reads.complete_read`. That method validates its DocType,
-filters and fields, then pages with permission-aware `frappe.get_list()` inside one active Frappe
-request transaction. Before reading, it requires MariaDB, autocommit off, an already-active transaction,
-session `REPEATABLE READ`, and InnoDB for the DocType and permission tables. Deterministic
-`name asc` pages therefore observe one InnoDB consistent-read snapshot; concurrent inserts and
-deletes committed later cannot shift the set between pages. The method accepts short non-empty pages
-but only completes on an empty page in that same snapshot, and it refuses malformed identities,
-missing fields, foreign Company rows and results above 500. It has no count/page HTTP fallback.
+**2e. A complete agency pre-read is one bounded Frappe permission evaluation, not a page walk.**
+The agency `list_complete`, its identity pre-reads and operation-key reconciliation call only the named
+POST operation `finance_platform_staging.agency_reads.complete_read`. The Site validates its
+DocType, filters and fields, then calls permission-aware `frappe.get_list()` exactly once with
+`start=0`, `page_length=501` and deterministic `name asc` ordering. It accepts 0–500 visible rows
+and refuses immediately when the 501st row is returned. There is no OFFSET loop, page accumulation,
+second COUNT or overflow query.
+
+Frappe 15's `DatabaseQuery.execute()` checks read permission, builds role/User Permission,
+ownership/share and permission-query conditions, applies field-level read permissions and executes
+the list query within this single call. This prevents those effective conditions from being rebuilt
+between pages. It does not make Redis cache values, invalidations or arbitrary hook state part of the
+MariaDB transaction snapshot. The existing MariaDB, autocommit-off, active request transaction,
+session `REPEATABLE READ` and InnoDB prerequisites remain enforced, but they do not snapshot Redis.
+
 Company-scoped reads also require the Site-side
-`finance_platform_staging_agency_company` setting to match the transport Company. These are enforced
-runtime prerequisites, not live evidence: A18 remains `BLOCKED` until the methods and same-count
-concurrent-change scenarios pass on a real Frappe 15 / MariaDB Site.
+`finance_platform_staging_agency_company` setting to match the transport Company. Missing or
+duplicate identities, missing requested fields, foreign Company rows, malformed output, or an
+unverifiable prerequisite refuse the whole operation. These are enforced code requirements, not live
+evidence: A18 remains `BLOCKED` until the endpoint's actual Frappe permissions and result boundaries
+are exercised on a real Frappe 15 / MariaDB Site.
 
 Submit routes are bound to the client's configured API version. V2 uses only the v2 document submit
 route and accepts no caller-supplied document body. V1 uses only `frappe.client.submit` with a
