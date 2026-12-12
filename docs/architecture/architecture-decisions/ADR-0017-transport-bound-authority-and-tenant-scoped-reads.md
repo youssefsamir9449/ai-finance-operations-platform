@@ -144,7 +144,7 @@ missing from its entry is refused before transport. A resource URL that Frappe h
 not an allowlist entry. The derived compatibility sets are views of this registry, not independent
 policy sources.
 
-`Purchase Invoice` list, GET and metadata probe use document-read; create and update use draft-write;
+`Purchase Invoice` list, GET, metadata probe and the dedicated complete-match capability use document-read; create and update use draft-write;
 submit uses submit plus a Site-read ownership check. Update checks ownership before PUT and checks the
 returned identity and Company afterwards. `GL Entry` list, GET, count and both name-only probe
 contracts use GL-read and are read-only. GL writes and submit remain refused even if the authorizer
@@ -187,3 +187,40 @@ PUT are still separate requests, not an atomic platform transaction. Post-respon
 validation is a refusal condition, not a rollback. Site roles, User Permissions, custom hooks,
 TOCTOU controls and staging gates remain unverified pending a real Site.
 
+
+
+**2g. A permission-filtered Purchase Invoice List is not a complete duplicate search.** Frappe v15
+and v16 `frappe.get_list` applies the authenticated user's permissions, and its query path also
+applies configured `permission_query_conditions` hooks and permission-query Server Scripts. The
+REST List endpoint uses that permission-aware path. Consequently, an empty response can mean that a
+matching invoice is hidden from the integration principal, not that the Company contains no match.
+Adding the immutable Company filter, asking for extra columns, requesting another List page or
+asking for a List count does not establish visibility beyond those same filters. `frappe.get_all`
+explicitly bypasses normal permission checks and is not an acceptable generic replacement.
+
+The platform therefore chooses the mandatory Site-capability direction. `ErpNextClient` supports
+only the narrow `finance_platform.api.find_purchase_invoice_matches` contract, bound to the
+registry-derived Company and exact Supplier invoice number/Supplier identity. The platform allowlist
+adds one `Purchase Invoice` match operation under document-read; it does not enable another
+DocType or generic RPC. The Site method must independently authorize the exact integration principal
+and a dedicated role, enforce a Site-configured Company allowlist, query only the matching
+`Purchase Invoice` identity, and return only its name, Company and lifecycle status with a versioned,
+explicit complete-result attestation. The detailed Site app and response contract are in
+[the Purchase Invoice match extension specification](../../integrations/erpnext-purchase-invoice-match-extension.md).
+
+The repository does **not** contain that Frappe app, and no customer Site has been contacted or
+verified. The platform's adapter contract and fake-Site tests do not install or attest the capability.
+When the endpoint is absent, denied, unprobed, unsupported, incomplete or malformed, the lookup
+refuses and no new Purchase Invoice POST is sent. A complete no-match response is the only result
+that reaches the existing durable idempotent create path. An existing candidate is still re-read via
+the same authorized client and must prove identity, Company and exact integer Draft status; multiple
+matches or any non-Draft result refuse. A refused lookup settles a newly claimed idempotency record as
+failed; an existing uncertain operation cannot be blindly retried, and a previously succeeded
+operation still receives fresh identity/Company/Draft validation.
+
+This decision closes the specific risk that permission-filtered visibility is mistaken for no match.
+It does not make the read and following POST atomic: another writer can create the same business
+identity between those requests. That time-of-check/time-of-use window still requires a Site-side
+uniqueness/locking strategy and a real Site test. The new Site capability, role, Company allowlist,
+hidden-row visibility behavior, and any race-control mechanism remain unverified. No release gate
+(including A18, A12, A13, A19, C10, C11 or C12) is closed by the platform-side tests.
