@@ -371,7 +371,6 @@ def restore_state(state=None):
                 _refuse(f"the snapshot for {target} references missing Role {role}")
         if not isinstance(permissions, list):
             _refuse(f"the snapshot for {target} lacks complete Company permission rows")
-        permission_names = set()
         for row in permissions:
             if not isinstance(row, dict) or set(row) != set(PERMISSION_FIELDS):
                 _refuse(f"the snapshot for {target} contains an incomplete permission row")
@@ -380,9 +379,7 @@ def restore_state(state=None):
             if not isinstance(row.get("name"), str) or not row["name"] or not row.get("for_value"):
                 _refuse(f"the snapshot for {target} contains a permission without identity")
             if row["name"] in permission_names:
-                _refuse(f"the snapshot for {target} contains duplicate permission identities")
-            if row["name"] in permission_names:
-                _refuse("the rollback snapshot contains duplicate permission names across users")
+                _refuse("the rollback snapshot contains duplicate permission identities")
             permission_names.add(row["name"])
             if not frappe.db.exists("Company", row["for_value"]):
                 _refuse(
