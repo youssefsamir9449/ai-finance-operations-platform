@@ -292,11 +292,23 @@ def _extension_reported_version(operator: SiteOperator, config: StagingConfig) -
         answer = operator.call(extension_api_method(config.extension.name, "version"), params={})
     except SiteUnavailable as exc:
         return Check("extension:reported_version", False, str(exc))
-    reported = answer.get("version") if isinstance(answer, Mapping) else None
+    if (
+        not isinstance(answer, Mapping)
+        or set(answer) != {"app", "version"}
+        or answer.get("app") != config.extension.name
+        or not isinstance(answer.get("version"), str)
+        or not answer["version"].strip()
+    ):
+        return Check(
+            "extension:reported_version",
+            False,
+            "the extension version endpoint returned an unexpected or malformed response",
+        )
+    reported = answer["version"]
     return Check(
         "extension:reported_version",
         reported == config.extension.version,
-        f"the app reports {reported or 'nothing'}, expected {config.extension.version}",
+        f"the app reports {reported}, expected {config.extension.version}",
     )
 
 
