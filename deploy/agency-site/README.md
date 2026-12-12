@@ -103,8 +103,9 @@ refused; existing Sites are only inspected unless an explicit settings update is
 ### ERPNext Company and CRM settings
 
 A new ERPNext Site does not have a Company until its setup wizard is completed. The script does not
-invent a Company name or create business master data. After the first provisioning pass, start the
-Bench, complete ERPNext's setup wizard, and then apply the approved CRM integration settings:
+invent a Company name or create business master data. The first pass therefore leaves the Site and
+apps installed but exits with status 3 when no Company has been configured. Start the Bench, complete
+ERPNext's setup wizard, and then apply the approved CRM integration settings:
 
 ```bash
 export AGENCY_ERPNext_COMPANY='the-exact-existing-company-name'
