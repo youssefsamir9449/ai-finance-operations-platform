@@ -156,7 +156,6 @@ def _restore_original_from_known_test_states(
         )
 
     user_state_method = extension_api_method(EXTENSION, "user_state")
-    non_company_method = extension_api_method(EXTENSION, "non_company_permissions")
     try:
         current = validated_state(
             site.call(user_state_method, params={"users": users_json}),
