@@ -233,6 +233,41 @@ Not enforced, and stated so nobody assumes otherwise:
 - **A Site without the app**, or where the patch has not run: the platform refuses to write, but a
   Desk user can still create invoices, and they will not be reserved.
 
+## Runtime readiness contract v2
+
+The Site does not return a static declaration of readiness. The GET capability endpoint reports and
+validates the actual `frappe.__version__`, active database engine/version/isolation, physical
+reservation table columns and primary key, installed DocType metadata, and successful migration state.
+It also performs a read-only paged coverage check: every current Purchase Invoice with a complete
+`(company, bill_no, supplier)` identity must have a reservation with the same key and owning invoice.
+Historical reservations are allowed to remain after a document changes identity or is deleted because
+the reservation is intentionally permanent.
+
+The endpoint requires both the successful
+`finance_platform_erpnext.patches.v1_0.backfill_purchase_invoice_identities` Patch Log entry and
+current coverage. That second check matters because Frappe v15/v16 app uninstall drops the app's
+DocType table, while a Patch Log record may survive. The endpoint is read-only; it never performs
+backfill work.
+
+Supported Frappe versions are major v15 and v16. The code checks MariaDB v15 at 10.6.6+ and v16 at
+11.8+; it recognizes PostgreSQL 9+ only at `READ COMMITTED`. PostgreSQL's repeatable-read snapshot
+cannot be treated as a MariaDB `FOR UPDATE` current read after a concurrent insert. A matching version
+string is a runtime eligibility check, not evidence that a specific ERPNext/Frappe combination is
+certified; the database-backed gate is still required.
+
+The Platform rejects missing or malformed version, engine, isolation, schema, Patch Log, coverage and
+readiness fields. It does not accept a capability response that only names the expected DocType or
+uniqueness mechanism.
+
+## Complete-match response contract v2
+
+The Site uses one bounded query with a limit of three. It returns up to two candidate rows. If a third
+row exists, the result is explicitly `overflow=true`, `complete=false`,
+`match_count=null`, and `match_count_lower_bound=3`. The Platform refuses an overflow result.
+For zero, one or two rows, `match_count` is exact because the entire result was retrieved in that
+same query; `match_count_lower_bound` is null. The endpoint never reports a truncated result as
+complete and does not fetch an unbounded set.
+
 ## What has been proven
 
 - The app's logic - key derivation, tuple verification, the reservation protocol including the
@@ -253,5 +288,6 @@ bench is configured. `.github/workflows/site-extension.yml` runs them on a self-
 and **fails the job if they skip**, so a green run of that job is evidence and a green run of the
 hosted job is not.
 
-Until that has run on the target Frappe version and database engine, the race is closed in code and
-unproven in practice, and gate C14 stays open.
+Until that has run on the target Frappe version and database engine, the database guarantee is
+unproven. The implementation and deterministic test harness are not a substitute for the two-connection
+database evidence; gate C14 stays open.
