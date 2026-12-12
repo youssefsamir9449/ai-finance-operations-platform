@@ -363,7 +363,7 @@ def _verify_step(
 
     expected_names = {user.name for user in config.users}
     if not isinstance(state, Mapping) or set(state) != expected_names:
-        return False, "the Site user_state response has missing or unexpected users", False, {}
+        return False, "the Site user_state response has missing or unexpected users", True, {}
     if (
         not isinstance(isolation, Mapping)
         or set(isolation) != {"isolated", "per_user"}
@@ -371,9 +371,10 @@ def _verify_step(
         or not isinstance(isolation.get("per_user"), Mapping)
         or set(isolation["per_user"]) != expected_names
     ):
-        return False, "the Site isolation response is malformed or has missing users", False, state
+        return False, "the Site isolation response is malformed or has missing users", True, state
 
     problems = []
+    unverifiable = False
     expected_order = [user.name for user in config.users]
     if (
         not isinstance(mutation_answer, Mapping)
@@ -392,23 +393,43 @@ def _verify_step(
         actual = state[configured.name]
         if not isinstance(actual, Mapping) or set(actual) != {"roles", "company_permissions"}:
             problems.append(f"{configured.name}: malformed user state")
+            unverifiable = True
             continue
         roles = actual.get("roles")
         permissions = actual.get("company_permissions")
-        if not isinstance(roles, list) or not all(isinstance(role, str) for role in roles):
+        if (
+            not isinstance(roles, list)
+            or not all(isinstance(role, str) and role for role in roles)
+            or len(roles) != len(set(roles))
+        ):
             problems.append(f"{configured.name}: malformed role read-back")
+            unverifiable = True
         elif set(roles) != set(configured.roles) or len(roles) != len(configured.roles):
             problems.append(
                 f"{configured.name}: roles expected {sorted(configured.roles)}, found {sorted(roles)}"
             )
         if not isinstance(permissions, list):
             problems.append(f"{configured.name}: missing Company permission read-back")
+            unverifiable = True
             continue
         companies = []
         for row in permissions:
             if not isinstance(row, Mapping) or set(row) != permission_fields:
                 problems.append(f"{configured.name}: incomplete Company permission row")
+                unverifiable = True
                 continue
+            if (
+                not isinstance(row.get("name"), str)
+                or not row.get("name")
+                or not isinstance(row.get("for_value"), str)
+                or not row.get("for_value")
+                or any(
+                    not (_flag_is(row.get(field), 0) or _flag_is(row.get(field), 1))
+                    for field in ("apply_to_all_doctypes", "is_default", "hide_descendants")
+                )
+            ):
+                problems.append(f"{configured.name}: malformed Company permission identity or flags")
+                unverifiable = True
             company = str(row.get("for_value") or "")
             companies.append(company)
             if (
@@ -431,6 +452,7 @@ def _verify_step(
         }
         if not isinstance(report, Mapping) or set(report) != required_report:
             problems.append(f"{configured.name}: the Site isolation result has an invalid schema")
+            unverifiable = True
         else:
             if not isinstance(report.get("ok"), bool):
                 problems.append(f"{configured.name}: the Site isolation result has no boolean status")
@@ -439,6 +461,7 @@ def _verify_step(
                 not isinstance(report.get(field), list) for field in list_fields
             ):
                 problems.append(f"{configured.name}: the Site isolation result has invalid field types")
+                unverifiable = True
             else:
                 if any(
                     not isinstance(value, str)
@@ -446,6 +469,7 @@ def _verify_step(
                     for value in report[field]
                 ):
                     problems.append(f"{configured.name}: the Site isolation details are malformed")
+                    unverifiable = True
                 expected_rows = report["expected"]
                 expected_fields = {
                     "user", "allow", "for_value", "apply_to_all_doctypes",
@@ -456,10 +480,12 @@ def _verify_step(
                     for row in expected_rows
                 ):
                     problems.append(f"{configured.name}: expected permission rows are malformed")
+                    unverifiable = True
                 else:
                     expected_values = {str(row.get("for_value") or "") for row in expected_rows}
                     if expected_values != expected_companies or len(expected_rows) != len(expected_companies):
                         problems.append(f"{configured.name}: expected Company permission set is wrong")
+                        unverifiable = True
                     if any(
                         row.get("user") != configured.name
                         or row.get("allow") != "Company"
@@ -470,8 +496,10 @@ def _verify_step(
                         for row in expected_rows
                     ):
                         problems.append(f"{configured.name}: expected permission behavior is not canonical")
+                        unverifiable = True
                 if report["actual"] != permissions:
                     problems.append(f"{configured.name}: isolation and user_state permission rows disagree")
+                    unverifiable = True
                 calculated_ok = (
                     set(companies) == expected_companies
                     and len(companies) == len(expected_companies)
@@ -479,6 +507,7 @@ def _verify_step(
                 )
                 if report["ok"] is not calculated_ok:
                     problems.append(f"{configured.name}: isolation status contradicts its details")
+                    unverifiable = True
                 if report.get("ok") is not True:
                     problems.append(f"{configured.name}: the Site isolation result is not successful")
 
@@ -492,8 +521,9 @@ def _verify_step(
         for name in expected_names
     ):
         problems.append("the Site isolation summary contradicts per-user results")
+        unverifiable = True
     if problems:
-        return False, "; ".join(problems), False, state
+        return False, "; ".join(problems), unverifiable, state
     return True, "roles and exact global Company permissions match for every configured user", False, state
 
 
