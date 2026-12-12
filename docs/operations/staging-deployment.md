@@ -184,7 +184,14 @@ Configure these two independent Site configuration values (for example in the si
 
 The authenticated caller must be in the deployment-principal list. Every target must belong to the
 integration-account list, and the lists must be disjoint. The API cannot expand either list through a
-request. `Administrator`, `Guest` and the protected framework identity are refused as targets. The
+request.
+
+The extension's explicit writes bypass Frappe DocType permission checks only after the caller is
+authenticated as a configured deployment principal and the requested target set matches the independent
+Site allowlist. The permitted mutations are hard-coded: replace the target User's role child table, and
+create/update/delete only that target's Company User Permission rows with fixed fields. The API accepts no
+generic DocType, field, document or operation parameter. This is not a reusable endpoint for administering
+arbitrary Site users. `Administrator`, `Guest` and the protected framework identity are refused as targets. The
 configured integration usernames must exactly match the `users` in the staging JSON.
 
 ## Frappe 15 Company permission semantics
@@ -273,7 +280,14 @@ Live tests require `FINPLAT_FRAPPE_SITE_URL`, `FINPLAT_FRAPPE_API_KEY` and
 `FINPLAT_FRAPPE_API_SECRET`. Optional tests also require `FINPLAT_FRAPPE_COMPANY`,
 `FINPLAT_FRAPPE_CURRENCY`, `FINPLAT_FRAPPE_VOUCHER_TYPE`, `FINPLAT_FRAPPE_VOUCHER`,
 `FINPLAT_STAGING_USERS`, `FINPLAT_FRAPPE_UNREGISTERED_USER`, and the optional unauthorized-principal
-API credentials. Each skip reason names the missing setting. Skipped tests are not reported as passing.
+API credentials.
+
+The real `apply_permissions` / `restore_state` round-trip test is additionally opt-in through
+`FINPLAT_STAGING_ALLOW_MUTATING_LIVE_TESTS=1`. Run it only against a disposable staging Site with
+dedicated allowlisted integration accounts. It captures the full original state, applies the configured
+roles/Companies, verifies real read-back and isolation, and restores the original snapshot in a
+`finally` block, checking that the original permission row names and fields are back. Each skip reason
+names the missing setting. Skipped tests are not reported as passing.
 
 ## Current external prerequisites
 
