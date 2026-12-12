@@ -1517,6 +1517,7 @@ def _load_site_extension_api(monkeypatch, initial_state, *, db_type="mariadb", i
 
     fake_db = FakeDB()
     fake_frappe = types.ModuleType("frappe")
+    fake_frappe.__path__ = []
     fake_frappe.ValidationError = FakeValidationError
     fake_frappe.PermissionError = FakePermissionError
     fake_frappe.conf = SimpleNamespace(
@@ -1562,6 +1563,7 @@ def _load_site_extension_api(monkeypatch, initial_state, *, db_type="mariadb", i
     fake_frappe.delete_doc = fake_delete_doc
     fake_permissions = types.ModuleType("frappe.permissions")
     fake_permissions.validate_desk_user = lambda: None
+    fake_frappe.permissions = fake_permissions
     monkeypatch.setitem(sys.modules, "frappe", fake_frappe)
     monkeypatch.setitem(sys.modules, "frappe.permissions", fake_permissions)
     monkeypatch.syspath_prepend(str(EXTENSION.parent))
@@ -1800,6 +1802,7 @@ def test_extension_refuses_unrestorable_baseline_roles_before_any_mutation(monke
             return True
 
     fake_frappe = types.ModuleType("frappe")
+    fake_frappe.__path__ = []
     fake_frappe.PermissionError = Refused
     fake_frappe.conf = SimpleNamespace(
         get=lambda key: {
@@ -1825,6 +1828,7 @@ def test_extension_refuses_unrestorable_baseline_roles_before_any_mutation(monke
 
     permissions_module = types.ModuleType("frappe.permissions")
     permissions_module.validate_desk_user = lambda: None
+    fake_frappe.permissions = permissions_module
     monkeypatch.setitem(sys.modules, "frappe", fake_frappe)
     monkeypatch.setitem(sys.modules, "frappe.permissions", permissions_module)
     monkeypatch.syspath_prepend(str(EXTENSION.parent))
