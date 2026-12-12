@@ -1690,8 +1690,8 @@ def test_site_restore_uses_the_discovered_leading_user_index(monkeypatch, index_
 
     assert result == {"restored": original}
     locking_reads = [
-        query for kind, query in events
-        if kind == "sql" and "FORCE INDEX" in query
+        event[1] for event in events
+        if event[0] == "sql" and "FORCE INDEX" in event[1]
     ]
     expected_hint = "FORCE INDEX (" + chr(96) + index_name + chr(96) + ")"
     assert len(locking_reads) == 2
@@ -1715,8 +1715,8 @@ def test_site_restore_chooses_a_leading_user_index_deterministically(monkeypatch
     )
 
     locking_reads = [
-        query for kind, query in events
-        if kind == "sql" and "FORCE INDEX" in query
+        event[1] for event in events
+        if event[0] == "sql" and "FORCE INDEX" in event[1]
     ]
     expected_hint = "FORCE INDEX (" + chr(96) + "a_user_lookup" + chr(96) + ")"
     assert len(locking_reads) == 2
