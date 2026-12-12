@@ -131,6 +131,12 @@ def bench():
         config = frappe.conf.get("finance_platform_purchase_invoice") or {}
         if config.get("integration_user") != INTEGRATION_USER:
             pytest.skip("the Site's finance_platform_purchase_invoice block does not name this principal")
+        frappe.set_user(INTEGRATION_USER)
+        from finance_platform_erpnext import api
+
+        capability = api.purchase_invoice_identity_capability()
+        if capability.get("ready") is not True:
+            pytest.fail("the configured Customer Site does not satisfy the full identity readiness contract")
         evidence = _database_evidence(frappe)
         expected = os.environ.get("FINPLAT_EXPECTED_DB", "").strip().lower()
         if expected and evidence["database_engine"] != expected:
@@ -316,10 +322,11 @@ def _run_together(bill_no: str, *, native: bool = False) -> tuple[list, list[dic
     assert all(item.get("frappe_version") for item in evidence), evidence
     for item in evidence:
         isolation = item["transaction_isolation"].replace("-", " ").strip().upper()
-        if item["database_engine"] == "mariadb":
-            assert isolation == "REPEATABLE READ", item
-        elif item["database_engine"] == "postgres":
-            assert isolation == "READ COMMITTED", item
+        assert item["database_engine"] == "mariadb", (
+            "ERPNext v15/v16 PostgreSQL Sites are unsupported and must fail capability readiness",
+            item,
+        )
+        assert isolation == "REPEATABLE READ", item
     print(f"Concurrent transaction evidence: {evidence}")
     return results, evidence
 
