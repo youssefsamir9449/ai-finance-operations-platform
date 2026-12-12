@@ -183,30 +183,32 @@ class CustomerLifecycle:
 
     # -- resolution ------------------------------------------------------
     def _resolve_customer(self, named: str, requested: str, organization: str, deal: str) -> str:
-        """The Customer for this Organization: found by identity, adopted, or created once.
+        """The Customer for this Organization, or a refusal when the sources disagree.
 
-        Three lookups, in order of authority: the Organization identity, the Deal a Customer records as
-        its origin (upstream's own first lookup, which is what a Customer created before the identity
-        field still carries), and finally creation. Two lookups that name different Customers is a
-        refusal: choosing one would silently detach the other.
+        Both identity sources are read on every attempt - the Organization field and the Deal a
+        Customer records as its origin, which is what a Customer created before the field existed still
+        carries - and so is the reference the Deal or the registry already names. Every non-empty answer
+        has to be the same Customer. Returning as soon as one lookup succeeds would let a second
+        Customer that already claims this Deal go unnoticed, and preferring either source would detach
+        the other silently, so neither is preferred: they must agree, or nothing is written.
+
+        A lookup that fails is not an empty lookup: the read raises, and this never reads a failure as
+        "no Customer here". When the Site has no `crm_deal` field at all the deal lookup cannot run,
+        which is a capability fact rather than a failed read, and the Organization identity is then the
+        only source.
         """
-        found = self._agency.find_customer_by_organization(organization)
-        if found:
-            if named and named != found:
-                raise CustomerLinkConflict(
-                    f"CRM Organization {organization!r} already has ERPNext Customer {found!r}, but "
-                    f"the records name {named!r}; refusing to choose between them"
-                )
-            return found
+        by_organization = self._agency.find_customer_by_organization(organization)
         by_deal = self._agency.find_customer_by_deal(deal)
-        candidates = {name for name in (named, by_deal) if name}
-        if len(candidates) > 1:
+        found = {name for name in (by_organization, by_deal, named) if name}
+        if len(found) > 1:
             raise CustomerLinkConflict(
-                f"deal {deal} and the records name different customers ({sorted(candidates)}); "
-                "refusing to choose between them"
+                f"the identity sources disagree about the customer for CRM Organization "
+                f"{organization!r} and deal {deal!r}: {CUSTOMER_ORGANIZATION_FIELD} names "
+                f"{by_organization or 'no customer'}, the deal origin names {by_deal or 'no customer'} "
+                f"and the records name {named or 'no customer'}; refusing to choose between them"
             )
-        if candidates:
-            candidate = candidates.pop()
+        if found:
+            candidate = found.pop()
             self._verify_customer(candidate, organization, registry_confirmed=bool(named))
             self._agency.link_customer_organization(candidate, organization)
             return candidate

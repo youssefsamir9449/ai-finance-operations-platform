@@ -19,6 +19,7 @@ unique index, the CRM's own hooks and the Quotation/Sales Order paths have not r
 from __future__ import annotations
 
 import threading
+from dataclasses import replace
 from typing import Any
 
 import httpx
@@ -26,6 +27,7 @@ import pytest
 
 from finance_platform.domain.idempotency import InMemoryIdempotencyStore
 from finance_platform.domain.integration_mappings import (
+    AgencyReferences,
     CustomerRecord,
     ErpNextSiteBinding,
     EuronBinding,
@@ -52,7 +54,7 @@ from finance_platform.onboarding.customer_lifecycle import (
 )
 from finance_platform.security.authorization import AgencyAuthorizer, AgencyContext
 from finance_platform.storage.sql_registry import SqlClientRegistry
-from tests.frappe_fake import FakeFrappeSite
+from tests.frappe_fake import COMPLETE_READ_PATH, FakeFrappeSite
 from tests.harness import agency_actor
 
 SITE = "https://agency.frappe.test"
@@ -517,6 +519,163 @@ def test_two_concurrent_attempts_create_exactly_one_customer(tmp_path):
     assert not failures, failures
     assert len(customer_rows(fake)) == 1
     assert len({result.agency.erpnext_customer for result in results}) == 1
+
+
+# -- both identity sources are always read -----------------------------
+def identity_reads(fake: FakeFrappeSite) -> list[str]:
+    """The filters of every completeness-required Customer read, in the order they were sent."""
+    return [
+        str(payload.get("filters"))
+        for method, path, _params, payload in fake.requests
+        if method == "POST"
+        and path == COMPLETE_READ_PATH
+        and isinstance(payload, dict)
+        and payload.get("doctype") == CUSTOMER
+    ]
+
+
+def customer_writes(fake: FakeFrappeSite) -> list[tuple[str, str, Any]]:
+    return [
+        (method, path, payload)
+        for method, path, _params, payload in fake.requests
+        if method == "PUT" or (method == "POST" and path.startswith("/api/resource/"))
+    ]
+
+
+def test_conflicting_organization_and_deal_customer_lookups_are_refused_before_writes(tmp_path):
+    """Customer A owns the Deal, Customer B owns the Organization: refused, and nothing is touched."""
+    fake = site()
+    registry = registry_with_customer(tmp_path)
+    # Two Customers with the same display name, each owning one of the two identity sources.
+    fake.rows[CUSTOMER].append(
+        {"name": "CUST-OLD", "customer_name": CUSTOMER_NAME, "crm_deal": DEAL}
+    )
+    fake.rows[CUSTOMER].append(
+        {
+            "name": "CUST-NEW",
+            "customer_name": CUSTOMER_NAME,
+            "crm_deal": "",
+            CUSTOMER_ORGANIZATION_FIELD: ORGANIZATION,
+        }
+    )
+
+    with pytest.raises(CustomerLinkConflict) as refused:
+        provision(fake, registry)
+
+    # Both sources were read before the refusal, so neither was preferred by being found first.
+    reads = identity_reads(fake)
+    assert any(CUSTOMER_ORGANIZATION_FIELD in read for read in reads)
+    assert any("crm_deal" in read for read in reads)
+    assert "CUST-OLD" in str(refused.value) and "CUST-NEW" in str(refused.value)
+
+    # Nothing was written and no relationship was rewritten.
+    assert customer_writes(fake) == []
+    rows = {str(row["name"]): row for row in customer_rows(fake)}
+    assert set(rows) == {"CUST-OLD", "CUST-NEW"}
+    assert rows["CUST-OLD"]["crm_deal"] == DEAL
+    assert rows["CUST-OLD"].get(CUSTOMER_ORGANIZATION_FIELD) in (None, "")
+    assert rows["CUST-NEW"][CUSTOMER_ORGANIZATION_FIELD] == ORGANIZATION
+    assert rows["CUST-NEW"]["crm_deal"] == ""
+    assert deal_row(fake).get(ERP_NEXT_CUSTOMER_FIELD) in (None, "")
+    recorded = registry.get(CUSTOMER_ID).agency
+    assert recorded.erpnext_customer == ""
+    assert recorded.crm_deal == ""
+
+
+def test_both_identity_lookups_run_even_when_the_organization_lookup_succeeds(tmp_path):
+    """The Organization lookup finding a Customer does not end the resolution."""
+    fake = site()
+    registry = registry_with_customer(tmp_path)
+    fake.rows[CUSTOMER].append(
+        {
+            "name": "CUST-0005",
+            "customer_name": CUSTOMER_NAME,
+            "crm_deal": "",
+            CUSTOMER_ORGANIZATION_FIELD: ORGANIZATION,
+        }
+    )
+
+    provision(fake, registry)
+
+    reads = identity_reads(fake)
+    assert any(CUSTOMER_ORGANIZATION_FIELD in read for read in reads)
+    assert any("crm_deal" in read for read in reads)
+
+
+def test_both_identity_lookups_run_when_the_organization_lookup_finds_nothing(tmp_path):
+    fake = site()
+    registry = registry_with_customer(tmp_path)
+
+    provision(fake, registry)
+
+    reads = identity_reads(fake)
+    assert any(CUSTOMER_ORGANIZATION_FIELD in read for read in reads)
+    assert any("crm_deal" in read for read in reads)
+
+
+def test_matching_sources_resolve_to_the_same_customer(tmp_path):
+    fake = site()
+    registry = registry_with_customer(tmp_path)
+    fake.rows[CUSTOMER].append(
+        {
+            "name": "CUST-0005",
+            "customer_name": CUSTOMER_NAME,
+            "crm_deal": DEAL,
+            CUSTOMER_ORGANIZATION_FIELD: ORGANIZATION,
+        }
+    )
+
+    returned = provision(fake, registry)
+
+    assert returned.agency.erpnext_customer == "CUST-0005"
+    assert len(customer_rows(fake)) == 1
+
+
+def test_a_deal_reference_that_disagrees_with_the_identity_lookup_is_refused(tmp_path):
+    fake = site()
+    registry = registry_with_customer(tmp_path)
+    fake.rows[CUSTOMER].append(
+        {
+            "name": "CUST-0005",
+            "customer_name": CUSTOMER_NAME,
+            "crm_deal": "",
+            CUSTOMER_ORGANIZATION_FIELD: ORGANIZATION,
+        }
+    )
+    fake.rows[CUSTOMER].append(
+        {"name": "CUST-0006", "customer_name": "Other", "crm_deal": "", CUSTOMER_ORGANIZATION_FIELD: OTHER_ORGANIZATION}
+    )
+    deal_row(fake)[ERP_NEXT_CUSTOMER_FIELD] = "CUST-0006"
+
+    with pytest.raises(CustomerLinkConflict):
+        provision(fake, registry)
+
+    assert customer_writes(fake) == []
+    assert deal_row(fake)[ERP_NEXT_CUSTOMER_FIELD] == "CUST-0006"
+
+
+def test_a_registry_reference_that_disagrees_with_the_identity_lookup_is_refused(tmp_path):
+    fake = site()
+    registry = registry_with_customer(tmp_path)
+    fake.rows[CUSTOMER].append(
+        {
+            "name": "CUST-0005",
+            "customer_name": CUSTOMER_NAME,
+            "crm_deal": "",
+            CUSTOMER_ORGANIZATION_FIELD: ORGANIZATION,
+        }
+    )
+    fake.rows[CUSTOMER].append(
+        {"name": "CUST-0006", "customer_name": "Other", "crm_deal": "", CUSTOMER_ORGANIZATION_FIELD: OTHER_ORGANIZATION}
+    )
+    # The platform's own binding names another Customer.
+    current = registry.get(CUSTOMER_ID)
+    registry.add(replace(current, agency=AgencyReferences(erpnext_customer="CUST-0006")))
+
+    with pytest.raises(CustomerLinkConflict):
+        provision(fake, registry)
+
+    assert customer_writes(fake) == []
 
 
 # -- 11: the competing CRM hook is refused -----------------------------
