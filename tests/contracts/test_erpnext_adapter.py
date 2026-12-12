@@ -26,6 +26,7 @@ from finance_platform.domain.idempotency import (
     fingerprint_of,
 )
 from tests.harness import PermissiveAuthorizer
+from finance_platform.security.policy import OperationNotPermitted
 from tests.fakes import FakeErpNextSite
 
 
@@ -78,13 +79,14 @@ def client(
     timeout: float = 5.0,
     api_version: str = "v2",
     idempotency_store: InMemoryIdempotencyStore | None = None,
+    authorizer=None,
 ) -> ErpNextClient:
     return ErpNextClient(
         "https://erp.example.test",
         api_key="key",
         api_secret="secret",
         api_version=api_version,
-        authorizer=PermissiveAuthorizer(),
+        authorizer=authorizer or PermissiveAuthorizer(),
         company_binding=ErpNextCompanyBinding(
             customer_id="cust-a", site="acme.frappe.test", site_base_url="https://erp.example.test",
             secret_path="customers/cust-a/erpnext", legal_entity="ATL",
@@ -1150,3 +1152,159 @@ def test_create_response_missing_business_identity_field_is_uncertain_and_not_re
         if method == "POST" and path == "/api/resource/Purchase Invoice"
     ]
     assert len(create_posts) == 1
+
+class ReadOnlyCustomerAuthorizer(PermissiveAuthorizer):
+    """Allow invoice matching but refuse the later create before any HTTP request."""
+
+    def authorize(self, operation: str) -> None:
+        if operation == "erpnext.create_draft":
+            raise OperationNotPermitted("this authority grants reads but not draft creation")
+
+
+@pytest.mark.parametrize(
+    "response_mode",
+    [
+        "missing-company",
+        "foreign-company",
+        "missing-docstatus",
+        "boolean-docstatus",
+        "string-docstatus",
+        "submitted-docstatus",
+        "missing-data-envelope",
+        "malformed-data-envelope",
+        "non-json-body",
+    ],
+    ids=[
+        "missing-company",
+        "foreign-company",
+        "missing-docstatus",
+        "boolean-docstatus",
+        "string-docstatus",
+        "submitted-docstatus",
+        "missing-data",
+        "data-is-not-an-object",
+        "non-json",
+    ],
+)
+def test_successful_create_with_unverifiable_response_is_uncertain_and_reconciled(response_mode):
+    store = InMemoryIdempotencyStore()
+    site = FakeErpNextSite()
+    original = site.handle
+
+    def handle(request):
+        response = original(request)
+        if request.method != "POST" or request.url.path != "/api/resource/Purchase Invoice":
+            return response
+
+        # FakeErpNextSite._create has already persisted the valid Purchase Invoice. Only
+        # the response travelling back to this client is corrupted or made unverifiable.
+        if response_mode == "non-json-body":
+            return httpx.Response(response.status_code, text="not a JSON response")
+        if response_mode == "missing-data-envelope":
+            return httpx.Response(response.status_code, json={"message": "created"})
+        if response_mode == "malformed-data-envelope":
+            return httpx.Response(response.status_code, json={"data": []})
+
+        returned = dict(response.json()["data"])
+        if response_mode == "missing-company":
+            returned.pop("company", None)
+        elif response_mode == "foreign-company":
+            returned["company"] = "Other Company"
+        elif response_mode == "missing-docstatus":
+            returned.pop("docstatus", None)
+        elif response_mode == "boolean-docstatus":
+            returned["docstatus"] = True
+        elif response_mode == "string-docstatus":
+            returned["docstatus"] = "0"
+        elif response_mode == "submitted-docstatus":
+            returned["docstatus"] = 1
+        else:  # pragma: no cover - protects the fixture if the parameter list is edited
+            raise AssertionError(f"unhandled response mode: {response_mode}")
+        return httpx.Response(response.status_code, json={"data": returned})
+
+    site.handle = handle
+    erp = client(site, idempotency_store=store)
+    document = payload().to_erpnext_document()
+    key = f"post-response-validation-{response_mode}"
+
+    # The first call must not return a DraftResult at all: HTTP 200 does not prove that the
+    # response carries a document whose Company and lifecycle can be trusted.
+    with pytest.raises(TransientError, match="successful HTTP response failed validation") as raised:
+        erp.ensure_draft(
+            "Purchase Invoice", document, match_filters=[], idempotency_key=key
+        )
+    assert raised.value.retryable is True
+    assert raised.value.operation == "create Purchase Invoice response validation"
+
+    record = store.get(key)
+    assert record is not None and record.state is OperationState.UNCERTAIN
+    assert len(site.documents) == 1
+    persisted = next(iter(site.documents.values()))
+    assert persisted["doctype"] == "Purchase Invoice"
+    assert persisted["company"] == "Acme Trading LLC"
+    assert persisted["docstatus"] == 0
+    assert persisted["bill_no"] == "INV-1"
+    assert persisted["supplier"] == "SUP-1"
+    document_name = persisted["name"]
+
+    create_posts = [
+        path for method, path in site.requests
+        if method == "POST" and path == "/api/resource/Purchase Invoice"
+    ]
+    assert len(create_posts) == 1
+
+    # The stored document remains readable. A retry may leave UNCERTAIN only after the
+    # complete-match contract and a fresh authorized GET prove that exact same invoice.
+    read_back = erp.get_document("Purchase Invoice", document_name)
+    assert read_back["name"] == document_name
+    assert read_back["bill_no"] == "INV-1"
+    assert read_back["supplier"] == "SUP-1"
+
+    fresh_key_result = erp.ensure_draft(
+        "Purchase Invoice", document, match_filters=[],
+        idempotency_key=f"{key}-fresh-key",
+    )
+    assert fresh_key_result.created is False
+    assert fresh_key_result.document["name"] == document_name
+    assert store.get(key).state is OperationState.UNCERTAIN
+
+    same_key_result = erp.ensure_draft(
+        "Purchase Invoice", document, match_filters=[], idempotency_key=key
+    )
+    assert same_key_result.created is False
+    assert same_key_result.document["name"] == document_name
+    assert store.get(key).state is OperationState.SUCCEEDED
+    assert store.get(key).remote_ref == document_name
+    assert len(site.documents) == 1
+    create_posts = [
+        path for method, path in site.requests
+        if method == "POST" and path == "/api/resource/Purchase Invoice"
+    ]
+    assert len(create_posts) == 1
+
+
+def test_create_authorization_refused_before_post_is_failed_not_uncertain():
+    store = InMemoryIdempotencyStore()
+    site = FakeErpNextSite()
+    erp = client(
+        site,
+        idempotency_store=store,
+        authorizer=ReadOnlyCustomerAuthorizer(),
+    )
+    key = "create-authorization-refused-before-send"
+
+    with pytest.raises(ErpRequestRefused, match="authorization was refused before the request was sent") as raised:
+        erp.ensure_draft(
+            "Purchase Invoice",
+            payload().to_erpnext_document(),
+            match_filters=[],
+            idempotency_key=key,
+        )
+
+    assert isinstance(raised.value.__cause__, OperationNotPermitted)
+    record = store.get(key)
+    assert record is not None and record.state is OperationState.FAILED
+    assert site.match_requests
+    assert not [path for method, path in site.requests if method == "POST"]
+    assert len(site.documents) == 0
+
