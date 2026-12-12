@@ -156,7 +156,7 @@ def _require_transactional_storage(doctype):
 @frappe.whitelist(methods=["POST"])
 def conditional_update(doctype=None, name=None, values=None, company=None):
     """Lock, check, and change one Company-scoped document in a single transaction."""
-    if doctype not in ALLOWED_DOCTYPES:
+    if not isinstance(doctype, str) or doctype not in ALLOWED_DOCTYPES:
         _refuse(f"{doctype!r} is not a DocType this endpoint updates")
     if not isinstance(name, str) or not name.strip():
         _refuse("a conditional update must name the document it updates")
@@ -164,6 +164,8 @@ def conditional_update(doctype=None, name=None, values=None, company=None):
         _refuse("a conditional update must name the Company it acts for")
     if not isinstance(values, dict) or not values:
         _refuse("a conditional update must carry the fields it changes")
+    if not all(isinstance(field, str) and field for field in values):
+        _refuse("a conditional update must use non-empty string field names")
 
     immutable = sorted(set(values) & IMMUTABLE_FIELDS)
     if immutable:
