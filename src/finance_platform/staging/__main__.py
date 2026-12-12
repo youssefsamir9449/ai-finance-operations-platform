@@ -175,7 +175,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         except ValueError as exc:
             print(f"refused: {exc}", file=sys.stderr)
             return 1
-        undone = deploy_module.rollback(journal, operator=operator, dry_run=args.dry_run)
+        try:
+            undone = deploy_module.rollback(journal, operator=operator, dry_run=args.dry_run)
+        except (SiteUnavailable, deploy_module.ProvisioningRequired) as exc:
+            print(f"refused: rollback not confirmed: {exc}", file=sys.stderr)
+            return 1
         for step in undone:
             print(f"undone: {step}")
         if not undone:

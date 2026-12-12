@@ -240,16 +240,26 @@ The extension validates both maps, then compares every target's exact roles and 
 Permission rows (identity and all behavior fields) before making the first mutation. A missing, extra,
 malformed, renamed, or changed row, or a changed role set, raises HTTP 409 with the affected user and
 difference. No target is changed if any user conflicts. The caller surfaces that conflict as a failed
-rollback and leaves the journal intact for operator reconciliation.
+rollback and leaves the journal intact for operator reconciliation. The CLI prints expected
+`SiteUnavailable` and `ProvisioningRequired` rollback refusals to standard error, preserves the actual
+Site conflict detail, and exits with code `1` without reporting success or printing a traceback.
+The journal remains available for inspection and reconciliation. A non-conflict Site failure does not
+by itself prove that a mutation did not occur; the operator must use the reported state and journal to
+reconcile before retrying.
 
 The compare and restore run inside one Frappe request transaction. For MariaDB, the endpoint requires
 `tabUser`, `tabHas Role` and `tabUser Permission` to use InnoDB and the transaction isolation to be
-`REPEATABLE READ`; it locks target User rows and performs current locking reads of role and Company
-permission rows. The `User Permission.user` index range is locked with `FOR UPDATE` next-key locking.
-For PostgreSQL, it requires `READ COMMITTED` and takes `SHARE ROW EXCLUSIVE` locks on all three tables
-before the current-state reads. These locks remain held through the Site request's commit. Other
-database engines, storage engines, or isolation levels are refused before mutation. This is the
-conflict-safety boundary actually implemented; no live Site test has yet verified it.
+`REPEATABLE READ`. Before locking reads, it inspects `information_schema.statistics` in the active
+database and verifies the table, schema, index name, index type and indexed-column order. It selects a
+usable BTREE index whose leading column is `user` deterministically, validates the identifier before
+quoting it in `FORCE INDEX`, and uses that index for the `FOR UPDATE` next-key range read. The
+implementation does not assume a fixed index name such as `user` or `user_index`; missing,
+malformed, ambiguous or unsuitable metadata causes rollback to be refused before mutation. For
+PostgreSQL, it requires `READ COMMITTED` and takes `SHARE ROW EXCLUSIVE` locks on all three tables
+before the current-state reads; that locking path remains distinct and unchanged. These locks remain
+held through the Site request's commit. Other database engines, storage engines, or isolation levels
+are refused before mutation. This is the implemented conflict-safety boundary; no live Site test has
+yet verified it.
 
 After a successful restore, the endpoint returns its restored state and the caller obtains a separate
 `user_state` read-back and compares it with the original snapshot. If the Site is already at the original

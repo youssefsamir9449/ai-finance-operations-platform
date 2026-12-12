@@ -91,6 +91,151 @@ def test_rollback_without_a_journal_refuses(config_path, tmp_path):
     ) == 1
 
 
+
+
+def _rollback_journal_file(tmp_path: Path) -> Path:
+    from finance_platform.staging.deploy import APPLY_PERMISSIONS, CONFIRMED, Journal, JournalEntry
+
+    snapshot = {
+        "integration@example.test": {
+            "roles": ["Accounts User"],
+            "company_permissions": [],
+        }
+    }
+    journal = Journal(
+        site="https://staging.example.test",
+        extension="finance_platform_staging",
+        extension_version="0.2.0",
+        entries=(
+            JournalEntry(
+                step=APPLY_PERMISSIONS,
+                method="finance_platform_staging.api.apply_permissions",
+                params={},
+                state=CONFIRMED,
+                readback=snapshot,
+            ),
+        ),
+        snapshot=snapshot,
+    )
+    path = tmp_path / "journal.json"
+    path.write_text(json.dumps(journal.to_json()), encoding="utf-8")
+    return path
+
+
+def _patch_rollback_command(monkeypatch, tmp_path, operator, rollback):
+    from finance_platform.staging import deploy as deploy_module
+
+    path = tmp_path / "journal.json"
+    path.write_text("{}", encoding="utf-8")
+    _patched(monkeypatch, operator=operator)
+    monkeypatch.setattr(deploy_module, "load_journal", lambda _: object())
+    monkeypatch.setattr(deploy_module, "rollback", rollback)
+    return path
+
+
+def test_rollback_cas_conflict_is_a_controlled_refusal(config_path, tmp_path, monkeypatch, capsys):
+    from finance_platform.staging.site import SiteUnavailable
+
+    conflict = SiteUnavailable(
+        "finance_platform_staging.api.restore_state answered 409: "
+        "RollbackConflictError: rollback conflict; no Site state was modified: "
+        "user@example.test: roles changed"
+    )
+
+    def refuse(*args, **kwargs):
+        raise conflict
+
+    journal = _patch_rollback_command(monkeypatch, tmp_path, object(), refuse)
+    result = main(["--config", str(config_path), "rollback", "--journal", str(journal)])
+    captured = capsys.readouterr()
+
+    assert result == 1
+    assert "refused: rollback not confirmed:" in captured.err
+    assert "answered 409" in captured.err
+    assert "user@example.test: roles changed" in captured.err
+    assert "Traceback" not in captured.err
+    assert "undone:" not in captured.out
+    assert "nothing to undo" not in captured.out
+
+
+def test_rollback_site_unavailable_is_a_controlled_refusal(config_path, tmp_path, monkeypatch, capsys):
+    from finance_platform.staging.site import SiteUnavailable
+
+    def refuse(*args, **kwargs):
+        raise SiteUnavailable("restore_state: ConnectError")
+
+    journal = _patch_rollback_command(monkeypatch, tmp_path, object(), refuse)
+    result = main(["--config", str(config_path), "rollback", "--journal", str(journal)])
+    captured = capsys.readouterr()
+
+    assert result == 1
+    assert "ConnectError" in captured.err
+    assert "Traceback" not in captured.err
+    assert "undone:" not in captured.out
+
+
+def test_rollback_provisioning_requirement_is_a_controlled_refusal(
+    config_path, tmp_path, monkeypatch, capsys
+):
+    from finance_platform.staging.deploy import ProvisioningRequired
+
+    error = ProvisioningRequired(
+        "finance_platform_staging", "0.2.0", "the Site reports version 0.1.0"
+    )
+
+    def refuse(*args, **kwargs):
+        raise error
+
+    journal = _patch_rollback_command(monkeypatch, tmp_path, object(), refuse)
+    result = main(["--config", str(config_path), "rollback", "--journal", str(journal)])
+    captured = capsys.readouterr()
+
+    assert result == 1
+    assert "version 0.1.0" in captured.err
+    assert "operator step:" not in captured.err
+    assert "Traceback" not in captured.err
+    assert "undone:" not in captured.out
+
+
+def test_rollback_success_keeps_its_normal_output(config_path, tmp_path, monkeypatch, capsys):
+    def succeed(*args, **kwargs):
+        return ["apply_permissions -> restore_state: restored 1 user(s)"]
+
+    journal = _patch_rollback_command(monkeypatch, tmp_path, object(), succeed)
+    result = main(["--config", str(config_path), "rollback", "--journal", str(journal)])
+    captured = capsys.readouterr()
+
+    assert result == 0
+    assert "undone: apply_permissions -> restore_state: restored 1 user(s)" in captured.out
+    assert not captured.err
+
+
+def test_rollback_dry_run_stays_non_mutating_and_successful(config_path, tmp_path, monkeypatch, capsys):
+    journal = _rollback_journal_file(tmp_path)
+    _patched(monkeypatch, operator=None)
+
+    result = main([
+        "--config", str(config_path), "--offline", "rollback",
+        "--journal", str(journal), "--dry-run",
+    ])
+    captured = capsys.readouterr()
+
+    assert result == 0
+    assert "not sent" in captured.out
+    assert not captured.err
+
+
+def test_rollback_does_not_swallow_unexpected_programming_errors(
+    config_path, tmp_path, monkeypatch
+):
+    def broken(*args, **kwargs):
+        raise RuntimeError("unexpected programming defect")
+
+    journal = _patch_rollback_command(monkeypatch, tmp_path, object(), broken)
+    with pytest.raises(RuntimeError, match="unexpected programming defect"):
+        main(["--config", str(config_path), "rollback", "--journal", str(journal)])
+
+
 def test_a_configuration_with_a_literal_secret_is_refused_before_anything_runs(tmp_path, capsys):
     raw = json.loads(TEMPLATE.read_text(encoding="utf-8"))
     raw["users"][0]["password"] = "hunter2"

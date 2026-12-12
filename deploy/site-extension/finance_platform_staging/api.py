@@ -12,6 +12,8 @@ DocType, field list, document payload, or arbitrary operation is accepted.
 """
 
 import json
+import re
+from collections.abc import Mapping
 
 import frappe
 
@@ -433,10 +435,123 @@ def _validated_restore_state(raw, label, allowlist):
     return validated
 
 
-def _read_locked_restore_state(users):
+
+
+def _discover_user_permission_user_index():
+    """Find a verified BTREE index whose leading column is user in this Site's schema."""
+    try:
+        rows = frappe.db.sql(
+            "SELECT DATABASE() AS current_schema, TABLE_SCHEMA AS table_schema, "
+            "TABLE_NAME AS table_name, INDEX_NAME AS index_name, "
+            "SEQ_IN_INDEX AS seq_in_index, COLUMN_NAME AS column_name, "
+            "INDEX_TYPE AS index_type "
+            "FROM information_schema.STATISTICS "
+            "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'tabUser Permission' "
+            "ORDER BY INDEX_NAME, SEQ_IN_INDEX",
+            as_dict=True,
+        )
+    except Exception as exc:
+        _refuse(
+            "conflict-safe rollback could not inspect MariaDB User Permission index metadata "
+            f"({type(exc).__name__}); no Site state was modified",
+            frappe.ValidationError,
+        )
+
+    if not isinstance(rows, (list, tuple)) or not rows:
+        _refuse(
+            "conflict-safe rollback requires a usable tabUser Permission index whose leading "
+            "column is user; index metadata is empty",
+            frappe.ValidationError,
+        )
+
+    indexes = {}
+    index_types = {}
+    for row in rows:
+        if not isinstance(row, Mapping):
+            _refuse(
+                "MariaDB User Permission index metadata is malformed; no Site state was modified",
+                frappe.ValidationError,
+            )
+        current_schema = row.get("current_schema")
+        table_schema = row.get("table_schema")
+        table_name = row.get("table_name")
+        index_name = row.get("index_name")
+        sequence = row.get("seq_in_index")
+        column_name = row.get("column_name")
+        index_type = row.get("index_type")
+        if (
+            not isinstance(current_schema, str)
+            or not current_schema.strip()
+            or table_schema != current_schema
+            or table_name != "tabUser Permission"
+            or not isinstance(index_name, str)
+            or not re.fullmatch(r"[A-Za-z0-9_]{1,64}", index_name)
+            or isinstance(sequence, bool)
+            or not isinstance(sequence, int)
+            or sequence < 1
+            or not isinstance(column_name, str)
+            or not column_name
+            or not isinstance(index_type, str)
+            or not index_type.strip()
+        ):
+            _refuse(
+                "MariaDB User Permission index metadata is malformed or contains an unsafe "
+                "index identifier; no Site state was modified",
+                frappe.ValidationError,
+            )
+        normalized_type = index_type.upper()
+        if index_name in index_types and index_types[index_name] != normalized_type:
+            _refuse(
+                "MariaDB User Permission index metadata is ambiguous; no Site state was modified",
+                frappe.ValidationError,
+            )
+        index_types[index_name] = normalized_type
+        columns = indexes.setdefault(index_name, {})
+        if sequence in columns:
+            _refuse(
+                "MariaDB User Permission index metadata is ambiguous; no Site state was modified",
+                frappe.ValidationError,
+            )
+        columns[sequence] = column_name
+
+    candidates = []
+    for index_name, columns in indexes.items():
+        if sorted(columns) != list(range(1, len(columns) + 1)):
+            _refuse(
+                "MariaDB User Permission index metadata has an incomplete column sequence; "
+                "no Site state was modified",
+                frappe.ValidationError,
+            )
+        if columns.get(1) == "user" and index_types[index_name] == "BTREE":
+            candidates.append(index_name)
+
+    if not candidates:
+        _refuse(
+            "conflict-safe rollback requires a usable BTREE index on tabUser Permission "
+            "whose leading column is user; none was found",
+            frappe.ValidationError,
+        )
+    if len({name.casefold() for name in candidates}) != len(candidates):
+        _refuse(
+            "MariaDB User Permission index metadata contains ambiguous index names; "
+            "no Site state was modified",
+            frappe.ValidationError,
+        )
+    return sorted(candidates, key=lambda name: (name.casefold(), name))[0]
+
+
+def _read_locked_restore_state(users, *, user_permission_index=None):
     """Read latest roles/permission rows using locking reads, not a stale RR snapshot."""
     placeholders = ", ".join(["%s"] * len(users))
     if frappe.db.db_type == "mariadb":
+        if (
+            not isinstance(user_permission_index, str)
+            or not re.fullmatch(r"[A-Za-z0-9_]{1,64}", user_permission_index)
+        ):
+            _refuse(
+                "conflict-safe rollback has no safely validated User Permission user index",
+                frappe.ValidationError,
+            )
         role_rows = frappe.db.sql(
             "SELECT `parent`, `role` FROM `tabHas Role` "
             f"WHERE `parent` IN ({placeholders}) "
@@ -448,7 +563,7 @@ def _read_locked_restore_state(users):
         permission_rows = frappe.db.sql(
             "SELECT `name`, `user`, `allow`, `for_value`, "
             "`apply_to_all_doctypes`, `applicable_for`, `is_default`, `hide_descendants` "
-            "FROM `tabUser Permission` FORCE INDEX (`user`) "
+            f"FROM `tabUser Permission` FORCE INDEX (`{user_permission_index}`) "
             f"WHERE `user` IN ({placeholders}) AND `allow` = 'Company' "
             "ORDER BY `user`, `name` FOR UPDATE",
             tuple(users),
@@ -553,6 +668,7 @@ def _lock_restore_targets(users, permission_names):
                 frappe.ValidationError,
             )
 
+        permission_index = _discover_user_permission_user_index()
         locked_users = frappe.db.sql(
             f"SELECT `name` FROM `tabUser` WHERE `name` IN ({placeholders}) FOR UPDATE",
             tuple(users),
@@ -571,7 +687,7 @@ def _lock_restore_targets(users, permission_names):
                 tuple(permission_names),
                 as_dict=True,
             )
-        return
+        return permission_index
 
     if db_type == "postgres":
         isolation_rows = frappe.db.sql("SHOW transaction_isolation", as_dict=True)
@@ -598,7 +714,7 @@ def _lock_restore_targets(users, permission_names):
                 "rollback conflict: one or more integration User records changed or disappeared; "
                 "no Site state was modified"
             )
-        return
+        return None
 
     _refuse(
         f"conflict-safe rollback is unsupported on database engine {db_type or 'unknown'}; "
@@ -648,7 +764,7 @@ def restore_state(state=None, expected_current=None):
             for row in state_by_user["company_permissions"]
         }
     )
-    _lock_restore_targets(users, permission_names)
+    permission_index = _lock_restore_targets(users, permission_names)
 
     # Read permission-name collisions with a locking/current read after taking the engine locks.
     if permission_names:
@@ -675,7 +791,7 @@ def restore_state(state=None, expected_current=None):
     # This read and every mutation below run in this same Frappe request transaction while the
     # engine-specific locks remain held. Frappe commits only after the request succeeds and rolls
     # back the transaction when this method raises.
-    actual = _read_locked_restore_state(users)
+    actual = _read_locked_restore_state(users, user_permission_index=permission_index)
     conflicts = _rollback_conflicts(actual, expected)
     if conflicts:
         _raise_rollback_conflict(
@@ -704,5 +820,5 @@ def restore_state(state=None, expected_current=None):
                 values["doctype"] = "User Permission"
                 frappe.get_doc(values).insert(ignore_permissions=True, set_name=row["name"])
 
-    restored = _read_locked_restore_state(users)
+    restored = _read_locked_restore_state(users, user_permission_index=permission_index)
     return {"restored": restored}

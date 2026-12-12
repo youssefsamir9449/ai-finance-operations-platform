@@ -131,8 +131,12 @@ The client preserves and reports the conflict; an operator must inspect and reco
 
 Database locking is deliberately bounded to verified configurations:
 - MariaDB: `tabUser`, `tabHas Role` and `tabUser Permission` must use InnoDB and the session must be
-  `REPEATABLE READ`. The endpoint locks parent User rows, uses locking reads for Has Role rows, and
-  uses `FOR UPDATE` current/next-key reads on the indexed User Permission `user` range.
+  `REPEATABLE READ`. Before locking reads, the endpoint inspects the active database's
+  `information_schema.statistics` metadata and deterministically selects a valid BTREE index whose
+  leading column is `user`. It validates the index identifier before using it in `FORCE INDEX`; no
+  suitable, malformed or ambiguous metadata causes fail-closed refusal before mutation. No fixed index
+  name is assumed. The endpoint then locks parent User rows, uses locking reads for Has Role rows, and
+  performs `FOR UPDATE` current/next-key reads on the discovered User Permission `user` range.
 - PostgreSQL: the session must be `READ COMMITTED`; the endpoint takes
   `SHARE ROW EXCLUSIVE` locks on User, Has Role and User Permission before reading current state.
 

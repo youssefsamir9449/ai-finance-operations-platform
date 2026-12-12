@@ -1436,7 +1436,10 @@ def test_frappe_15_get_versions_metadata_and_single_version_source(monkeypatch):
         sys.modules.pop("finance_platform_staging", None)
 
 
-def _load_site_extension_api(monkeypatch, initial_state, *, db_type="mariadb", isolation="REPEATABLE-READ"):
+def _load_site_extension_api(
+    monkeypatch, initial_state, *, db_type="mariadb", isolation="REPEATABLE-READ",
+    index_rows=None, engine_rows=None,
+):
     import importlib
     import sys
     import types
@@ -1455,6 +1458,22 @@ def _load_site_extension_api(monkeypatch, initial_state, *, db_type="mariadb", i
     class FakeDB:
         def __init__(self):
             self.db_type = db_type
+            self.index_rows = index_rows if index_rows is not None else [
+                {
+                    "current_schema": "staging_test",
+                    "table_schema": "staging_test",
+                    "table_name": "tabUser Permission",
+                    "index_name": "user",
+                    "seq_in_index": 1,
+                    "column_name": "user",
+                    "index_type": "BTREE",
+                }
+            ]
+            self.engine_rows = engine_rows if engine_rows is not None else [
+                {"table_name": "tabUser", "engine": "InnoDB"},
+                {"table_name": "tabHas Role", "engine": "InnoDB"},
+                {"table_name": "tabUser Permission", "engine": "InnoDB"},
+            ]
 
         def exists(self, doctype, name):
             if doctype == "User":
@@ -1467,12 +1486,10 @@ def _load_site_extension_api(monkeypatch, initial_state, *, db_type="mariadb", i
             events.append(("sql", normalized))
             if "@@transaction_isolation" in normalized:
                 return [{"isolation": isolation}]
+            if "information_schema.STATISTICS" in normalized:
+                return self.index_rows
             if "information_schema.TABLES" in normalized:
-                return [
-                    {"table_name": "tabUser", "engine": "InnoDB"},
-                    {"table_name": "tabHas Role", "engine": "InnoDB"},
-                    {"table_name": "tabUser Permission", "engine": "InnoDB"},
-                ]
+                return self.engine_rows
             if normalized.startswith("SHOW transaction_isolation"):
                 return [{"transaction_isolation": isolation}]
             if normalized.startswith("LOCK TABLE"):
@@ -1637,6 +1654,243 @@ def _cas_fixture_states():
         },
     }
     return original, expected_current
+
+
+
+
+def _user_permission_index_rows(indexes):
+    return [
+        {
+            "current_schema": "staging_test",
+            "table_schema": "staging_test",
+            "table_name": "tabUser Permission",
+            "index_name": index_name,
+            "seq_in_index": sequence,
+            "column_name": column_name,
+            "index_type": "BTREE",
+        }
+        for index_name, columns in indexes
+        for sequence, column_name in enumerate(columns, start=1)
+    ]
+
+
+@pytest.mark.parametrize("index_name", ["user", "user_index", "permission_user_owner"])
+def test_site_restore_uses_the_discovered_leading_user_index(monkeypatch, index_name):
+    original, expected_current = _cas_fixture_states()
+    api, state, events = _load_site_extension_api(
+        monkeypatch,
+        expected_current,
+        index_rows=_user_permission_index_rows([(index_name, ["user", "allow"])]),
+    )
+
+    result = api.restore_state(
+        state=json.dumps(original),
+        expected_current=json.dumps(expected_current),
+    )
+
+    assert result == {"restored": original}
+    locking_reads = [
+        query for kind, query in events
+        if kind == "sql" and "FORCE INDEX" in query
+    ]
+    expected_hint = "FORCE INDEX (" + chr(96) + index_name + chr(96) + ")"
+    assert len(locking_reads) == 2
+    assert all(expected_hint in query and "FOR UPDATE" in query for query in locking_reads)
+
+
+def test_site_restore_chooses_a_leading_user_index_deterministically(monkeypatch):
+    original, expected_current = _cas_fixture_states()
+    api, state, events = _load_site_extension_api(
+        monkeypatch,
+        expected_current,
+        index_rows=_user_permission_index_rows([
+            ("z_user_lookup", ["user"]),
+            ("a_user_lookup", ["user", "allow"]),
+        ]),
+    )
+
+    api.restore_state(
+        state=json.dumps(original),
+        expected_current=json.dumps(expected_current),
+    )
+
+    locking_reads = [
+        query for kind, query in events
+        if kind == "sql" and "FORCE INDEX" in query
+    ]
+    expected_hint = "FORCE INDEX (" + chr(96) + "a_user_lookup" + chr(96) + ")"
+    assert len(locking_reads) == 2
+    assert all(expected_hint in query for query in locking_reads)
+
+
+def test_site_restore_refuses_an_index_where_user_is_not_the_leading_column(monkeypatch):
+    original, expected_current = _cas_fixture_states()
+    api, state, events = _load_site_extension_api(
+        monkeypatch,
+        expected_current,
+        index_rows=_user_permission_index_rows([
+            ("company_then_user", ["company", "user"]),
+        ]),
+    )
+    before = json.loads(json.dumps(state))
+
+    with pytest.raises(api.frappe.ValidationError, match="leading column is user"):
+        api.restore_state(
+            state=json.dumps(original),
+            expected_current=json.dumps(expected_current),
+        )
+
+    assert state == before
+    assert not any(event[0] in {"user.save", "permission.delete", "permission.insert"}
+                   for event in events)
+    assert not any(("FROM " + chr(96) + "tabUser" + chr(96)) in event[1]
+                   for event in events if event[0] == "sql")
+    assert not any("FORCE INDEX" in event[1] for event in events if event[0] == "sql")
+
+
+def test_site_restore_refuses_when_no_leading_user_index_exists(monkeypatch):
+    original, expected_current = _cas_fixture_states()
+    api, state, events = _load_site_extension_api(
+        monkeypatch,
+        expected_current,
+        index_rows=_user_permission_index_rows([("owner_lookup", ["owner"])]),
+    )
+    before = json.loads(json.dumps(state))
+
+    with pytest.raises(api.frappe.ValidationError, match="leading column is user"):
+        api.restore_state(
+            state=json.dumps(original),
+            expected_current=json.dumps(expected_current),
+        )
+
+    assert state == before
+    assert not any(event[0] in {"user.save", "permission.delete", "permission.insert"}
+                   for event in events)
+    assert not any(("FROM " + chr(96) + "tabUser" + chr(96)) in event[1]
+                   for event in events if event[0] == "sql")
+
+
+@pytest.mark.parametrize(
+    "corruption",
+    ["wrong_schema", "missing_column", "missing_index_type", "duplicate_sequence"],
+)
+def test_site_restore_refuses_malformed_or_ambiguous_index_metadata(monkeypatch, corruption):
+    original, expected_current = _cas_fixture_states()
+    rows = _user_permission_index_rows([("user_lookup", ["user", "allow"])])
+    if corruption == "wrong_schema":
+        rows[0]["table_schema"] = "another_site"
+    elif corruption == "missing_column":
+        del rows[0]["column_name"]
+    elif corruption == "missing_index_type":
+        del rows[0]["index_type"]
+    else:
+        rows.append(dict(rows[0]))
+    api, state, events = _load_site_extension_api(
+        monkeypatch, expected_current, index_rows=rows
+    )
+    before = json.loads(json.dumps(state))
+
+    with pytest.raises(api.frappe.ValidationError, match="metadata"):
+        api.restore_state(
+            state=json.dumps(original),
+            expected_current=json.dumps(expected_current),
+        )
+
+    assert state == before
+    assert not any(event[0] in {"user.save", "permission.delete", "permission.insert"}
+                   for event in events)
+    assert not any("FORCE INDEX" in event[1] for event in events if event[0] == "sql")
+
+
+def test_site_restore_refuses_a_non_btree_leading_user_index(monkeypatch):
+    original, expected_current = _cas_fixture_states()
+    rows = _user_permission_index_rows([("user_hash_lookup", ["user"])])
+    rows[0]["index_type"] = "HASH"
+    api, state, events = _load_site_extension_api(
+        monkeypatch, expected_current, index_rows=rows
+    )
+
+    with pytest.raises(api.frappe.ValidationError, match="leading column is user"):
+        api.restore_state(
+            state=json.dumps(original),
+            expected_current=json.dumps(expected_current),
+        )
+
+    assert state == expected_current
+    assert not any(event[0] in {"user.save", "permission.delete", "permission.insert"}
+                   for event in events)
+
+
+def test_site_restore_never_interpolates_an_unsafe_index_identifier(monkeypatch):
+    original, expected_current = _cas_fixture_states()
+    unsafe_name = "user" + chr(96) + ") IGNORE INDEX (" + chr(96) + "PRIMARY"
+    api, state, events = _load_site_extension_api(
+        monkeypatch,
+        expected_current,
+        index_rows=_user_permission_index_rows([(unsafe_name, ["user"])]),
+    )
+    before = json.loads(json.dumps(state))
+
+    with pytest.raises(api.frappe.ValidationError, match="unsafe"):
+        api.restore_state(
+            state=json.dumps(original),
+            expected_current=json.dumps(expected_current),
+        )
+
+    queries = [event[1] for event in events if event[0] == "sql"]
+    assert not any("FORCE INDEX" in query for query in queries)
+    assert not any(unsafe_name in query for query in queries)
+    assert state == before
+    assert not any(event[0] in {"user.save", "permission.delete", "permission.insert"}
+                   for event in events)
+
+
+@pytest.mark.parametrize(
+    "table_name",
+    ["tabUser", "tabHas Role", "tabUser Permission"],
+)
+def test_site_restore_refuses_mariadb_non_innodb_tables_before_mutation(monkeypatch, table_name):
+    original, expected_current = _cas_fixture_states()
+    engines = [
+        {"table_name": name, "engine": "MyISAM" if name == table_name else "InnoDB"}
+        for name in ("tabUser", "tabHas Role", "tabUser Permission")
+    ]
+    api, state, events = _load_site_extension_api(
+        monkeypatch, expected_current, engine_rows=engines
+    )
+
+    with pytest.raises(api.frappe.ValidationError, match="requires tabUser"):
+        api.restore_state(
+            state=json.dumps(original),
+            expected_current=json.dumps(expected_current),
+        )
+
+    assert state == expected_current
+    assert not any("information_schema.STATISTICS" in event[1]
+                   for event in events if event[0] == "sql")
+    assert not any(event[0] in {"user.save", "permission.delete", "permission.insert"}
+                   for event in events)
+
+
+def test_site_restore_refuses_mariadb_isolation_other_than_repeatable_read(monkeypatch):
+    original, expected_current = _cas_fixture_states()
+    api, state, events = _load_site_extension_api(
+        monkeypatch, expected_current, isolation="READ-COMMITTED"
+    )
+
+    with pytest.raises(api.frappe.ValidationError, match="requires MariaDB InnoDB REPEATABLE READ"):
+        api.restore_state(
+            state=json.dumps(original),
+            expected_current=json.dumps(expected_current),
+        )
+
+    assert state == expected_current
+    assert not any("information_schema.TABLES" in event[1]
+                   for event in events if event[0] == "sql")
+    assert not any("information_schema.STATISTICS" in event[1]
+                   for event in events if event[0] == "sql")
+    assert not any(event[0] in {"user.save", "permission.delete", "permission.insert"}
+                   for event in events)
 
 
 def test_site_restore_compare_and_swap_restores_exact_snapshot_when_current_matches(monkeypatch):
