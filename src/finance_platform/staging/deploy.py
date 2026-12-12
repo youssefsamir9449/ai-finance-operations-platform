@@ -465,18 +465,22 @@ def _permission_changes(
     """Record permission identities created, removed or changed by a verified read-back."""
     changes: dict[str, Any] = {}
     for user in sorted(set(before) | set(after)):
-        old_state = before.get(user) or {}
-        new_state = after.get(user) or {}
-        old_roles = sorted(old_state.get("roles") or [])
-        new_roles = sorted(new_state.get("roles") or [])
+        old_state = before.get(user)
+        new_state = after.get(user)
+        old_state = old_state if isinstance(old_state, Mapping) else {}
+        new_state = new_state if isinstance(new_state, Mapping) else {}
+        old_roles = sorted(str(role) for role in old_state.get("roles") or [])
+        new_roles = sorted(str(role) for role in new_state.get("roles") or [])
+        old_permissions = old_state.get("company_permissions")
+        new_permissions = new_state.get("company_permissions")
         old_rows = {
             str(row["name"]): dict(row)
-            for row in old_state.get("company_permissions") or []
+            for row in (old_permissions if isinstance(old_permissions, list) else [])
             if isinstance(row, Mapping) and row.get("name")
         }
         new_rows = {
             str(row["name"]): dict(row)
-            for row in new_state.get("company_permissions") or []
+            for row in (new_permissions if isinstance(new_permissions, list) else [])
             if isinstance(row, Mapping) and row.get("name")
         }
         created = [new_rows[name] for name in sorted(set(new_rows) - set(old_rows))]
