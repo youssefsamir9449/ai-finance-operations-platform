@@ -66,6 +66,7 @@ def run(store: ApprovalStore, state, *, attempts: int = 8) -> ContentionResult: 
     barrier = threading.Barrier(attempts)
     winners: list[str] = []
     refused: list[str] = []
+    failures: list[BaseException] = []
     lock = threading.Lock()
 
     def claim(index: int) -> None:
@@ -89,14 +90,25 @@ def run(store: ApprovalStore, state, *, attempts: int = 8) -> ContentionResult: 
             with lock:
                 winners.append(label)
         except ConcurrentModification:
+            # The only expected refusal: another attempt claimed the approval first.
             with lock:
                 refused.append(label)
+        except BaseException as exc:  # noqa: BLE001 - recorded, then re-raised in the caller
+            # A storage failure is not a contention refusal. It is captured here so every worker can
+            # finish, and re-raised in the calling thread below: a store that could not answer must
+            # fail the check, never look like a store that answered "someone else won".
+            with lock:
+                failures.append(exc)
 
     threads = [threading.Thread(target=claim, args=(index,)) for index in range(attempts)]
     for thread in threads:
         thread.start()
     for thread in threads:
         thread.join()
+
+    if failures:
+        raise _worker_failure(failures)
+
     # The store is read again after every attempt has finished: this is the state a later reader
     # would see, not a value the claiming threads reported about themselves.
     final = store.get(state.approval_id)
@@ -112,6 +124,29 @@ def run(store: ApprovalStore, state, *, attempts: int = 8) -> ContentionResult: 
         persisted_claimed_by=getattr(claim, "claimed_by", None),
         problems=problems,
     )
+
+
+def _worker_failure(failures: list[BaseException]) -> BaseException:
+    """The failure to raise for the workers that failed, keeping the others diagnosable.
+
+    The first failure is raised as it was, so its type and traceback survive. When more than one
+    worker failed, the rest are attached to it rather than dropped: `additional_failures` always, and
+    a note where the interpreter supports one.
+    """
+    first = failures[0]
+    others = tuple(failures[1:])
+    if others:
+        summary = f"{len(failures)} contention workers failed; the others were: " + "; ".join(
+            f"{type(error).__name__}: {error}" for error in others
+        )
+        try:
+            first.additional_failures = others  # type: ignore[attr-defined]
+        except AttributeError:  # pragma: no cover - builtin exception types refuse attributes
+            pass
+        add_note = getattr(first, "add_note", None)
+        if callable(add_note):
+            add_note(summary)
+    return first
 
 
 def _persisted_problems(*, final, winners: tuple[str, ...]) -> tuple[str, ...]:  # type: ignore[no-untyped-def]

@@ -609,3 +609,94 @@ def test_a_connection_failure_is_a_store_unavailable_error(store, tmp_path, oper
         else:
             broken.create(state)
     assert isinstance(raised.value.__cause__, sqlite3.Error)
+
+
+# -- a worker failure is not a contention refusal ------------------------
+class _FailingWorker:
+    """A store that raises whatever it is told, from inside every claiming thread."""
+
+    durable = True
+
+    def __init__(self, seed, error) -> None:  # type: ignore[no-untyped-def]
+        self._seed = seed
+        self._error = error
+
+    def get(self, approval_id):  # type: ignore[no-untyped-def]
+        return self._seed
+
+    def compare_and_set(self, approval_id, **kw):  # type: ignore[no-untyped-def]
+        raise self._error
+
+
+def test_a_storage_failure_inside_a_worker_reaches_the_caller(store):
+    from finance_platform.domain.approvals import ApprovalStoreUnavailable
+    from finance_platform.storage.approval_contention import run
+
+    _svc, state = approved(store)
+    error = ApprovalStoreUnavailable("the approval store went away mid-check")
+    with pytest.raises(ApprovalStoreUnavailable) as raised:
+        run(_FailingWorker(state, error), state, attempts=3)
+    assert raised.value is error
+    assert "went away" in str(raised.value)
+
+
+def test_an_unexpected_worker_exception_reaches_the_caller(store):
+    from finance_platform.storage.approval_contention import run
+
+    _svc, state = approved(store)
+    with pytest.raises(RuntimeError, match="a bug in the store"):
+        run(_FailingWorker(state, RuntimeError("a bug in the store")), state, attempts=3)
+
+
+def test_a_worker_failure_is_never_counted_as_a_refusal(store):
+    from finance_platform.domain.approvals import ApprovalStoreUnavailable
+    from finance_platform.storage.approval_contention import run
+
+    _svc, state = approved(store)
+    result = None
+    with pytest.raises(ApprovalStoreUnavailable):
+        result = run(_FailingWorker(state, ApprovalStoreUnavailable("down")), state, attempts=3)
+    # No ContentionResult was produced at all: a failure cannot be read as "all attempts refused".
+    assert result is None
+
+
+def test_every_worker_failure_is_kept_when_several_fail(store):
+    from finance_platform.storage.approval_contention import run
+
+    _svc, state = approved(store)
+    with pytest.raises(RuntimeError) as raised:
+        run(_FailingWorker(state, RuntimeError("the same failure in every worker")), state, attempts=3)
+    others = getattr(raised.value, "additional_failures", ())
+    assert len(others) == 2
+    assert all(isinstance(error, RuntimeError) for error in others)
+
+
+def test_a_mixed_worker_outcome_still_propagates_the_failure(store):
+    """One worker winning does not excuse another worker's storage failure."""
+    from finance_platform.domain.approvals import ApprovalStoreUnavailable, ConcurrentModification
+    from finance_platform.storage.approval_contention import run
+
+    class Mixed:
+        durable = True
+
+        def __init__(self, seed) -> None:  # type: ignore[no-untyped-def]
+            self._seed = seed
+            self._seen = 0
+            self._lock = threading.Lock()
+
+        def get(self, approval_id):  # type: ignore[no-untyped-def]
+            return self._seed
+
+        def compare_and_set(self, approval_id, **kw):  # type: ignore[no-untyped-def]
+            with self._lock:
+                self._seen += 1
+                position = self._seen
+            if position == 1:
+                return self._seed
+            if position == 2:
+                raise ConcurrentModification("lost the race")
+            raise ApprovalStoreUnavailable("the store failed after the race")
+
+    _svc, state = approved(store)
+    with pytest.raises(ApprovalStoreUnavailable):
+        run(Mixed(state), state, attempts=3)
