@@ -3,11 +3,14 @@
 A small Frappe app that gives a customer Site one thing: a database-enforced reservation of each
 Purchase Invoice's supplier invoice identity, `(company, bill_no, supplier)`.
 
+The implementation is a candidate Site-side uniqueness boundary, not yet a proven production guarantee.
+It must not be described as race-safe until the real MariaDB and PostgreSQL Bench suites pass.
+
 The platform's `ErpNextClient.ensure_draft()` used to match an existing Purchase Invoice with a GET
 and then create one with a POST. Two requests are not one decision: another worker, another platform
 process, or a Site user could create the same invoice in between, and the platform's local
-idempotency store cannot see them. This app closes that gap on the Site, where the database can
-arbitrate.
+idempotency store cannot see them. This app moves the uniqueness decision to the Site database, where a primary-key reservation can
+arbitrate the competing writes once installed and verified.
 
 **Not installed anywhere.** No customer Site has run it, and nothing in this repository has executed
 it against a Frappe bench. See "What is proven, and what is not" at the end.
@@ -22,6 +25,43 @@ it against a Frappe bench. See "What is proven, and what is not" at the end.
 | `finance_platform_erpnext.api.find_purchase_invoice_matches` | `GET` - the read-only complete match the platform still uses for initial adoption. |
 | `finance_platform_erpnext.api.purchase_invoice_identity_capability` | `GET` - what this Site implements and how uniqueness is enforced, so the platform can refuse a Site that cannot honour the contract. |
 | Backfill patch | Reserves identities for invoices that existed before the app was installed, and refuses to run if the Site already holds duplicates. |
+
+## Supported runtime and Site readiness
+
+The capability contract accepts Frappe major versions **15 and 16 only**. It reads the installed
+`frappe.__version__`; it does not infer the version from a configured label.
+
+The current database checks are explicit:
+
+| Frappe | MariaDB minimum | PostgreSQL |
+| --- | --- | --- |
+| 15 | 10.6.6 | Server version 9 or newer, with `READ COMMITTED` isolation |
+| 16 | 11.8 | Server version 9 or newer, with `READ COMMITTED` isolation |
+
+MariaDB's default `REPEATABLE READ` is the case the winner-recovery locking read is intended to handle.
+PostgreSQL's winner recovery requires `READ COMMITTED`: a PostgreSQL repeatable-read transaction
+keeps its earlier snapshot and a locking read cannot make a later committed insert visible inside
+that snapshot. PostgreSQL eligibility in the capability response is not a claim that a particular
+ERPNext/Frappe distribution has been production-certified with PostgreSQL. The actual combination
+must pass the live Bench gate before use.
+
+The read-only `purchase_invoice_identity_capability` endpoint verifies the real framework version,
+database engine/version/isolation, installed DocType metadata, physical table columns and primary
+key, and the successful backfill Patch Log entry. It then scans current Purchase Invoices and
+reservations to prove every current complete identity has the reservation naming that invoice.
+That coverage scan is important after an uninstall/reinstall: the Patch Log may remain even though
+Frappe drops the app's DocType table. Historical reservations are allowed to remain after an invoice
+identity changes or the invoice is deleted; they continue to lock the old identity.
+
+Capability contract v2 returns `ready=true` only after these checks. The endpoint does not run or
+repair a migration. Call it with the configured integration principal through
+`GET /api/method/finance_platform_erpnext.api.purchase_invoice_identity_capability`. The Platform
+also checks every required field and fails closed if any fact is absent, inconsistent or unsupported.
+
+The complete-match endpoint uses contract v2. It retrieves at most three rows in one query: at most
+two are returned as candidates, and a third is only an overflow sentinel. When overflow is true,
+`match_count` is null and `match_count_lower_bound` is 3. An overflow or incomplete result is never
+a valid single-candidate adoption response.
 
 ## Install
 
@@ -67,6 +107,14 @@ cannot widen it.
 It is safe to rerun: an existing reservation is verified and left alone. If a reservation names an
 invoice that no longer matches its tuple, the patch fails closed instead of rewriting it.
 
+Frappe's patch runner commits before a patch, runs it, records the Patch Log entry only after success,
+and commits the successful patch; an exception rolls back the patch's database writes and leaves no
+successful Patch Log entry. The duplicate scan happens before the first reservation insert, so a
+duplicate-group failure writes no reservations. DocType installation/schema DDL is a separate
+migration concern and must not be assumed to roll back with the data transaction. The capability
+probe requires the successful Patch Log entry **and** re-verifies live invoice-to-reservation
+coverage; a stale Patch Log alone is insufficient.
+
 ### Resolving pre-existing duplicates
 
 An operator resolves a duplicate group the way an accountant would, and this app does not do it for
@@ -88,10 +136,28 @@ never having existed.
 bench --site staging.example.test uninstall-app finance_platform_erpnext
 ```
 
-Uninstalling removes the hook and the DocType with its reservations. That re-opens the race, so it is
-a deliberate act: do it only when the platform no longer creates Purchase Invoices on that Site. The
-platform fails closed when the capability is absent - `ensure_draft` refuses rather than falling back
-to match-then-create.
+Frappe v15 and v16's app-removal code drops the non-single DocType table before deleting
+its DocType metadata. Uninstalling therefore removes the hook **and destroys the reservation rows**;
+existing Purchase Invoice rows remain. The framework Patch Log is not the reservation table and can
+remain after uninstall. Reinstalling and running `bench migrate` is not, by itself, proof that the
+old reservations were restored.
+
+A safe rollback sequence is:
+
+1. stop Platform invoice writes and prevent Desk/REST creation paths from creating complete invoice
+   identities while the app is absent;
+2. take and verify a full Site database backup (and the files backup needed by the Site);
+3. decide whether to restore the complete pre-change Site backup or intentionally remove the app;
+4. if uninstalling, use `bench --site <site> uninstall-app finance_platform_erpnext` only after
+   approving the loss of the reservation table and the temporary loss of identity protection;
+5. do not re-enable writes after a reinstall until the reservation table has been fully backfilled
+   and the capability endpoint reports readiness.
+
+There is no tested data-preserving uninstall/downgrade procedure in this change. After a successful
+install has been uninstalled, the prior Patch Log row may prevent the old patch from running again;
+the coverage scan will correctly keep readiness false if any current complete invoice is missing a
+reservation. Restore the full pre-uninstall backup or use a separately reviewed recovery procedure.
+Do not manually delete Patch Log rows or claim that an ordinary reinstall repairs the data.
 
 ## What is enforced, and what can bypass it
 
@@ -118,4 +184,4 @@ The property that actually matters - two independent transactions cannot commit 
 Invoices with the same identity - can only be shown against a real Frappe bench with MariaDB or
 PostgreSQL. Those tests are in `tests/integration/test_purchase_invoice_identity_concurrency.py` and
 skip unless a bench is configured. **Until they have run against the target Frappe version and
-database engine, the race is not proven closed, and release gate C13 stays open.**
+database engine, the race is not proven closed, and release gate C14 stays open.**
