@@ -685,7 +685,40 @@ def test_the_capability_answer_proves_the_installed_schema_and_backfill(app):
     assert answer["identity_primary_key"] == ["name"]
     assert answer["schema_verified"] is True
     assert answer["backfill_completed"] is True
+    assert answer["backfill_coverage_verified"] is True
+    assert answer["backfill_invoice_count"] == 0
+    assert answer["backfill_reservation_count"] == 0
     assert answer["ready"] is True
+
+
+def test_capability_refuses_a_current_invoice_missing_its_reservation(app):
+    _invoice(app, "PI-0001")
+    with pytest.raises(ValidationError, match="missing its verified identity reservation"):
+        app.api.purchase_invoice_identity_capability()
+
+
+def test_capability_rechecks_coverage_even_when_the_patch_log_is_stale_after_uninstall(app):
+    _invoice(app, "PI-0001")
+    _patch(app).execute()
+    app.frappe.db.table(app.identity.DOCTYPE).clear()
+    # Patch Log is still present, but the app's DocType table was removed and recreated empty.
+    with pytest.raises(ValidationError, match="missing its verified identity reservation"):
+        app.api.purchase_invoice_identity_capability()
+
+
+def test_capability_counts_backfilled_identities_and_allows_historical_reservations(app):
+    _invoice(app, "PI-0001")
+    _patch(app).execute()
+    app.identity.claim(
+        company="Acme Trading LLC",
+        bill_no="INV-2",
+        supplier="SUP-1",
+        purchase_invoice="PI-0001",
+    )
+    app.frappe.db.table("Purchase Invoice")["PI-0001"]["bill_no"] = "INV-2"
+    answer = app.api.purchase_invoice_identity_capability()
+    assert answer["backfill_invoice_count"] == 1
+    assert answer["backfill_reservation_count"] == 2
 
 
 def test_postgres_capability_requires_read_committed_for_winner_recovery(app):
