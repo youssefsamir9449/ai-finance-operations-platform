@@ -436,7 +436,19 @@ def test_real_apply_and_restore_round_trip_complete_frappe_permission_state(
         assert isinstance(expected_current, dict) and set(expected_current) == expected_names
         assert applied["state"] == expected_current
         if expected_current == original:
-            pytest.skip("live CAS transition skipped: apply_permissions produced no state change")
+            no_op = site.call(
+                extension_api_method(EXTENSION, "restore_state"),
+                params={
+                    "state": json.dumps(original, sort_keys=True),
+                    "expected_current": json.dumps(expected_current, sort_keys=True),
+                },
+            )
+            assert no_op == {"restored": original}
+            assert site.call(
+                extension_api_method(EXTENSION, "user_state"),
+                params={"users": users_json},
+            ) == original
+            return
 
         isolation = site.call(
             extension_api_method(EXTENSION, "isolation"),
@@ -499,6 +511,9 @@ def test_live_mariadb_runtime_reports_the_facts_used_by_restore_state(
 def test_live_non_company_user_permissions_are_readable_for_the_exact_allowlist(
     site: HttpSiteOperator,
 ) -> None:
+    facts = site.probe()
+    assert facts.frappe_version.split(".")[0] == "15", facts.frappe_version
+    assert facts.version_of(EXTENSION) == EXTENSION_VERSION, facts.app_versions
     users_json = json.dumps(INTEGRATION_USERS)
     expected_names = {entry["user"] for entry in INTEGRATION_USERS}
     before = _non_company_rows(site, users_json, expected_names)
