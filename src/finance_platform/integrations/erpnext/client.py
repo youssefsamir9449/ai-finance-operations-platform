@@ -497,6 +497,26 @@ class ErpNextClient(FrappeClient):
         if policy.company_scoped and document.get("company") != self._require_company(doctype, operation):
             raise ErpRequestRefused(operation, f"{doctype} is missing Company attribution or belongs to another Company")
 
+    @staticmethod
+    def _check_purchase_invoice_business_identity(
+        document: Mapping[str, Any],
+        *,
+        expected_bill_no: str,
+        expected_supplier: str,
+        operation: str,
+    ) -> None:
+        """Require the freshly returned Purchase Invoice to prove the exact lookup identity."""
+        for field_name, expected in (
+            ("bill_no", expected_bill_no),
+            ("supplier", expected_supplier),
+        ):
+            actual = document.get(field_name)
+            if not isinstance(actual, str) or actual != expected:
+                raise ErpRequestRefused(
+                    operation,
+                    f"the Purchase Invoice {field_name} does not match the requested supplier invoice identity",
+                )
+
     def _check_document_company(self, document: Mapping[str, Any], *, doctype: str, operation: str) -> None:
         policy = CUSTOMER_DOCTYPE_POLICY.get(doctype)
         if policy is None:
@@ -1216,6 +1236,12 @@ class ErpNextClient(FrappeClient):
                     current, doctype=doctype, name=name, operation=f"adopt existing {doctype}"
                 )
                 self._check_draft_docstatus(current, f"adopt existing {doctype}")
+                self._check_purchase_invoice_business_identity(
+                    current,
+                    expected_bill_no=bill_no,
+                    expected_supplier=supplier,
+                    operation=f"adopt existing {doctype}",
+                )
                 adopted_documents[name] = dict(current)
                 log.info("reusing existing draft", extra={"doctype": doctype, "document": name})
                 return name
@@ -1231,8 +1257,23 @@ class ErpNextClient(FrappeClient):
 
         def create() -> str:
             created_document = self.create_document(doctype, document)
+            name = created_document.get("name")
+            if not isinstance(name, str) or not name.strip():
+                raise ErpRequestRefused(
+                    f"create {doctype}", "the Site create response omitted a valid document identity"
+                )
+            self._check_document_identity(
+                created_document, doctype=doctype, name=name, operation=f"create {doctype}"
+            )
+            self._check_draft_docstatus(created_document, f"create {doctype}")
+            self._check_purchase_invoice_business_identity(
+                created_document,
+                expected_bill_no=bill_no,
+                expected_supplier=supplier,
+                operation=f"create {doctype}",
+            )
             created.update(created_document)
-            return str(created_document["name"])
+            return name
 
         try:
             result = self._writer.write(
@@ -1268,6 +1309,12 @@ class ErpNextClient(FrappeClient):
                 operation=f"reuse recorded {doctype} draft",
             )
             self._check_draft_docstatus(adopted, f"reuse recorded {doctype} draft")
+            self._check_purchase_invoice_business_identity(
+                adopted,
+                expected_bill_no=bill_no,
+                expected_supplier=supplier,
+                operation=f"reuse recorded {doctype} draft",
+            )
         return DraftResult(document=dict(adopted), created=False)
 
     # -- verification ----------------------------------------------------
