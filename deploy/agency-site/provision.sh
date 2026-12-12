@@ -97,8 +97,8 @@ DB_HOST="${FRAPPE_DB_HOST:-127.0.0.1}"
 DB_USER="${FRAPPE_DB_ROOT_USERNAME:-root}"
 DB_FACTS="$(MYSQL_PWD="$FRAPPE_DB_ROOT_PASSWORD" mariadb --host="$DB_HOST" --user="$DB_USER" --batch --skip-column-names --execute='SELECT VERSION(), @@character_set_server, @@collation_server, @@skip_character_set_client_handshake, @@innodb_snapshot_isolation')"
 IFS=$'\t' read -r DB_SERVER_VERSION DB_CHARSET DB_COLLATION DB_SKIP_HANDSHAKE DB_SNAPSHOT_ISOLATION <<<"$DB_FACTS"
-MARIADB_VERSION_PATTERN="\${MARIADB_VERSION//./\\.}"
-if [[ ! "$DB_SERVER_VERSION" =~ ^\${MARIADB_VERSION_PATTERN}([.-]|$) || "$DB_CHARSET" != "utf8mb4" || "$DB_COLLATION" != "utf8mb4_unicode_ci" || "$DB_SKIP_HANDSHAKE" != "1" || "$DB_SNAPSHOT_ISOLATION" != "OFF" ]]; then
+MARIADB_VERSION_PATTERN="${MARIADB_VERSION//./\\.}"
+if [[ ! "$DB_SERVER_VERSION" =~ ^${MARIADB_VERSION_PATTERN}([.-]|$) || "$DB_CHARSET" != "utf8mb4" || "$DB_COLLATION" != "utf8mb4_unicode_ci" || "$DB_SKIP_HANDSHAKE" != "1" || "$DB_SNAPSHOT_ISOLATION" != "OFF" ]]; then
   printf 'MariaDB server does not match the Agency lock (expected %s, utf8mb4, utf8mb4_unicode_ci, skip_character_set_client_handshake=ON, innodb_snapshot_isolation=OFF).\n' "$MARIADB_VERSION" >&2
   exit 2
 fi
