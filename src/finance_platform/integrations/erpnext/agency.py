@@ -725,6 +725,9 @@ class AgencySiteTransport:
     def doctype_available(self, doctype: str) -> bool:
         return self.__site.doctype_available(doctype)
 
+    def probe_doctype(self, doctype: str):  # type: ignore[no-untyped-def]
+        return self.__site.probe_doctype(doctype)
+
     def supports_field(self, doctype: str, fieldname: str) -> bool:
         return self.__site.supports_field(doctype, fieldname)
 
@@ -1305,13 +1308,15 @@ class AgencyErpNext:
         )
 
     # -- readiness -------------------------------------------------------
+    def doctype_probes(self) -> tuple[Any, ...]:
+        """Every agency DocType with the reason it is or is not readable."""
+        return tuple(
+            self._transport.probe_doctype(doctype) for doctype in AGENCY_REQUIRED_DOCTYPES
+        )
+
     def missing_doctypes(self) -> tuple[str, ...]:
         """The agency DocTypes this credential cannot read on this Site."""
-        return tuple(
-            doctype
-            for doctype in AGENCY_REQUIRED_DOCTYPES
-            if not self._transport.doctype_available(doctype)
-        )
+        return tuple(probe.doctype for probe in self.doctype_probes() if not probe.available)
 
     # -- internals -------------------------------------------------------
     def _first_name(

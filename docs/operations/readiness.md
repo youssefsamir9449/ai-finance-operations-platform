@@ -33,6 +33,31 @@ The distinctions the endpoint does **not** collapse:
 - **operation authorization** — nothing here checks this, and nothing should: probing it by creating
   a real financial document would be a real posting.
 
+## Why a capability is not available
+
+"Not available" was one answer for several different situations, which left an operator unable to tell
+a missing app from a refused credential. Each probe now records a reason, the report carries it in
+`capability_reasons` (and the text in `capability_details`), and each reason has its own state:
+
+| Reason | State | What it means | What to do |
+| --- | --- | --- | --- |
+| `available` | `healthy` | the endpoint answered, the credential authenticated, the DocType is readable | nothing |
+| `not_installed` | `capability_unavailable` | the DocType, or the app that ships it, is not on this Site | install the app |
+| `permission_denied` | `permission_denied` | the Site has it and refused this credential | fix the roles; see A18 |
+| `authorization_unavailable` | `authorization_unavailable` | the probe could not be authorized at all | a platform-side problem, not the Site's |
+| `malformed_response` | `malformed_response` | a 2xx whose body is not the resource-list envelope | something between the platform and the Site is rewriting answers |
+| `timeout`, `service_unavailable` | `service_unavailable` | the Site or Temporal did not answer | check the dependency |
+| `not_established` | `not_established` | the probe ran and established nothing either way | read the detail line |
+| `not_probed` | `not_probed` | nobody asked | configure the probe |
+
+Two answers are deliberately not reasons: a rejected credential (401) still raises, because it is the
+deployment's credential being wrong rather than a fact about one DocType, and a refusal from the
+platform's own authorization boundary still raises, because that is a bug in the caller. Reporting
+either as a capability reason would hide it.
+
+No reason maps to a ready state except `available`, so a probe that was refused can never read as a
+pass. The detail line is the probe's own message and carries no credential, header or key.
+
 The response's `unverified` list names what readiness deliberately does not prove, so a reader does not
 have to infer it:
 

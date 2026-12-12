@@ -19,6 +19,7 @@ from finance_platform.domain.idempotency import (
     IdempotencyConflict,
     IdempotencyRecord,
     IdempotencyStoreUnavailable,
+    OperationInProgress,
     OperationState,
 )
 
@@ -100,7 +101,7 @@ class SqlIdempotencyStore:
             raise
         except sqlite3.IntegrityError as exc:
             # The primary key did the work: another writer claimed it between our read and insert.
-            raise IdempotencyConflict(f"{key} was claimed concurrently: {exc}") from exc
+            raise concurrent_claim_error(self, key, fingerprint, exc) from exc
         except sqlite3.Error as exc:
             raise IdempotencyStoreUnavailable(f"the idempotency claim failed: {exc}") from exc
         finally:
@@ -129,6 +130,34 @@ class SqlIdempotencyStore:
             state=OperationState.UNCERTAIN,
             detail=detail,
         )
+
+    def attempt(self, key: str) -> IdempotencyRecord | None:
+        """Count one more attempt on a `pending` claim, in one write transaction.
+
+        The increment is in the same statement as the state condition, so two workers taking over the
+        same expired claim cannot both succeed: the second sees a record that is no longer pending, or
+        a row the first one already moved on.
+        """
+        now = datetime.now(tz=timezone.utc).isoformat()
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            cursor = connection.execute(
+                "UPDATE external_operations SET attempts = attempts + 1, updated_at = ? "
+                "WHERE idempotency_key = ? AND state = ?",
+                (now, key, OperationState.PENDING.value),
+            )
+            row = connection.execute(
+                "SELECT * FROM external_operations WHERE idempotency_key = ?", (key,)
+            ).fetchone()
+            connection.execute("COMMIT")
+        except sqlite3.Error as exc:
+            raise IdempotencyStoreUnavailable(f"the attempt could not be recorded: {exc}") from exc
+        finally:
+            connection.close()
+        if cursor.rowcount == 0 or row is None:
+            return None
+        return _record(row)
 
     def get(self, key: str) -> IdempotencyRecord | None:
         connection = self._connect()
@@ -185,6 +214,34 @@ class SqlIdempotencyStore:
             return None
         return _record(row)
 
+def concurrent_claim_error(
+    store: "SqlIdempotencyStore", key: str, fingerprint: str, exc: Exception
+) -> Exception:
+    """What a lost claim race means, read from the record the winner left behind.
+
+    Two processes claiming one fresh key are serialized by the primary key, and the loser used to be
+    told `IdempotencyConflict` - the same answer as a key reused for a different payload, which is a
+    different situation with a different remedy. The winner's row is read instead of assumed: the same
+    payload is a claim in progress (`OperationInProgress`, retry later), a different payload is a
+    conflict (`IdempotencyConflict`, never retry), and a row that cannot be read is
+    `IdempotencyStoreUnavailable`.
+    """
+    winner = store.get(key)
+    if winner is None:
+        return IdempotencyStoreUnavailable(
+            f"{key} was claimed concurrently and the claim cannot be read: {exc}"
+        )
+    if winner.fingerprint != fingerprint:
+        return IdempotencyConflict(
+            f"{key} was already used for a different payload ({winner.operation}); refusing to "
+            "treat it as the same write"
+        )
+    return OperationInProgress(
+        f"{key} was claimed concurrently by another attempt (now {winner.state.value}); creating "
+        "again could duplicate the document"
+    )
+
+
 def _record(row: sqlite3.Row) -> IdempotencyRecord:
     return IdempotencyRecord(
         key=str(row["idempotency_key"]),
@@ -208,4 +265,4 @@ def _parse(value: object) -> datetime | None:
         return None
 
 
-__all__ = ["SCHEMA", "SqlIdempotencyStore"]
+__all__ = ["SCHEMA", "SqlIdempotencyStore", "concurrent_claim_error"]
