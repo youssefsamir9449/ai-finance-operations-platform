@@ -11,7 +11,6 @@ ENV_LOCK="$SCRIPT_DIR/environment.lock.json"
 
 : "${AGENCY_BENCH_PATH:?Set AGENCY_BENCH_PATH to an absolute path outside this repository}"
 : "${AGENCY_SITE:?Set AGENCY_SITE to the new Agency Site hostname}"
-: "${AGENCY_ERPNext_COMPANY:?Set AGENCY_ERPNext_COMPANY to an existing Company on the Agency Site}"
 
 if [[ "$AGENCY_BENCH_PATH" != /* || "$AGENCY_BENCH_PATH" == "$REPO_ROOT"/* ]]; then
   printf 'AGENCY_BENCH_PATH must be absolute and outside the platform repository.\n' >&2
@@ -147,9 +146,32 @@ verify_app frappe "$FRAPPE_SHA"
 verify_app erpnext "$ERPNEXT_SHA"
 verify_app crm "$CRM_SHA"
 
+configure_crm_settings() {
+  : "${AGENCY_ERPNext_COMPANY:?Set AGENCY_ERPNext_COMPANY to an existing Company on the Agency Site}"
+  export AGENCY_ERPNext_COMPANY
+  bench --site "$AGENCY_SITE" console <<'PY'
+import os
+import frappe
+
+company = os.environ["AGENCY_ERPNext_COMPANY"]
+if not frappe.db.exists("Company", company):
+    raise RuntimeError(
+        f"Agency Company does not exist: {company}. Complete ERPNext's setup wizard first."
+    )
+
+settings = frappe.get_single("ERPNext CRM Settings")
+settings.erpnext_company = company
+settings.enabled = 1
+settings.create_customer_on_status_change = 0
+settings.is_erpnext_in_different_site = 0
+settings.save(ignore_permissions=True)
+frappe.db.commit()
+PY
+}
+
 SITE_CONFIG="$BENCH_PATH/sites/$AGENCY_SITE/site_config.json"
 if [[ -e "$SITE_CONFIG" ]]; then
-  printf 'Agency Site already exists. This run will validate it read-only; it will not install apps, migrate, or rewrite settings.\n'
+  printf 'Agency Site already exists. No app installation or migration will be attempted on this path.\n'
   APP_LIST="$(bench --site "$AGENCY_SITE" list-apps)"
   for required_app in frappe erpnext crm; do
     if ! grep -Eq "^$required_app([[:space:]]|$)" <<<"$APP_LIST"; then
@@ -157,7 +179,12 @@ if [[ -e "$SITE_CONFIG" ]]; then
       exit 2
     fi
   done
-  printf 'Existing Agency Site apps are present. Run the separate smoke validation after starting the Bench.\n'
+  if [[ "${AGENCY_APPLY_CRM_SETTINGS:-0}" == "1" ]]; then
+    configure_crm_settings
+    printf 'CRM settings applied to the existing Agency Site by explicit request.\n'
+  else
+    printf 'Apps are present. To apply the approved CRM settings after completing ERPNext setup, set AGENCY_APPLY_CRM_SETTINGS=1 and AGENCY_ERPNext_COMPANY.\n'
+  fi
   exit 0
 fi
 
@@ -183,135 +210,8 @@ bench --site "$AGENCY_SITE" install-app erpnext
 bench --site "$AGENCY_SITE" install-app crm
 bench --site "$AGENCY_SITE" migrate
 
-# These are the upstream ERPNext CRM Settings fields at the pinned CRM commit. Saving the
-# Single DocType runs CRM's own validation/setup hooks; no upstream source or hooks are changed.
-export AGENCY_ERPNext_COMPANY
-bench --site "$AGENCY_SITE" console <<'PY'
-import os
-import frappe
-
-company = os.environ["AGENCY_ERPNext_COMPANY"]
-if not frappe.db.exists("Company", company):
-    raise RuntimeError(f"Agency Company does not exist: {company}")
-
-settings = frappe.get_single("ERPNext CRM Settings")
-settings.erpnext_company = company
-settings.enabled = 1
-settings.create_customer_on_status_change = 0
-settings.is_erpnext_in_different_site = 0
-settings.save(ignore_permissions=True)
-frappe.db.commit()
-PY
-
-printf 'Agency Bench and Site provisioning commands completed. Run validate.sh against this Site before accepting it.\n'
-\t' read -r DB_SERVER_VERSION DB_CHARSET DB_COLLATION DB_SNAPSHOT_ISOLATION <<<"$DB_FACTS"
-if [[ "$DB_SERVER_VERSION" != "$MARIADB_VERSION"* || "$DB_CHARSET" != "utf8mb4" || "$DB_COLLATION" != "utf8mb4_unicode_ci" || "$DB_SNAPSHOT_ISOLATION" != "OFF" ]]; then
-  printf 'MariaDB server does not match the Agency lock (expected %s, utf8mb4, utf8mb4_unicode_ci, innodb_snapshot_isolation=OFF).\n' "$MARIADB_VERSION" >&2
-  exit 2
-fi
-
-BENCH_PATH="$AGENCY_BENCH_PATH"
-CREATED_BENCH=0
-if [[ ! -e "$BENCH_PATH" ]]; then
-  bench init --python python3.14 --frappe-branch "$FRAPPE_REF" "$BENCH_PATH"
-  CREATED_BENCH=1
-elif [[ ! -d "$BENCH_PATH/apps/frappe" || ! -d "$BENCH_PATH/sites" ]]; then
-  printf 'Refusing to use an existing path that is not a complete Frappe Bench: %s\n' "$BENCH_PATH" >&2
-  exit 2
-fi
-
-verify_app() {
-  local app="$1" expected_sha="$2"
-  local app_path="$BENCH_PATH/apps/$app"
-  if [[ ! -d "$app_path/.git" ]]; then
-    printf 'Required app checkout is missing: %s\n' "$app_path" >&2
-    exit 2
-  fi
-  local actual_sha
-  actual_sha="$(git -C "$app_path" rev-parse HEAD)"
-  if [[ "$actual_sha" != "$expected_sha" ]]; then
-    printf 'Refusing mismatched %s checkout: expected %s, found %s\n' "$app" "$expected_sha" "$actual_sha" >&2
-    exit 2
-  fi
-}
-
-cd "$BENCH_PATH"
-if [[ ! -d apps/erpnext ]]; then
-  if [[ "$CREATED_BENCH" -ne 1 ]]; then
-    printf 'ERPNext is missing from the existing Bench; refusing to modify it. Create a fresh Agency Bench.\n' >&2
-    exit 2
-  fi
-  bench get-app --branch "$ERPNEXT_REF" https://github.com/frappe/erpnext.git
-  git -C apps/erpnext checkout --detach "$ERPNEXT_SHA"
-fi
-if [[ ! -d apps/crm ]]; then
-  if [[ "$CREATED_BENCH" -ne 1 ]]; then
-    printf 'CRM is missing from the existing Bench; refusing to modify it. Create a fresh Agency Bench.\n' >&2
-    exit 2
-  fi
-  bench get-app --branch "$CRM_REF" https://github.com/frappe/crm.git
-  git -C apps/crm checkout --detach "$CRM_SHA"
-fi
-
-verify_app frappe "$FRAPPE_SHA"
-verify_app erpnext "$ERPNEXT_SHA"
-verify_app crm "$CRM_SHA"
-
-SITE_CONFIG="$BENCH_PATH/sites/$AGENCY_SITE/site_config.json"
-if [[ -e "$SITE_CONFIG" ]]; then
-  printf 'Agency Site already exists. This run will validate it read-only; it will not install apps, migrate, or rewrite settings.\n'
-  APP_LIST="$(bench --site "$AGENCY_SITE" list-apps)"
-  for required_app in frappe erpnext crm; do
-    if ! grep -Eq "^$required_app([[:space:]]|$)" <<<"$APP_LIST"; then
-      printf 'Existing Agency Site is missing required app %s; refusing to mutate it.\n' "$required_app" >&2
-      exit 2
-    fi
-  done
-  printf 'Existing Agency Site apps are present. Run the separate smoke validation after starting the Bench.\n'
-  exit 0
-fi
-
-if [[ -e "$BENCH_PATH/sites/$AGENCY_SITE" ]]; then
-  printf 'A partial Site directory exists without site_config.json. Refusing to overwrite or repair it automatically.\n' >&2
-  exit 2
-fi
-: "${FRAPPE_DB_ROOT_PASSWORD:?Set FRAPPE_DB_ROOT_PASSWORD for first-time Site creation}"
-: "${FRAPPE_ADMIN_PASSWORD:?Set FRAPPE_ADMIN_PASSWORD for first-time Site creation}"
-
-# Dependencies are resolved only after all three immutable app commits have been verified.
-bench setup requirements
-for app in frappe erpnext crm; do
-  (cd "apps/$app" && yarn install --frozen-lockfile)
-done
-bench build
-
-# The credentials are supplied through the caller's environment and are never written to this repo.
-bench new-site "$AGENCY_SITE" \
-  --db-root-username "${FRAPPE_DB_ROOT_USERNAME:-root}" \
-  --db-root-password "$FRAPPE_DB_ROOT_PASSWORD" \
-  --admin-password "$FRAPPE_ADMIN_PASSWORD"
-bench --site "$AGENCY_SITE" install-app erpnext
-bench --site "$AGENCY_SITE" install-app crm
-bench --site "$AGENCY_SITE" migrate
-
-# These are the upstream ERPNext CRM Settings fields at the pinned CRM commit. Saving the
-# Single DocType runs CRM's own validation/setup hooks; no upstream source or hooks are changed.
-export AGENCY_ERPNext_COMPANY
-bench --site "$AGENCY_SITE" console <<'PY'
-import os
-import frappe
-
-company = os.environ["AGENCY_ERPNext_COMPANY"]
-if not frappe.db.exists("Company", company):
-    raise RuntimeError(f"Agency Company does not exist: {company}")
-
-settings = frappe.get_single("ERPNext CRM Settings")
-settings.erpnext_company = company
-settings.enabled = 1
-settings.create_customer_on_status_change = 0
-settings.is_erpnext_in_different_site = 0
-settings.save(ignore_permissions=True)
-frappe.db.commit()
-PY
+# ERPNext's setup wizard must create the real Agency Company before CRM integration is enabled.
+# The script never invents or creates a Company.
+configure_crm_settings
 
 printf 'Agency Bench and Site provisioning commands completed. Run validate.sh against this Site before accepting it.\n'
