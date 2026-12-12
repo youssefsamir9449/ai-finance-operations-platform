@@ -302,6 +302,8 @@ def _run_together(bill_no: str, *, native: bool = False) -> tuple[list, list[dic
                 started.append(thread)
         except Exception:
             barrier.abort()
+            for thread in started:
+                thread.join()
             raise
 
         for thread in started:
