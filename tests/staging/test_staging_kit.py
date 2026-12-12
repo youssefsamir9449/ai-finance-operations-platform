@@ -1457,7 +1457,7 @@ def _load_site_extension_api(monkeypatch, initial_state, *, db_type="mariadb", i
                 return [{"transaction_isolation": isolation}]
             if normalized.startswith("LOCK TABLE"):
                 return []
-            if "FROM `tabUser`" in normalized:
+            if "FROM `tabUser`" in normalized or 'FROM "tabUser"' in normalized:
                 return [{"name": user} for user in values if user in state]
             if "FROM `tabHas Role`" in normalized or 'FROM "tabHas Role"' in normalized:
                 users = set(values)
