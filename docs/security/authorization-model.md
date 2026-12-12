@@ -189,16 +189,30 @@ are in the transport rather than in the adapter above it:
   no naming convention changes that. The boundary that holds outside the process is the agency Site
   credential's own role permissions (Gate A18) and the network policy in front of it; neither is
   optional, and neither has been verified against a real Site.
-* **The filters.** `find_documents` and `count_documents` add the agency Company themselves. A caller
-  that supplies a Company filter is checked: a different Company, or an operator that would loosen the
-  result (`!=`, `like`, `in`, `>`), is refused rather than merged.
-* **The answer.** Every returned Company-scoped record is checked against the agency's Company, because
-  a filter is a request and the Site's answer is what a caller actually gets. A row naming another
-  Company, or naming none, is refused. When the caller did not ask for the `company` field, it is
-  fetched for the check and removed again.
+* **Ordinary pages.** `find_documents` and `count_documents` add the agency Company
+  themselves for Company-scoped DocTypes. A caller-supplied Company filter is checked rather than
+  trusted, and each returned Company-scoped row is validated. `list_page` remains ordinary
+  pagination and makes no completeness claim.
+* **Complete sets.** `list_complete`, all `ensure_customer` / `ensure_project` / `ensure_task`
+  pre-reads, and operation-key reconciliation use only
+  `finance_platform_staging.agency_reads.complete_read`, one explicitly named POST endpoint. The old
+  count-plus-separate-page path is not reachable as a completeness fallback. The Site uses
+  permission-aware `frappe.get_list()`, validates its DocType/fields/filters and enforces the configured
+  agency Company for Company-scoped types. It checks MariaDB, session `REPEATABLE READ`, autocommit
+  disabled, an active request transaction, and InnoDB for document and permission tables. All pages
+  therefore share one transaction-level snapshot. It returns the whole result (maximum 500) or refuses;
+  duplicate/missing identities, missing requested fields, foreign Company rows and any unverified
+  prerequisite refuse the operation.
+* **Site authority is independent.** Company-scoped complete reads require the Site setting
+  `finance_platform_staging_agency_company` to match the transport's bound Company. Frappe's
+  `frappe.get_list()` still applies the caller's document permissions, User Permissions, shares and
+  permission-query conditions; the Company setting does not replace them.
 
-The tests are `tests/security/test_agency_company_scoped_reads.py`. They are unit tests against a fake
-Site: no real Site has been read, so nothing here establishes what a Site's own permissions do.
+The tests `tests/security/test_agency_company_scoped_reads.py` and
+`tests/security/test_agency_list_completeness.py` validate the platform transport contract and
+response handling. Their fake Site does not simulate InnoDB isolation or real Frappe permissions. No
+live Site has been tested, so the claimed runtime preconditions and same-snapshot behavior remain
+unverified and Gate A18 stays `BLOCKED`.
 
 ### Updates, and the ownership they require
 
@@ -209,13 +223,14 @@ routes offer no conditional update on a field value.
 
 So a Company-scoped document is not written through the resource routes at all. The transport refuses
 that path and sends one named Site-side method instead
-(`finance_platform_staging.company_update.conditional_update`), which takes a row lock on the document,
-reads the Company that lock protects, refuses a document in another Company or in none, refuses any
-attempt to change the Company, checks the calling user's own write permission, and applies an
-allowlisted field set inside that one transaction. The client refuses a payload outside the allowlist,
-refuses a response that does not name the transport's Company, and refuses a response that does not say
-the change was applied. An update therefore needs write authority, and the atomicity it relies on is the
-Site's transaction, not the platform's ordering.
+(`finance_platform_staging.company_update.conditional_update`). On Frappe 15 it first verifies
+transactional InnoDB storage, then loads the target with `frappe.get_doc(doctype, name,
+for_update=True)`. It checks Company and document-level write permission against that same locked
+Document object, applies only the existing allowlisted fields and calls normal `save()`. A locking
+current read verifies the saved Company before the row lock is released. It performs no permission
+check by name before locking, no ordinary stale reload and no permission bypass. The client refuses a
+payload outside the allowlist, a response that does not name the transport's Company, or a response
+that does not confirm the change.
 
 What this does not establish: that the Site-side method behaves as documented. It has never run on a
 Site, so the platform treats it as absent until a Site reports it installed and refuses a
