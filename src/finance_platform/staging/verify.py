@@ -10,6 +10,7 @@ from typing import Mapping
 from finance_platform.domain.gl import GL_ENTRY_FIELDS, REQUIRED_ENTRY_FIELDS
 from finance_platform.domain.precision import (
     PRECISION_METHOD,
+    CurrencyPrecision,
     PrecisionConfiguration,
     PrecisionUnavailable,
     resolve_gl_entry_precision,
