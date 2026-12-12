@@ -322,6 +322,7 @@ def _verify_step(
     if step.name != APPLY_PERMISSIONS:
         return False, f"{step.name} has no verification this kit knows", False, {}
     users = users_argument(config)
+    state: Any = {}
     try:
         state = operator.call(
             extension_api_method(config.extension.name, "user_state"),
@@ -332,7 +333,8 @@ def _verify_step(
             params={"users": json.dumps(users)},
         )
     except SiteUnavailable as exc:
-        return False, f"the Site read-back could not be completed: {exc}", True, {}
+        observed = state if isinstance(state, Mapping) else {}
+        return False, f"the Site read-back could not be completed: {exc}", True, observed
 
     expected_names = {user.name for user in config.users}
     if not isinstance(state, Mapping) or set(state) != expected_names:
