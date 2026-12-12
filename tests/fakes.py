@@ -138,6 +138,15 @@ class FakeErpNextSite:
     precision_response: dict[str, Any] | None = None
     precision_status: int = 200
     precision_requests: list[dict[str, str]] = field(default_factory=list)
+    #: The complete-match Site extension is optional and disabled/failing modes are explicit.
+    match_lookup_enabled: bool = True
+    match_lookup_status: int = 200
+    match_lookup_response: dict[str, Any] | None = None
+    match_lookup_page_cap: int | None = None
+    match_requests: list[dict[str, str]] = field(default_factory=list)
+    #: Normal List visibility can hide stored invoices through user or custom query permissions.
+    permission_hidden_invoice_names: set[str] = field(default_factory=set)
+    permission_query_hidden_invoice_names: set[str] = field(default_factory=set)
     #: Optional server-side list page caps, used to model real Sites with smaller limits.
     purchase_invoice_page_cap: int | None = None
     gl_page_cap: int | None = None
@@ -162,6 +171,45 @@ class FakeErpNextSite:
         self.query_requests.append(dict(request.url.params))
         body = json.loads(request.content or b"{}") if request.content else {}
 
+        if path == "/api/method/finance_platform.api.find_purchase_invoice_matches" and method == "GET":
+            params = dict(request.url.params)
+            self.match_requests.append(params)
+            if not self.match_lookup_enabled:
+                return httpx.Response(404, json={"exc_type": "NotFound"})
+            if self.match_lookup_status != 200:
+                return httpx.Response(
+                    self.match_lookup_status,
+                    json={"exc_type": "PermissionError" if self.match_lookup_status == 403 else "ServiceUnavailable"},
+                )
+            if self.match_lookup_response is not None:
+                return httpx.Response(200, json=self.match_lookup_response)
+            matches: list[dict[str, Any]] = []
+            for name, stored in self.documents.items():
+                if (
+                    stored.get("bill_no") == params.get("bill_no")
+                    and stored.get("supplier") == params.get("supplier")
+                    and stored.get("company", self.company) == params.get("company")
+                ):
+                    matches.append({
+                        "doctype": stored.get("doctype", "Purchase Invoice"),
+                        "name": stored.get("name", name),
+                        "company": stored.get("company", self.company),
+                        "docstatus": stored.get("docstatus"),
+                    })
+            complete = True
+            if self.match_lookup_page_cap is not None and len(matches) > self.match_lookup_page_cap:
+                matches = matches[: self.match_lookup_page_cap]
+                complete = False
+            message = {
+                "contract": "finance-platform.purchase-invoice-match.v1",
+                "authorized": True,
+                "company": params.get("company"),
+                "identity": {"bill_no": params.get("bill_no"), "supplier": params.get("supplier")},
+                "complete": complete,
+                "match_count": len(matches) if complete else len(matches) + 1,
+                "matches": matches,
+            }
+            return httpx.Response(200, json={"message": message})
         if path == "/api/resource/Purchase Invoice" and method == "POST":
             return self._create(body)
         if path.startswith("/api/resource/Purchase Invoice/"):
@@ -196,6 +244,8 @@ class FakeErpNextSite:
                 limit = min(limit, self.purchase_invoice_page_cap)
             matching = []
             for name, stored in self.documents.items():
+                if name in self.permission_hidden_invoice_names or name in self.permission_query_hidden_invoice_names:
+                    continue
                 document = dict(stored)
                 document.setdefault("name", name)
                 if self.omit_company_on_reads:
