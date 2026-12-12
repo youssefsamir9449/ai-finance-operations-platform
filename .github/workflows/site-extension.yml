@@ -149,6 +149,7 @@ jobs:
                   or item.get("commit_sha") != "${{ github.sha }}"
                   or item.get("database_engine") != "mariadb"
                   or item.get("runtime_hook_registered") is not True
+                  or item.get("runtime_hook_handlers") != ["finance_platform_erpnext.identity.reserve_on_validate"]
               ):
                   sys.exit(f"{name} evidence does not match this run or lacks runtime-hook readiness")
               frappe_version = version_tuple(item.get("frappe_version"))
@@ -182,6 +183,9 @@ jobs:
                       or worker.get("workflow_run_id") != "${{ github.run_id }}"
                       or worker.get("commit_sha") != "${{ github.sha }}"
                       or worker.get("runtime_hook_registered") is not True
+                      or worker.get("runtime_hook_handlers") != ["finance_platform_erpnext.identity.reserve_on_validate"]
+                      or worker.get("frappe_version") != item.get("frappe_version")
+                      or worker.get("database_version") != item.get("database_version")
                       or worker.get("innodb_snapshot_isolation") != expected_value
                       or str(worker.get("transaction_isolation", "")).replace("-", " ").strip().upper() != "REPEATABLE READ"
                   ):
