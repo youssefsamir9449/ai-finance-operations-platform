@@ -659,25 +659,31 @@ def _validate_user_state_map(
     permission_names: set[str] = set()
     normalized: dict[str, dict[str, Any]] = {}
     for user in sorted(expected_users):
-        user_state = state[user]
-        if not isinstance(user_state, Mapping) or set(user_state) != {"roles", "company_permissions"}:
+        raw_user_state = _payload(state)[user]
+        if not isinstance(raw_user_state, Mapping) or set(_payload(raw_user_state)) != {
+            "roles",
+            "company_permissions",
+        }:
             raise ValueError(f"{label} for {user} is missing roles or Company permission rows")
+        user_state = cast("Mapping[str, Any]", raw_user_state)
         roles = user_state["roles"]
         rows = user_state["company_permissions"]
+        role_names = _rows(roles) if isinstance(roles, list) else None
         if (
-            not isinstance(roles, list)
-            or not all(isinstance(role, str) and role for role in roles)
-            or len(roles) != len(set(roles))
-            or roles != sorted(roles)
-            or set(roles) - ASSIGNABLE_ROLES
+            role_names is None
+            or not all(isinstance(role, str) and role for role in role_names)
+            or len(role_names) != len(set(role_names))
+            or cast("list[str]", role_names) != sorted(cast("list[str]", role_names))
+            or set(cast("list[str]", role_names)) - ASSIGNABLE_ROLES
         ):
             raise ValueError(f"{label} for {user} contains malformed or unrestorable roles")
         if not isinstance(rows, list):
             raise ValueError(f"{label} for {user} lacks a Company permission list")
-        copied_rows = []
-        for row in rows:
-            if not isinstance(row, Mapping) or set(_payload(row)) != permission_fields:
+        copied_rows: list[Mapping[str, Any]] = []
+        for raw_row in _rows(rows):
+            if not isinstance(raw_row, Mapping) or set(_payload(raw_row)) != permission_fields:
                 raise ValueError(f"{label} for {user} contains an incomplete Company permission row")
+            row = cast("Mapping[str, Any]", raw_row)
             if (
                 _payload(row).get("user") != user
                 or _payload(row).get("allow") != "Company"
@@ -689,7 +695,7 @@ def _validate_user_state_map(
                 raise ValueError(f"{label} for {user} contains a foreign or unidentified permission row")
             if row["name"] in permission_names:
                 raise ValueError(f"{label} contains duplicate User Permission identities")
-            permission_names.add(_payload(row)["name"])
+            permission_names.add(str(row["name"]))
             if any(
                 not (_flag_is(_payload(row).get(field), 0) or _flag_is(_payload(row).get(field), 1))
                 for field in ("apply_to_all_doctypes", "is_default", "hide_descendants")
@@ -698,10 +704,12 @@ def _validate_user_state_map(
             if _payload(row).get("applicable_for") not in (None, "") and not isinstance(_payload(row).get("applicable_for"), str):
                 raise ValueError(f"{label} for {user} contains invalid DocType applicability")
             copied_rows.append(dict(row))
-        if [_payload(row)["name"] for row in copied_rows] != sorted(_payload(row)["name"] for row in copied_rows):
+        if [_payload(row)["name"] for row in copied_rows] != sorted(
+            _payload(row)["name"] for row in copied_rows
+        ):
             raise ValueError(f"{label} for {user} has non-canonical permission row order")
         normalized[user] = {
-            "roles": list(roles),
+            "roles": list(cast("list[str]", role_names)),
             "company_permissions": copied_rows,
         }
     return normalized
@@ -787,14 +795,14 @@ def rollback(
 
     if (
         not isinstance(restore_answer, Mapping)
-        or set(restore_answer) != {"restored"}
-        or not isinstance(restore_answer.get("restored"), Mapping)
-        or set(restore_answer["restored"]) != expected_users
+        or set(_payload(restore_answer)) != {"restored"}
+        or not isinstance(_payload(restore_answer).get("restored"), Mapping)
+        or set(_payload(_payload(restore_answer)["restored"])) != expected_users
     ):
         raise SiteUnavailable("the Site returned an incomplete or malformed rollback response")
     try:
         endpoint_readback = _validate_user_state_map(
-            restore_answer["restored"],
+            _payload(restore_answer)["restored"],
             expected_users,
             label="the restore endpoint response",
         )
