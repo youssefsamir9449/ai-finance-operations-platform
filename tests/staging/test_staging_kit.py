@@ -2699,3 +2699,67 @@ def test_site_extension_non_company_permission_read_refuses_users_outside_the_al
         api.non_company_permissions(users=json.dumps(users))
 
     assert calls == []
+
+def test_preflight_validates_the_new_non_company_permission_and_mariadb_contracts():
+    cfg = config()
+    users = {user.name for user in cfg.users}
+    non_company = {user: [] for user in users}
+
+    usable, detail = preflight_module._answer_is_usable(
+        "non_company_permissions", non_company, cfg
+    )
+    assert usable and "0 row(s)" in detail
+
+    malformed_non_company = {
+        user: [{
+            "name": f"UP-{index}",
+            "user": user,
+            "allow": "Company",
+            "for_value": "Acme Trading LLC",
+            "apply_to_all_doctypes": 1,
+            "applicable_for": None,
+            "is_default": 0,
+            "hide_descendants": 1,
+        }]
+        for index, user in enumerate(users)
+    }
+    usable, detail = preflight_module._answer_is_usable(
+        "non_company_permissions", malformed_non_company, cfg
+    )
+    assert not usable and "malformed" in detail
+
+    runtime = {
+        "db_type": "mariadb",
+        "server_version": "10.11.8-MariaDB",
+        "transaction_isolation": "REPEATABLE-READ",
+        "table_engines": {
+            "tabUser": "INNODB",
+            "tabHas Role": "INNODB",
+            "tabUser Permission": "INNODB",
+        },
+        "user_permission_index": {
+            "index_name": "user_permission_user_idx",
+            "index_type": "BTREE",
+            "columns": ["user", "allow", "for_value"],
+        },
+    }
+    usable, detail = preflight_module._answer_is_usable("mariadb_runtime", runtime, cfg)
+    assert usable and "user_permission_user_idx" in detail
+
+    bad_runtime = {
+        **runtime,
+        "table_engines": {**runtime["table_engines"], "tabUser Permission": "MyISAM"},
+    }
+    usable, detail = preflight_module._answer_is_usable("mariadb_runtime", bad_runtime, cfg)
+    assert not usable and "not all InnoDB" in detail
+
+    unsafe_index = {
+        **runtime,
+        "user_permission_index": {
+            "index_name": "user-permission-user-idx",
+            "index_type": "BTREE",
+            "columns": ["user"],
+        },
+    }
+    usable, detail = preflight_module._answer_is_usable("mariadb_runtime", unsafe_index, cfg)
+    assert not usable and "safe BTREE index" in detail
