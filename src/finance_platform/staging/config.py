@@ -20,6 +20,16 @@ from typing import Any, Mapping
 #: Roles an integration user may never hold. The platform never grants them, and a staging
 #: configuration that asks for them is refused rather than quietly honoured.
 FORBIDDEN_ROLES = frozenset({"System Manager", "Administrator"})
+ASSIGNABLE_ROLES = frozenset(
+    {
+        "Accounts User",
+        "Accounts Manager",
+        "Sales User",
+        "Purchase User",
+        "Stock User",
+        "Report Manager",
+    }
+)
 
 #: Keys that carry a secret. Each must be a reference (`env:NAME` or `openbao:path#field`), never a value.
 SECRET_KEYS = frozenset({"password", "token", "api_key", "api_secret", "secret", "client_secret"})
@@ -285,11 +295,10 @@ def _user(entry: Any) -> IntegrationUser:
     if not isinstance(entry, Mapping):
         raise StagingConfigError(f"an integration user must be an object, not {entry!r}")
     roles = tuple(str(role).strip() for role in _list(entry, "roles"))
-    forbidden = sorted(set(roles) & FORBIDDEN_ROLES)
-    if forbidden:
+    unsupported = sorted(set(roles) - ASSIGNABLE_ROLES)
+    if unsupported:
         raise StagingConfigError(
-            f"{entry.get('name')!r} asks for {', '.join(forbidden)}: the platform never grants an "
-            "integration account System Manager or Administrator"
+            f"{entry.get('name')!r} requests roles outside the extension allowlist: {unsupported}"
         )
     if not roles:
         raise StagingConfigError(f"{entry.get('name')!r} needs at least one role")
