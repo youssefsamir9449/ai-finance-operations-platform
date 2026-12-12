@@ -1551,6 +1551,7 @@ def _load_site_extension_api(monkeypatch, initial_state, *, db_type="mariadb", i
     )
     fake_frappe.session = SimpleNamespace(user="staging-deployer@example.test")
     fake_frappe.db = fake_db
+    fake_frappe.message_log = []
     fake_frappe.parse_json = json.loads
 
     def fake_whitelist(*args, **kwargs):
@@ -1559,6 +1560,7 @@ def _load_site_extension_api(monkeypatch, initial_state, *, db_type="mariadb", i
         return lambda function: function
 
     def fake_throw(message, exception=None):
+        fake_frappe.message_log.append({"message": str(message)})
         raise (exception or FakePermissionError)(message)
 
     def fake_get_doc(doctype_or_values, name=None):
@@ -1709,6 +1711,10 @@ def test_site_restore_conflict_for_one_user_prevents_all_target_mutations(monkey
             expected_current=json.dumps(expected_current),
         )
 
+    assert any(
+        customer in message["message"] and "roles changed" in message["message"]
+        for message in api.frappe.message_log
+    )
     assert state == before
     assert not [
         event for event in events
