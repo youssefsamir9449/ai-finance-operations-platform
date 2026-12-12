@@ -709,6 +709,9 @@ def test_a_step_is_journalled_before_it_is_sent_and_confirmed_after(tmp_path):
     written = json.loads(journal_path.read_text(encoding="utf-8"))
     assert written["entries"][0]["readback"] == entry.readback
     assert written["entries"][0]["changes"] == entry.changes
+    loaded = deploy_module.load_journal(journal_path)
+    assert loaded.entries[0].readback == entry.readback
+    assert loaded.entries[0].changes == entry.changes
 
 
 @pytest.mark.parametrize(
