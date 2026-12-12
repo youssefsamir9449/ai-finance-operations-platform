@@ -22,7 +22,6 @@ one here is the test cleaning up after itself, and it is the only place that is 
 from __future__ import annotations
 
 import os
-import json
 import threading
 import uuid
 from typing import Any
@@ -256,14 +255,14 @@ def _ensure_in_thread(
     bill_no: str, results: list, index: int, barrier: threading.Barrier, evidence: list[dict[str, Any]]
 ) -> None:
     """One independent Atomic Ensure transaction."""
-    from finance_platform_erpnext import api
+    def ensure(frappe):
+        from finance_platform_erpnext import api
 
-    _run_worker(
-        bill_no, results, evidence, index, barrier,
-        lambda frappe: api.ensure_purchase_invoice_draft(
+        return api.ensure_purchase_invoice_draft(
             company=COMPANY, bill_no=bill_no, supplier=SUPPLIER, document=_document(bill_no)
-        ),
-    )
+        )
+
+    _run_worker(bill_no, results, evidence, index, barrier, ensure)
 
 
 def _native_create_in_thread(
@@ -372,12 +371,21 @@ def test_a_native_create_racing_the_endpoint_still_commits_one_invoice(bench):
 
         assert len(invoices) == 1, invoices
         assert len(reservations) == 1, reservations
-        loser_index = next(index for index, result in enumerate(results) if isinstance(result, Exception))
-        loser = results[loser_index]
-        # The losing native/document operation must roll back its transaction completely.
-        assert "reserved" in str(loser) or "identity" in str(loser).lower(), loser
-        assert evidence[loser_index].get("rolled_back") is True, evidence
-        assert evidence[1 - loser_index].get("committed") is True, evidence
+        native_result = results[1]
+        ensure_result = results[0]
+        if isinstance(native_result, Exception):
+            # Atomic Ensure won; native Frappe validation refused the second identity.
+            assert "reserved" in str(native_result) or "identity" in str(native_result).lower(), native_result
+            assert evidence[1].get("rolled_back") is True, evidence
+            assert evidence[0].get("committed") is True, evidence
+            assert isinstance(ensure_result, dict) and ensure_result["outcome"] == "created", results
+        else:
+            # Native Frappe won; Atomic Ensure must recover it as the existing Draft.
+            assert isinstance(native_result, str) and native_result in invoices, results
+            assert isinstance(ensure_result, dict) and ensure_result["outcome"] == "existing", results
+            assert ensure_result["name"] == native_result
+            assert evidence[1].get("committed") is True, evidence
+            assert evidence[0].get("committed") is True, evidence
     finally:
         _cleanup(bill_no)
 
@@ -493,6 +501,7 @@ def test_a_reservation_naming_a_missing_invoice_fails_closed(bench):
             api.ensure_purchase_invoice_draft(
                 company=COMPANY, bill_no=bill_no, supplier=SUPPLIER, document=_document(bill_no)
             )
+        frappe.db.rollback()
         _destroy()
         invoices, _reservations = _committed(bill_no)
         assert invoices == []
