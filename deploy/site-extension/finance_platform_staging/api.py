@@ -428,12 +428,85 @@ def _validated_restore_state(raw, label, allowlist):
     return validated
 
 
-def _lock_restore_targets(users, permission_names):
-    """Hold locks that prevent role/permission writes and permission phantoms until request commit.
+def _read_locked_restore_state(users):
+    """Read latest roles/permission rows using locking reads, not a stale RR snapshot."""
+    placeholders = ", ".join(["%s"] * len(users))
+    if frappe.db.db_type == "mariadb":
+        role_rows = frappe.db.sql(
+            "SELECT `parent`, `role` FROM `tabHas Role` "
+            f"WHERE `parent` IN ({placeholders}) "
+            "AND `parenttype` = 'User' AND `parentfield` = 'roles' "
+            "ORDER BY `parent`, `idx` FOR UPDATE",
+            tuple(users),
+            as_dict=True,
+        )
+        permission_rows = frappe.db.sql(
+            "SELECT `name`, `user`, `allow`, `for_value`, "
+            "`apply_to_all_doctypes`, `applicable_for`, `is_default`, `hide_descendants` "
+            "FROM `tabUser Permission` FORCE INDEX (`user`) "
+            f"WHERE `user` IN ({placeholders}) ORDER BY `user`, `name` FOR UPDATE",
+            tuple(users),
+            as_dict=True,
+        )
+    elif frappe.db.db_type == "postgres":
+        role_rows = frappe.db.sql(
+            'SELECT "parent", "role" FROM "tabHas Role" '
+            f'WHERE "parent" IN ({placeholders}) '
+            'AND "parenttype" = \'User\' AND "parentfield" = \'roles\' '
+            'ORDER BY "parent", "idx" FOR UPDATE',
+            tuple(users),
+            as_dict=True,
+        )
+        permission_rows = frappe.db.sql(
+            'SELECT "name", "user", "allow", "for_value", "apply_to_all_doctypes", '
+            '"applicable_for", "is_default", "hide_descendants" '
+            'FROM "tabUser Permission" '
+            f'WHERE "user" IN ({placeholders}) ORDER BY "user", "name" FOR UPDATE',
+            tuple(users),
+            as_dict=True,
+        )
+    else:
+        _refuse(
+            f"conflict-safe rollback is unsupported on database engine {getattr(frappe.db, 'db_type', 'unknown')}",
+            frappe.ValidationError,
+        )
 
-    MariaDB uses the indexed User Permission.user range under InnoDB REPEATABLE READ, which acquires
-    next-key locks for each allowlisted target (including empty ranges). PostgreSQL takes table locks
-    that conflict with every concurrent INSERT/UPDATE/DELETE. Other engines/isolation modes fail closed.
+    state = {user: {"roles": [], "company_permissions": []} for user in users}
+    for row in role_rows:
+        user = str(row.get("parent") or "")
+        role = row.get("role")
+        if user not in state or not isinstance(role, str) or not role:
+            raise RollbackConflictError(
+                "rollback conflict: malformed current Has Role rows; no Site state was modified"
+            )
+        state[user]["roles"].append(role)
+    for user in users:
+        state[user]["roles"].sort()
+
+    for row in permission_rows:
+        user = str(row.get("user") or "")
+        if user not in state:
+            raise RollbackConflictError(
+                "rollback conflict: a Company permission is attributed to an unexpected user"
+            )
+        state[user]["company_permissions"].append(
+            {field: row.get(field) for field in PERMISSION_FIELDS}
+        )
+    for user in users:
+        state[user]["company_permissions"].sort(key=lambda row: str(row.get("name") or ""))
+    return state
+
+
+def _lock_restore_targets(users, permission_names):
+    """Lock every row and insertion gap that can affect target roles or Company permissions.
+
+    MariaDB requires InnoDB REPEATABLE READ. The User Permission.user index range is locked using
+    next-key locking, and the Has Role rows are read with FOR UPDATE. The parent User rows are locked
+    as the common serialization point for the normal User document save path.
+
+    PostgreSQL requires READ COMMITTED. SHARE ROW EXCLUSIVE locks on User, Has Role and User Permission
+    block concurrent DML; subsequent locking reads get a fresh statement snapshot. Other engines or
+    transaction isolation modes fail closed.
     """
     db_type = getattr(frappe.db, "db_type", None)
     placeholders = ", ".join(["%s"] * len(users))
@@ -458,16 +531,18 @@ def _lock_restore_targets(users, permission_names):
             "SELECT TABLE_NAME AS table_name, ENGINE AS engine "
             "FROM information_schema.TABLES "
             "WHERE TABLE_SCHEMA = DATABASE() "
-            "AND TABLE_NAME IN ('tabUser', 'tabUser Permission')",
+            "AND TABLE_NAME IN ('tabUser', 'tabHas Role', 'tabUser Permission')",
             as_dict=True,
         )
         engines = {
             str(row.get("table_name") or ""): str(row.get("engine") or "").upper()
             for row in engine_rows
         }
-        if engines.get("tabUser") != "INNODB" or engines.get("tabUser Permission") != "INNODB":
+        if any(engines.get(table) != "INNODB" for table in (
+            "tabUser", "tabHas Role", "tabUser Permission"
+        )):
             _refuse(
-                "conflict-safe rollback requires both tabUser and tabUser Permission to use InnoDB",
+                "conflict-safe rollback requires tabUser, tabHas Role and tabUser Permission to use InnoDB",
                 frappe.ValidationError,
             )
 
@@ -481,32 +556,23 @@ def _lock_restore_targets(users, permission_names):
                 "rollback conflict: one or more integration User records changed or disappeared; "
                 "no Site state was modified"
             )
-        frappe.db.sql(
-            "SELECT `name` FROM `tabUser Permission` FORCE INDEX (`user`) "
-            f"WHERE `user` IN ({placeholders}) FOR UPDATE",
-            tuple(users),
-            as_dict=True,
-        )
-        if permission_names:
-            name_placeholders = ", ".join(["%s"] * len(permission_names))
-            frappe.db.sql(
-                "SELECT `name` FROM `tabUser Permission` "
-                f"WHERE `name` IN ({name_placeholders}) FOR UPDATE",
-                tuple(permission_names),
-                as_dict=True,
-            )
         return
 
     if db_type == "postgres":
-        frappe.db.sql('LOCK TABLE "tabUser" IN SHARE ROW EXCLUSIVE MODE')
-        frappe.db.sql('LOCK TABLE "tabUser Permission" IN SHARE ROW EXCLUSIVE MODE')
-        if permission_names:
-            name_placeholders = ", ".join(["%s"] * len(permission_names))
-            frappe.db.sql(
-                f'SELECT "name" FROM "tabUser Permission" WHERE "name" IN ({name_placeholders}) FOR UPDATE',
-                tuple(permission_names),
-                as_dict=True,
+        isolation_rows = frappe.db.sql("SHOW transaction_isolation", as_dict=True)
+        isolation = (
+            str(next(iter(isolation_rows[0].values())) or "").lower()
+            if isolation_rows
+            else ""
+        )
+        if isolation != "read committed":
+            _refuse(
+                "conflict-safe rollback requires PostgreSQL READ COMMITTED; "
+                f"the current isolation is {isolation or 'unknown'}",
+                frappe.ValidationError,
             )
+        for table in ('"tabUser"', '"tabHas Role"', '"tabUser Permission"'):
+            frappe.db.sql(f"LOCK TABLE {table} IN SHARE ROW EXCLUSIVE MODE")
         return
 
     _refuse(
@@ -514,7 +580,6 @@ def _lock_restore_targets(users, permission_names):
         "no Site state was modified",
         frappe.ValidationError,
     )
-
 
 def _rollback_conflicts(actual, expected):
     conflicts = []
@@ -575,7 +640,7 @@ def restore_state(state=None, expected_current=None):
     # This read and every mutation below run in this same Frappe request transaction while the
     # engine-specific locks remain held. Frappe commits only after the request succeeds and rolls
     # back the transaction when this method raises.
-    actual = {user: _user_state(user) for user in users}
+    actual = _read_locked_restore_state(users)
     conflicts = _rollback_conflicts(actual, expected)
     if conflicts:
         raise RollbackConflictError(
@@ -604,5 +669,5 @@ def restore_state(state=None, expected_current=None):
                 values["doctype"] = "User Permission"
                 frappe.get_doc(values).insert(ignore_permissions=True, set_name=row["name"])
 
-    restored = {user: _user_state(user) for user in users}
+    restored = _read_locked_restore_state(users)
     return {"restored": restored}
