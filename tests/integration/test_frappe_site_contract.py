@@ -168,15 +168,33 @@ def _validate_live_baseline(site: HttpSiteOperator, users_json: str) -> dict:
             pytest.skip(f"live mutation test skipped: {user} has incomplete baseline state")
         if (
             not isinstance(state["roles"], list)
+            or len(state["roles"]) != len(set(state["roles"]))
             or set(state["roles"]) - allowed_roles
             or not isinstance(state["company_permissions"], list)
             or any(not isinstance(row, dict) or set(row) != permission_fields
                    for row in state["company_permissions"])
         ):
             pytest.skip(f"live mutation test skipped: {user} has non-restorable baseline permissions or roles")
+        permission_names = set()
         for row in state["company_permissions"]:
-            if row.get("user") != user or row.get("allow") != "Company":
-                pytest.skip(f"live mutation test skipped: {user} has a foreign Company permission row")
+            if (
+                row.get("user") != user
+                or row.get("allow") != "Company"
+                or not isinstance(row.get("name"), str)
+                or not row["name"]
+                or row["name"] in permission_names
+                or not isinstance(row.get("for_value"), str)
+                or not row["for_value"]
+                or any(
+                    not (isinstance(row.get(field), (int, bool))
+                         and row[field] in (0, 1))
+                    for field in ("apply_to_all_doctypes", "is_default", "hide_descendants")
+                )
+                or row.get("applicable_for") not in (None, "")
+                   and not isinstance(row.get("applicable_for"), str)
+            ):
+                pytest.skip(f"live mutation test skipped: {user} has a malformed Company permission row")
+            permission_names.add(row["name"])
             if not site.read(
                 "Company",
                 filters=[["name", "=", row["for_value"]]],
@@ -393,41 +411,8 @@ def test_real_apply_and_restore_round_trip_complete_frappe_permission_state(
 ) -> None:
     """Opt-in CAS test: successful restore and drift refusal on the allowlisted disposable Site."""
     users_json = json.dumps(INTEGRATION_USERS)
-    original = site.call(extension_api_method(EXTENSION, "user_state"), params={"users": users_json})
+    original = _validate_live_baseline(site, users_json)
     expected_names = {entry["user"] for entry in INTEGRATION_USERS}
-    assert isinstance(original, dict) and set(original) == expected_names
-
-    allowed_roles = {
-        "Accounts User",
-        "Accounts Manager",
-        "Sales User",
-        "Purchase User",
-        "Stock User",
-        "Report Manager",
-    }
-    permission_fields = {
-        "name", "user", "allow", "for_value", "apply_to_all_doctypes",
-        "applicable_for", "is_default", "hide_descendants",
-    }
-    for user, state in original.items():
-        assert isinstance(state, dict) and set(state) == {"roles", "company_permissions"}
-        if set(state["roles"]) - allowed_roles:
-            pytest.skip(
-                f"live mutation test skipped: {user} has baseline roles outside the extension allowlist"
-            )
-        assert isinstance(state["company_permissions"], list)
-        if any(
-            not isinstance(row, dict) or set(row) != permission_fields
-            for row in state["company_permissions"]
-        ):
-            pytest.skip(f"live mutation test skipped: {user} has an incomplete Company permission row")
-        for row in state["company_permissions"]:
-            assert site.read(
-                "Company",
-                filters=[["name", "=", row["for_value"]]],
-                fields=["name"],
-                limit=1,
-            ), f"baseline Company {row['for_value']} no longer exists"
 
     mutation_started = False
     try:
