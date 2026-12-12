@@ -299,7 +299,7 @@ def _recover(company: str, bill_no: str, supplier: str, conflict: identity.Ident
 def _version_components(value: Any, *, label: str) -> tuple[int, int, int]:
     if not isinstance(value, str):
         raise frappe.ValidationError(f"{label} is not an identifiable version")
-    match = re.match(r"^(\d+)\.(\d+)(?:\.(\d+))?", value.strip())
+    match = re.fullmatch(r"(\d+)\.(\d+)(?:\.(\d+))?(?:[-+].+)?", value.strip())
     if match is None:
         raise frappe.ValidationError(f"{label} is not an identifiable version")
     return int(match.group(1)), int(match.group(2)), int(match.group(3) or 0)
