@@ -1308,10 +1308,9 @@ class AgencyErpNext:
         by the transport, for the count and for every page alike.
         """
         self._authorize(AGENCY_READ_OPERATION)
-        resolved = list(fields or ("name", "company"))
-        if "company" not in resolved:
-            # Every row has to be attributable to the agency's Company, and the transport refuses a
-            # Company-scoped row that names none, so the field is always asked for.
+        resolved = list(fields or ("name",))
+        if doctype in AGENCY_COMPANY_SCOPED_DOCTYPES and "company" not in resolved:
+            # Company-scoped rows must be attributable to the transport's independently bound Company.
             resolved.append("company")
         return read_complete(
             self._transport,
