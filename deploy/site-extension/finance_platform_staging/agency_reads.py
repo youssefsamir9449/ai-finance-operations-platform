@@ -239,7 +239,7 @@ def _validated_fields(doctype, raw_fields, meta):
 @frappe.whitelist(methods=["POST"])
 def complete_read(doctype=None, filters=None, fields=None, company=None, max_rows=None, page_size=None):
     """Return a complete permission-aware result from one verified transaction snapshot."""
-    if doctype not in ALLOWED_DOCTYPES:
+    if not isinstance(doctype, str) or doctype not in ALLOWED_DOCTYPES:
         _refuse(f"{doctype!r} is not an agency DocType this endpoint may read")
     if isinstance(max_rows, bool) or max_rows != MAX_ROWS:
         _refuse(f"complete agency reads use the fixed maximum of {MAX_ROWS} rows")
