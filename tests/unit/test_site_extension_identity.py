@@ -64,9 +64,19 @@ class FakeDB:
             {"doctype": doctype, "name": name, "for_update": kwargs.get("for_update", False)}
         )
         self.events.append(("get_value", kwargs.get("for_update", False)))
-        row = self.table(doctype).get(name)
-        if row is None or name in self.hide_once or name in self.hide_always:
-            self.hide_once.discard(name)
+        if isinstance(name, dict):
+            row = next(
+                (candidate for candidate in self.table(doctype).values()
+                 if all(candidate.get(key) == value for key, value in name.items())),
+                None,
+            )
+        else:
+            row = self.table(doctype).get(name)
+        if row is None or (isinstance(name, str) and (
+            name in self.hide_once or name in self.hide_always
+        )):
+            if isinstance(name, str):
+                self.hide_once.discard(name)
             return None
         if as_dict:
             return {field: row.get(field) for field in (fields or row)}
@@ -75,9 +85,30 @@ class FakeDB:
         return [row.get(field) for field in (fields or row)]
 
     def exists(self, doctype, name=None, *args, **kwargs) -> bool:
-        if isinstance(name, dict):  # filters form, unused by these tests
-            return False
+        if isinstance(name, dict):
+            return any(
+                all(row.get(key) == value for key, value in name.items())
+                for row in self.table(doctype).values()
+            )
         return name in self.table(doctype)
+
+    def get_table_columns(self, doctype: str) -> list[str]:
+        if doctype == "Finance Platform Purchase Invoice Identity":
+            return [
+                "name", "reservation_key", "identity_tuple", "company",
+                "bill_no", "supplier", "purchase_invoice",
+            ]
+        if doctype == "Patch Log":
+            return ["name", "patch", "skipped"]
+        return list(self.table(doctype).keys())
+
+    def sql(self, query, values=None, as_dict=False, **kwargs):
+        normalized = " ".join(str(query).upper().split())
+        if "KEY_COLUMN_USAGE" in normalized:
+            return [{"column_name": "name"}]
+        if "SELECT VERSION()" in normalized:
+            return [{"database_version": "10.11.8-MariaDB", "transaction_isolation": "REPEATABLE-READ"}]
+        raise AssertionError(f"unexpected capability SQL: {query}")
 
     def get_all(self, doctype, filters=None, fields=None, **kwargs):
         rows = list(self.table(doctype).values())
@@ -134,6 +165,7 @@ class FakeDocument:
 def build_frappe() -> types.ModuleType:
     frappe = types.ModuleType("frappe")
     frappe.db = FakeDB()
+    frappe.__version__ = "15.130.1"
     frappe.conf = {}
     frappe.session = SimpleNamespace(user="")
     frappe.ValidationError = ValidationError
@@ -162,6 +194,24 @@ def build_frappe() -> types.ModuleType:
 
     frappe.get_doc = get_doc
     frappe.get_all = lambda doctype, **kwargs: frappe.db.get_all(doctype, **kwargs)
+    reservation_fields = [
+        SimpleNamespace(fieldname="reservation_key", fieldtype="Data", unique=1, reqd=1, length=64),
+        *[
+            SimpleNamespace(fieldname=name, fieldtype="Data", unique=0, reqd=1, length=140)
+            for name in ("identity_tuple", "company", "bill_no", "supplier", "purchase_invoice")
+        ],
+    ]
+    frappe.get_meta = lambda doctype: SimpleNamespace(
+        autoname="field:reservation_key", fields=reservation_fields
+    )
+    frappe.db.table("DocType")["Finance Platform Purchase Invoice Identity"] = {
+        "name": "Finance Platform Purchase Invoice Identity"
+    }
+    frappe.db.table("DocType")["Patch Log"] = {"name": "Patch Log"}
+    patch_name = "finance_platform_erpnext.patches.v1_0.backfill_purchase_invoice_identities"
+    frappe.db.table("Patch Log")[patch_name] = {
+        "name": patch_name, "patch": patch_name, "skipped": 0
+    }
     frappe.parse_json = json.loads
     return frappe
 
@@ -621,12 +671,19 @@ def test_the_endpoint_fails_closed_when_the_owner_no_longer_matches(app):
         )
 
 
-def test_the_capability_answer_names_the_contract_and_the_primitive(app):
+def test_the_capability_answer_proves_the_installed_schema_and_backfill(app):
     answer = app.api.purchase_invoice_identity_capability()
+    assert answer["contract"] == "finance-platform.purchase-invoice-identity-capability.v2"
     assert answer["ensure_contract"] == "finance-platform.purchase-invoice-ensure.v1"
-    assert answer["match_contract"] == "finance-platform.purchase-invoice-match.v1"
+    assert answer["match_contract"] == "finance-platform.purchase-invoice-match.v2"
     assert answer["identity_doctype"] == "Finance Platform Purchase Invoice Identity"
     assert answer["uniqueness"] == "database primary key of the identity DocType"
+    assert answer["frappe_version"] == "15.130.1"
+    assert answer["database_version"] == "10.11.8-MariaDB"
+    assert answer["identity_primary_key"] == ["name"]
+    assert answer["schema_verified"] is True
+    assert answer["backfill_completed"] is True
+    assert answer["ready"] is True
 
 
 # -- the backfill ------------------------------------------------------
