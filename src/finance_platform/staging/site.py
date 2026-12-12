@@ -225,6 +225,8 @@ class HttpSiteOperator:
 
     # -- the operator protocol -------------------------------------------
     def probe(self) -> SiteFacts:
+        # Never let a successful probe from an earlier run survive a failed new probe.
+        self._probed_facts = None
         facts = parse_versions(
             self.call("frappe.utils.change_log.get_versions"), site=self._base_url
         )
