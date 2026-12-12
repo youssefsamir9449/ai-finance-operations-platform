@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from typing import Mapping
 
 from finance_platform.domain.gl import GL_ENTRY_FIELDS, REQUIRED_ENTRY_FIELDS
