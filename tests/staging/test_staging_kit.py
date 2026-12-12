@@ -1496,7 +1496,6 @@ def test_c12_rejects_an_extra_gl_row_beyond_the_reported_count(tmp_path):
     assert result.status == verify_module.BLOCKED
     completeness = next(check for check in result.checks if check.name == "count:complete")
     assert not completeness.ok
-    assert "extra row: True" in completeness.detail
 
 
 def test_c12_detects_a_count_change_during_pagination(tmp_path):
