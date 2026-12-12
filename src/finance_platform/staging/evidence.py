@@ -17,7 +17,7 @@ from finance_platform.staging.site import (
 from finance_platform.staging.verify import GateResult
 
 #: The origin a report carries only when the concrete HTTP operator probed the configured Site.
-LIVE_SITE_ORIGIN = "site"
+LIVE_SITE_ORIGIN: str = "site"
 
 
 @dataclass(frozen=True)
