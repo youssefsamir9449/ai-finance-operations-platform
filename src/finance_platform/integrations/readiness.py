@@ -196,6 +196,9 @@ def check_customer_purchase_invoice_matching(client: object, *, index: int = 1) 
     binding = getattr(client, "company_binding", None)
     if binding is None:
         return CapabilityCheck(name, False, "the client has no immutable registry-derived Company binding")
+    binding_fields = ("customer_id", "site", "site_base_url", "secret_path", "legal_entity", "company", "currency")
+    if any(not isinstance(getattr(binding, field, None), str) or not getattr(binding, field).strip() for field in binding_fields):
+        return CapabilityCheck(name, False, "the customer binding is incomplete or malformed")
     probe = getattr(client, "probe_purchase_invoice_match_capability", None)
     if not callable(probe):
         return CapabilityCheck(name, False, "the client does not implement the versioned complete-match probe")
