@@ -650,6 +650,7 @@ def _match_message(*, company="Acme Trading LLC", bill_no="INV-1", supplier="SUP
         "complete": True,
         "overflow": False,
         "match_count": len(rows),
+        "match_count_lower_bound": None,
         "matches": rows,
     }
     message.update(overrides)
