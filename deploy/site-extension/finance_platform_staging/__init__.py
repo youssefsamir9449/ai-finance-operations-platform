@@ -4,4 +4,4 @@ The version here is the one Frappe reports for the app and the one the kit compa
 configuration, so there is exactly one place to change it.
 """
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
