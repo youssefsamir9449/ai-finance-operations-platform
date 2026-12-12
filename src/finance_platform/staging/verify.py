@@ -81,6 +81,10 @@ def _roles_answer(answer: object, *, user: str) -> list[str]:
     return answer
 
 
+def _flag_is(value: object, expected: int) -> bool:
+    return isinstance(value, (int, bool)) and value in (0, 1) and value == expected
+
+
 def _permission_contract(user: str, expected_companies: set[str], answer: object) -> tuple[bool, str]:
     if not isinstance(answer, list):
         raise SiteUnavailable(f"company_permissions for {user} did not return a list")
@@ -95,13 +99,13 @@ def _permission_contract(user: str, expected_companies: set[str], answer: object
         actual_companies.append(value)
         if row.get("user") != user or row.get("allow") != "Company":
             invalid.append(f"{value or index}: wrong permission identity")
-        if row.get("apply_to_all_doctypes") not in (1, True):
+        if not _flag_is(row.get("apply_to_all_doctypes"), 1):
             invalid.append(f"{value}: not global across DocTypes")
         if row.get("applicable_for") not in (None, ""):
             invalid.append(f"{value}: scoped to {row.get('applicable_for')}")
-        if row.get("is_default") not in (0, False):
+        if not _flag_is(row.get("is_default"), 0):
             invalid.append(f"{value}: marked default")
-        if row.get("hide_descendants") not in (1, True):
+        if not _flag_is(row.get("hide_descendants"), 1):
             invalid.append(f"{value}: descendants are visible")
         if not isinstance(row.get("name"), str) or not row.get("name"):
             invalid.append(f"{value}: missing permission identity")
