@@ -13,14 +13,16 @@ from pathlib import Path
 
 import pytest
 
-from finance_platform.config import Environment, Settings
+from finance_platform.config import ConfigurationError, Environment, Settings
 from finance_platform.domain.integration_mappings import (
     AgencyReferences,
     CustomerRecord,
     ErpNextSiteBinding,
     EuronBinding,
     LegalEntity,
+    MappingError,
     UnknownCustomer,
+    UnknownLegalEntity,
     resolve_site,
 )
 from finance_platform.storage.sql_registry import RegistryUnavailable, SqlClientRegistry
@@ -158,7 +160,7 @@ def test_a_site_binding_without_its_own_secret_is_refused(registry):
         connection.commit()
     finally:
         connection.close()
-    with pytest.raises(Exception):
+    with pytest.raises(MappingError):
         registry.get("cust-a")
 
 
@@ -172,7 +174,7 @@ def test_a_customer_with_no_legal_entity_is_refused(registry):
         connection.commit()
     finally:
         connection.close()
-    with pytest.raises(Exception):
+    with pytest.raises(MappingError):
         registry.get("cust-a")
 
 
@@ -203,7 +205,7 @@ def test_one_customers_legal_entity_cannot_be_resolved_through_another(registry)
     registry.add(record("cust-b", site="beta", entities=(
         LegalEntity(code="BTL", name="Beta Logistics LLC", country="DE", currency="EUR"),
     )))
-    with pytest.raises(Exception):
+    with pytest.raises(UnknownLegalEntity):
         resolve_site(registry, "cust-a", "BTL")
 
 
@@ -386,7 +388,7 @@ def test_a_binding_is_read_from_one_snapshot_while_a_replacement_commits(tmp_pat
 
 # -- composition ------------------------------------------------------
 def test_staging_without_a_registry_refuses_to_compose():
-    with pytest.raises(Exception):
+    with pytest.raises(ConfigurationError):
         customer_registry(Settings(environment=Environment.STAGING))
 
 

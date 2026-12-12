@@ -14,6 +14,9 @@ Two properties matter more than the storage:
 
 Reads are per call, so a customer provisioned while the worker is running becomes available without a
 restart, and a removed one stops being authorized.
+
+This is a SQLite implementation: one database file, shared only by the processes that open that same
+file. There is no PostgreSQL adapter and no row-level security policy here.
 """
 
 from __future__ import annotations
@@ -88,7 +91,7 @@ class RegistryUnavailable(MappingError):
 
 
 class SqlClientRegistry:
-    """Durable customer bindings in one SQLite database file, with Postgres DDL alongside."""
+    """Durable customer bindings in one SQLite database file. SQLite only, no PostgreSQL adapter."""
 
     durable = True
 

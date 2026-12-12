@@ -2,12 +2,34 @@
 
 The registry answers one question per customer: which Site may this customer's document be written to,
 with which credential, and under which legal entity. It is the control that stops a correctly-scoped
-agent from writing into the wrong customer's books, so it has to be durable, shared by every process,
-and editable while the worker runs.
+agent from writing into the wrong customer's books, so it has to be durable, editable while the worker
+runs, and identical in every process that authorizes a write.
 
-**Status: `IMPLEMENTED_NOT_VERIFIED`.** The durable registry exists and is tested; it has not been
-configured in a staging environment, and the Postgres deployment has not been run with row-level
-security.
+**Status: `IMPLEMENTED_NOT_VERIFIED`, SQLite only.** The durable registry exists and is tested against
+SQLite. It has not been configured in a staging environment. There is no PostgreSQL runtime, no
+PostgreSQL adapter and no row-level security policy, and the schema in
+`migrations/0003_customer_registry.sql` is SQLite DDL.
+
+## Runtime: SQLite only
+
+`SqlClientRegistry` is the only durable implementation, and it opens one SQLite database file at
+`FINPLAT_REGISTRY_DB_PATH`. Nothing in the runtime speaks PostgreSQL: there is no adapter, no
+connection pool, no PostgreSQL migration runner and no RLS policy. PostgreSQL runtime support is
+follow-up work (issue #14), and database-enforced tenant isolation is issue #15.
+
+What that means for a deployment:
+
+- **The file is the registry.** Every process that resolves a customer must open the same file on the
+  same filesystem. A path inside a container's own writable layer is a registry of its own.
+- **Two workers with two files are two registries.** A customer provisioned through one is unknown to
+  the other, and a customer removed through one stays authorized in the other, until both open one
+  file. A worker started against a fresh empty file authorizes nobody.
+- **A local SQLite file is not shared state across containers or machines.** SQLite coordinates readers
+  and writers on one filesystem; it is not a network database. Sharing the file between containers or
+  hosts would need a filesystem with working POSIX locking, and none has been tested here.
+- **Writes serialize on SQLite's own lock.** `add()` and `remove()` hold the write lock for one whole
+  binding, and `get()` reads all four queries in one read transaction. That is correct for a handful of
+  writers on one file; it is not a capacity plan for many workers writing the same file.
 
 ## What it stores
 
@@ -46,8 +68,9 @@ activities.
   (`temporal/worker.py:customer_registry`), and settings validation reports the same gap.
 - Local and CI compose `InMemoryClientRegistry`, which declares `durable = False` in its own class so a
   reader cannot mistake it for the real thing.
-- `migrations/0003_customer_registry.sql` is the DDL. The SQLite reference implementation and the
-  Postgres DDL are kept in step by hand, as with the other stores.
+- `migrations/0003_customer_registry.sql` is the DDL, in SQLite syntax. `SqlClientRegistry` applies the
+  same schema itself when it opens the file. There is no PostgreSQL DDL in this repository yet; see
+  issue #14.
 
 ## Provisioning
 
@@ -64,7 +87,8 @@ nobody chose.
 | the same customer removed, and its next document refused | removal is immediate and fails closed |
 | two customers with the same legal-entity code, each posting to its own Site | isolation is by customer, not by entity code |
 | a Site binding with its secret path removed, and the read refused | the registry refuses an incomplete binding rather than defaulting |
-| the Postgres deployment with row-level security enabled, and a query as one customer that cannot see another's rows | tenant isolation is the database's, not only the query's |
+| the PostgreSQL deployment with row-level security enabled, and a query as one customer that cannot see another's rows (follow-up: #14, #15) | tenant isolation is the database's, not only the query's |
 
 None of that exists here. The tests use SQLite and the in-memory composition; they prove the code's
-refusals, not the deployment's isolation.
+refusals, not the deployment's isolation, and nothing above has been run against a deployed
+environment.
