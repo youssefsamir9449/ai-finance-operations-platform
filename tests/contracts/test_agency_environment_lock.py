@@ -240,3 +240,60 @@ def test_the_readme_documents_the_environment_lock_and_how_to_verify_it() -> Non
     for gap in ("ship no lockfile", "uv~=0.13.5", "Yarn without a version", "Debian base image"):
         assert gap in readme, f"the README must name the floating dependency: {gap!r}"
     assert "one Python line" in readme
+
+
+def test_agency_provisioning_is_lock_driven_and_keeps_customer_sites_separate() -> None:
+    app_lock = load_app_lock()
+    customer_sites = app_lock["customer_sites"]
+    assert isinstance(customer_sites, dict)
+    assert customer_sites["version_policy"] == "independent"
+    assert customer_sites["enforced_agency_pins"] is False
+
+    script = (AGENCY / "provision.sh").read_text(encoding="utf-8")
+    for required in (
+        "apps.lock.json",
+        "environment.lock.json",
+        "git -C apps/frappe checkout --detach",
+        "git -C apps/erpnext checkout --detach",
+        "git -C apps/crm checkout --detach",
+        "bench setup requirements",
+        "yarn install --frozen-lockfile",
+        'bench --site "$AGENCY_SITE" install-app erpnext',
+        'bench --site "$AGENCY_SITE" install-app crm',
+        'bench --site "$AGENCY_SITE" migrate',
+        'settings.enabled = 1',
+        'settings.create_customer_on_status_change = 0',
+        'settings.is_erpnext_in_different_site = 0',
+    ):
+        assert required in script, f"provisioning must include {required!r}"
+
+    # Existing Sites are validated, never silently migrated or overwritten on a rerun.
+    existing_site_branch = script.split('if [[ -e "$SITE_CONFIG" ]]; then', 1)[1].split(
+        "if [[ -e \"$BENCH_PATH/sites/$AGENCY_SITE\" ]]; then", 1
+    )[0]
+    assert "list-apps" in existing_site_branch
+    assert "migrate" not in existing_site_branch
+    assert "install-app" not in existing_site_branch
+    assert "drop-database" not in script
+    assert "rm -rf" not in script
+    assert "git reset --hard" not in script
+    assert "git submodule" not in script
+    assert "apps/crm" in script
+
+
+def test_agency_real_site_validator_checks_crm_runtime_and_http_route() -> None:
+    validator = (AGENCY / "validate.sh").read_text(encoding="utf-8")
+    for required in (
+        "bench --site",
+        "list-apps",
+        "frappe.db.exists",
+        "crm.fcrm.doctype.crm_deal.crm_deal",
+        "crm.fcrm.doctype.erpnext_crm_settings.erpnext_crm_settings",
+        "website_route_rules",
+        "/crm/<path:app_path>",
+        "create_customer_on_status_change",
+        "is_erpnext_in_different_site",
+        "curl",
+        "HTTP_STATUS",
+    ):
+        assert required in validator, f"real-Site validator must check {required!r}"
