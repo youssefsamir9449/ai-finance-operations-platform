@@ -15,7 +15,7 @@ from typing import Any
 import httpx
 import pytest
 
-from finance_platform.integrations.base import MalformedResponse
+from finance_platform.integrations.base import MalformedResponse, TransientError
 from finance_platform.integrations.erpnext.client import (
     CUSTOMER_DOCTYPE_POLICY,
     ERP_ROUTE_PARAMS,
@@ -373,7 +373,7 @@ def test_purchase_invoice_create_requires_explicit_integer_draft_response(respon
         document["docstatus"] = {"malformed": "draft"}.get(response_status, response_status)
     _override_json_response(fake, "POST", "/api/resource/Purchase Invoice", {"data": document})
     bound = client(fake, ScopedAuthorizer((WRITE,)))
-    with pytest.raises(ErpRequestRefused):
+    with pytest.raises(TransientError) as raised:
         if typed:
             bound.create_document("Purchase Invoice", {"company": "Acme Trading LLC"})
         else:
@@ -381,6 +381,8 @@ def test_purchase_invoice_create_requires_explicit_integer_draft_response(respon
                 "POST", "/api/resource/Purchase Invoice",
                 json={"company": "Acme Trading LLC", "supplier": "SUP-1"},
             )
+    assert raised.value.retryable is True
+    assert raised.value.operation == "create Purchase Invoice response validation"
     assert [method for method, _ in fake.requests] == ["POST"]
 
 
