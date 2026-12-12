@@ -230,7 +230,7 @@ class _AgencySiteClient(FrappeClient):
             )
         return parsed
 
-    def _conditional_update_request(self, method, path, *, json, **kw):  # type: ignore[no-untyped-def]
+    def _conditional_update_request(self, method, path, *, json, **kw) -> dict[str, Any]:  # type: ignore[no-untyped-def]
         """The one RPC this transport sends: a Site-side, Company-checked conditional update.
 
         Everything about the call is decided here, before it is built: the route is this exact path
@@ -335,7 +335,7 @@ class _AgencySiteClient(FrappeClient):
                 f"the Site did not confirm the update: {message.get('reason') or message!r}",
             )
         return dict(message)
-    def _complete_read_request(self, method, path, *, json, **kw):  # type: ignore[no-untyped-def]
+    def _complete_read_request(self, method, path, *, json, **kw) -> list[dict[str, Any]]:  # type: ignore[no-untyped-def]
         """Read one complete set through the exact permission-aware Site-side endpoint."""
         if str(method).upper() != "POST":
             raise AgencyRequestRefused("complete agency read", "the Site-side complete read is POST-only")
@@ -431,18 +431,18 @@ class _AgencySiteClient(FrappeClient):
                 )
             if doctype in self.COMPANY_SCOPED_DOCTYPES:
                 self._check_record_company(doctype, row, "complete agency read")
-        return rows
+        return [dict(row) for row in rows]
 
     def complete_documents(
         self,
         doctype: str,
-        filters,
+        filters: Sequence[Sequence[Any]],
         *,
-        fields,
+        fields: Sequence[str],
         operation: str,
     ) -> list[dict[str, Any]]:
         """One named Site-side request returns the complete bounded set or refuses it."""
-        return self.request(
+        return self._complete_read_request(
             "POST",
             AGENCY_COMPLETE_READ_PATH,
             json={
@@ -451,8 +451,6 @@ class _AgencySiteClient(FrappeClient):
                 "fields": list(fields),
                 "company": self.company if doctype in self.COMPANY_SCOPED_DOCTYPES else None,
             },
-            idempotent=False,
-            operation=operation,
         )
 
     def _scoped_filters(self, filters, operation: str):  # type: ignore[no-untyped-def]
@@ -615,12 +613,10 @@ class _AgencySiteClient(FrappeClient):
         afterwards. What it does not prove is anything about the Site's own correctness - that is Gate
         A18, which needs a real Site.
         """
-        return self.request(
+        return self._conditional_update_request(
             "POST",
             CONDITIONAL_UPDATE_PATH,
             json={"doctype": doctype, "name": name, "values": dict(values), "company": self.company},
-            idempotent=False,
-            operation=f"conditional update {doctype}",
         )
 
     # -- reads ------------------------------------------------------------
@@ -782,7 +778,7 @@ class AgencyErpNext:
 
     def __init__(
         self,
-        transport: FrappeClient,
+        transport: AgencySiteTransport,
         *,
         company: str,
         site: str = "",
