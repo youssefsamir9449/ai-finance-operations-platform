@@ -6,7 +6,7 @@ from enum import Enum
 
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, cast
 
 import httpx
 
@@ -103,7 +103,7 @@ class MalformedResponse(PermanentError):
 
 
 def document_list(
-    body: Any, *, service: str, operation: str, where: str = "data"
+    body: object, *, service: str, operation: str, where: str = "data"
 ) -> list[Mapping[str, Any]]:
     """Validate a Frappe resource-list envelope and return its rows.
 
@@ -114,25 +114,26 @@ def document_list(
         raise MalformedResponse(
             service, operation, f"the response was {type(body).__name__}, not an object"
         )
-    if where not in body:
+    envelope = cast("Mapping[str, object]", body)
+    if where not in envelope:
         raise MalformedResponse(
             service, operation, f"the response has no {where!r} property"
         )
-    rows = body[where]
+    rows = envelope[where]
     if not isinstance(rows, list):
         raise MalformedResponse(
             service,
             operation,
             f"{where!r} was {type(rows).__name__}, not a list",
         )
-    for index, row in enumerate(rows):
+    for index, row in enumerate(cast("list[object]", rows)):
         if not isinstance(row, Mapping):
             raise MalformedResponse(
                 service,
                 operation,
                 f"{where}[{index}] was {type(row).__name__}, not an object",
             )
-    return rows
+    return cast("list[Mapping[str, Any]]", rows)
 
 
 @dataclass(frozen=True)
@@ -256,12 +257,13 @@ class HttpAdapter:
         try:
             body = response.json()
             if isinstance(body, dict):
-                code = str(body.get("exc_type") or body.get("error") or "")[:80] or None
+                payload = cast("Mapping[str, object]", body)
+                code = str(payload.get("exc_type") or payload.get("error") or "")[:80] or None
                 message = str(
-                    body.get("exception")
-                    or body.get("message")
-                    or body.get("error_description")
-                    or _first_server_message(body)
+                    payload.get("exception")
+                    or payload.get("message")
+                    or payload.get("error_description")
+                    or _first_server_message(payload)
                     or message
                 )[:300]
         except ValueError:
@@ -295,7 +297,7 @@ class HttpAdapter:
         self.close()
 
 
-def _first_server_message(body: Mapping[str, Any]) -> str | None:
+def _first_server_message(body: Mapping[str, object]) -> str | None:
     """Frappe reports validation failures in `_server_messages` as a JSON string of objects."""
     raw = body.get("_server_messages")
     if not raw:
@@ -304,12 +306,13 @@ def _first_server_message(body: Mapping[str, Any]) -> str | None:
         import json
 
         messages = json.loads(raw) if isinstance(raw, str) else raw
-        first = messages[0] if isinstance(messages, list) and messages else None
+        sequence = cast("list[object]", messages) if isinstance(messages, list) else []
+        first = sequence[0] if sequence else None
         if isinstance(first, str):
             parsed = json.loads(first)
-            return str(parsed.get("message") or first)
+            return str(cast("Mapping[str, object]", parsed).get("message") or first)
         if isinstance(first, dict):
-            return str(first.get("message") or "")
+            return str(cast("Mapping[str, object]", first).get("message") or "")
     except (ValueError, TypeError, IndexError):
         return None
     return None
