@@ -25,9 +25,9 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, cast
 
-from finance_platform.domain.gl import ExpectedEntry, UnsupportedTreatment, expected_gl, verify_gl
+from finance_platform.domain.gl import UnsupportedTreatment, expected_gl, verify_gl
 from finance_platform.domain.precision import (
     CurrencyPrecision,
     PrecisionConfiguration,
@@ -138,19 +138,22 @@ def _count(source: Mapping[str, Any], key: str) -> int:
     return value
 
 
-def bundle_from_mapping(raw: Mapping[str, Any]) -> EvidenceBundle:
+def bundle_from_mapping(raw: Any) -> EvidenceBundle:
     """Read a bundle strictly. A missing field is a refusal, never a default."""
     if not isinstance(raw, Mapping):
         raise EvidenceError("the bundle is not an object")
+    raw = cast(Mapping[str, Any], raw)
     origin = _text(raw, "origin")
     if origin not in ORIGINS:
         raise EvidenceError(f"origin must be one of {ORIGINS}, not {origin!r}")
     entries = raw.get("gl_entries")
     if not isinstance(entries, list) or not entries:
         raise EvidenceError("the bundle carries no GL entries, so nothing can be verified")
+    typed_entries: list[Mapping[str, Any]] = []
     for index, row in enumerate(entries):
         if not isinstance(row, Mapping):
             raise EvidenceError(f"gl_entries[{index}] is not an object")
+        typed_entries.append(cast(Mapping[str, Any], row))
     financial = raw.get("financial")
     precision = raw.get("precision")
     if not isinstance(financial, Mapping):
@@ -170,9 +173,9 @@ def bundle_from_mapping(raw: Mapping[str, Any]) -> EvidenceBundle:
         currency=_text(raw, "currency"),
         voucher_type=_text(raw, "voucher_type"),
         voucher_no=_text(raw, "voucher_no"),
-        financial=financial,
-        precision=precision,
-        gl_entries=tuple(entries),
+        financial=cast(Mapping[str, Any], financial),
+        precision=cast(Mapping[str, Any], precision),
+        gl_entries=tuple(typed_entries),
         count_before=_count(raw, "count_before"),
         count_after=_count(raw, "count_after"),
         probe_row_found=probe,
@@ -201,10 +204,16 @@ def _precision(bundle: EvidenceBundle) -> CurrencyPrecision:
             "the capture does not carry the Site's answer for both GL Entry amount fields"
         )
     debit = PrecisionConfiguration.from_site_response(
-        debit_answer, company=bundle.company, currency=bundle.currency, field_name="debit"
+        cast(Mapping[str, Any], debit_answer),
+        company=bundle.company,
+        currency=bundle.currency,
+        field_name="debit",
     )
     credit = PrecisionConfiguration.from_site_response(
-        credit_answer, company=bundle.company, currency=bundle.currency, field_name="credit"
+        cast(Mapping[str, Any], credit_answer),
+        company=bundle.company,
+        currency=bundle.currency,
+        field_name="credit",
     )
     return resolve_gl_entry_precision(debit, credit)
 
@@ -316,8 +325,12 @@ def verify_c12(
     precision_by_company: dict[str, int] = {}
     for index, capture in enumerate(captures):
         prefix = f"capture[{index}]:"
-        debit_answer = capture.precision.get("debit")
-        reported = debit_answer.get("effective_precision") if isinstance(debit_answer, Mapping) else None
+        debit_answer: Any = capture.precision.get("debit")
+        reported: Any = (
+            cast(Mapping[str, Any], debit_answer).get("effective_precision")
+            if isinstance(debit_answer, Mapping)
+            else None
+        )
         try:
             precision = _precision(capture)
         except (PrecisionUnavailable, EvidenceError) as exc:
