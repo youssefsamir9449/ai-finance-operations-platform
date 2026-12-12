@@ -81,7 +81,7 @@ Callers must use these fully qualified method names and arguments:
 | `finance_platform_staging.api.mariadb_runtime` | none | Fixed MariaDB version, session isolation, locking-table engines and selected User Permission BTREE index metadata. Refuses non-MariaDB Sites. |
 | `finance_platform_staging.api.apply_permissions` | `users` | Converges roles and Company User Permission rows. |
 | `finance_platform_staging.company_update.conditional_update` | `doctype`, `name`, `values`, `company` | POST-only, lock-first update of one allowlisted Company-scoped document; checks permission against the locked document and verifies Company with a locking current read. |
-| `finance_platform_staging.agency_reads.complete_read` | `doctype`, `filters`, `fields`, `company`, `max_rows`, `page_size` | POST-only permission-aware complete read; returns all matching rows from one verified MariaDB InnoDB Repeatable Read snapshot or refuses. |
+| `finance_platform_staging.agency_reads.complete_read` | `doctype`, `filters`, `fields`, `company` | POST-only; exactly one permission-aware `frappe.get_list()` call with `start=0` and `page_length=501`; returns 0–500 visible rows or refuses overflow. |
 | `finance_platform_staging.api.restore_state` | `state`, `expected_current` | POST-only compare-and-swap restore; returns `{restored}` or HTTP 409 without mutation. |
 
 The `users` value is a JSON list of structured objects with `user`, `roles` and `companies`. Every
@@ -102,14 +102,21 @@ allowlist and bounded equality/like filters and fields validated against Frappe 
 permission-query hooks remain active. It returns at most 500 rows in `name asc` order or refuses. It
 does not expose arbitrary RPC, arbitrary SQL or caller-controlled ordering.
 
-The complete-read endpoint proves its own prerequisites on the active request connection before
-reading document rows: MariaDB, session `REPEATABLE READ`, autocommit disabled, an already-active
-Frappe request transaction, and InnoDB for the DocType and permission tables. It then executes every
-page through `frappe.get_list()` in that same request transaction. The stable InnoDB consistent-read
-snapshot is the basis for the completeness guarantee; a separate count or a new HTTP request is not.
-A short non-empty page advances by the number of rows actually returned. Only an empty page in the
-same snapshot completes the walk. Any unavailable or malformed prerequisite, foreign Company row,
-duplicate/missing identity, omitted requested field or result over 500 rows refuses the entire call.
+The complete-read endpoint proves its existing prerequisites on the active request connection
+before reading document rows: MariaDB, session `REPEATABLE READ`, autocommit disabled, an active
+Frappe request transaction, and InnoDB for the DocType and permission tables. It then calls
+`frappe.get_list()` exactly once with deterministic `name asc` ordering, `start=0` and
+`page_length=501`. The accepted maximum is fixed at 500; a returned 501st row causes immediate
+refusal. There is no OFFSET loop, second page, COUNT, or separate overflow query.
+
+Frappe 15's normal `DatabaseQuery.execute()` path checks read permission, builds role/User Permission,
+sharing and permission-query conditions, applies field-level read permissions, and executes the list
+query. One call prevents page-to-page re-evaluation of those effective conditions. It does not snapshot
+Redis caches or arbitrary permission-hook state inside MariaDB; the conditions are those Frappe evaluates
+during that single call. If field-level permissions remove a requested field, the endpoint refuses the
+incomplete row rather than bypassing the restriction. Malformed prerequisites, foreign Company rows,
+duplicate/missing identities, missing requested fields and visible result 501 or greater refuse the
+entire call.
 
 The conditional-update endpoint uses Frappe 15's supported
 `frappe.get_doc(doctype, name, for_update=True)` locking load. It checks Company and document-level
