@@ -86,43 +86,45 @@ REST v2 update implementation also uses `frappe.get_doc(..., for_update=True)`; 
 locking load mechanism, not an assumption that a separate raw lock protects a later ordinary document
 read.
 
-## Snapshot-consistent complete agency reads
+## One bounded permission-aware complete agency read
 
 `finance_platform_staging.agency_reads.complete_read` is the one named POST operation used by every
 completeness-required agency pre-read and operation-key reconciliation. It is not a generic RPC. It
-validates the fixed DocType allowlist, field/filter shapes and the 500-row maximum, then reads through
-Frappe's permission-aware `frappe.get_list()` in deterministic `name asc` order. It does not use
-`frappe.get_all()` or unrestricted SQL to retrieve document rows. Frappe's role permissions, User
-Permissions, shares and permission-query hooks therefore remain part of every page query.
+validates the fixed DocType allowlist and field/filter shapes, then calls permission-aware
+`frappe.get_list()` exactly once with deterministic `name asc` ordering, `start=0` and
+`page_length=501`. The server-side accepted maximum remains fixed at 500: 0–500 visible rows are
+returned, while 501 or more cause immediate refusal. There is no OFFSET loop, page accumulation,
+second COUNT, or overflow query. `list_page()` remains a separate ordinary pagination API and makes no
+completeness claim.
 
-The entire walk runs inside that one Frappe POST request and uses one database connection and request
-transaction. The endpoint verifies, at runtime, that:
+Frappe 15's `frappe.get_list()` delegates to `DatabaseQuery.execute()`. In that one execution,
+Frappe checks DocType read permission, builds role/User Permission, ownership, sharing and registered
+permission-query conditions, applies field-level read permissions, and executes the bounded list
+query. Since the endpoint does not invoke another page query, it does not rebuild those effective
+conditions page by page. The Site does **not** claim that this makes Redis cache entries, permission
+invalidation, or arbitrary hook state part of a MariaDB transaction snapshot. Frappe evaluates its
+normal authorization inputs during the single call; a custom permission hook must remain safe and
+deterministic for that invocation. If a requested field is removed by field-level permissions, the
+endpoint detects the missing field and refuses rather than weakening the permission check.
 
-- the database is MariaDB;
-- the current session isolation is exactly `REPEATABLE READ`;
-- autocommit is disabled and the Frappe request transaction is already active;
-- the requested DocType table and the permission-related tables used by the list query are InnoDB.
+The endpoint retains these runtime prerequisites on the active request connection:
 
-Only after all prerequisites are verified does the endpoint read pages. Each page uses the same
-`frappe.get_list()` filters, requested fields and stable `name asc` ordering. Offset pagination is
-safe for this operation because the InnoDB consistent reads in the active Repeatable Read transaction
-observe the same transaction-level snapshot; concurrent inserts and deletes committed after that
-snapshot do not move rows between pages. The endpoint accepts short non-empty pages and advances by
-the number actually returned, but it stops only on an empty page in that same snapshot. It reads one
-row beyond the 500-row cap to refuse an oversized set. Duplicate or missing identities, missing
-requested fields, foreign Company rows, malformed responses, and any unverifiable transaction or
-engine cause the entire operation to refuse. It never returns a partial result as complete.
+- MariaDB;
+- session isolation exactly `REPEATABLE READ`;
+- autocommit disabled and an active Frappe request transaction;
+- InnoDB for the requested DocType table and the existing permission-related tables checked by the
+  endpoint.
 
 For Company-scoped DocTypes, the Site independently requires
 `frappe.conf["finance_platform_staging_agency_company"]` to name the agency Company and checks the
 request's Company equality filter against that value. The transport also injects its own bound Company.
-This setting does not replace Frappe User Permissions; the permission-aware list query must still
-enforce the integration user's effective access.
+This setting does not replace Frappe User Permissions; the single permission-aware list query must still
+enforce the integration user's effective access. Missing or malformed identities, duplicates, omitted
+requested fields, foreign Company rows, a result beyond 500, or unverifiable prerequisites refuse the
+entire operation.
 
-These are the code's required runtime preconditions and intended guarantees, not evidence that a live
-Site satisfies them. No Frappe 15 Site or MariaDB instance has been tested in this PR. A Site whose
-isolation, transaction state or engines cannot be established refuses the complete read. The platform
-does not fall back to separate HTTP count/page calls.
+These are code-level requirements, not live evidence. No Frappe 15 Site or MariaDB instance has been
+tested in this PR. The endpoint does not fall back to separate HTTP count/page calls.
 
 ## Network policy
 
@@ -152,12 +154,12 @@ a screenshot of a settings page is not evidence.
 | The Site's identity and Frappe version | which Site was tested, and against which version the extension was written |
 | The integration user's roles, and the effective DocType permissions for the seven agency DocTypes | the credential cannot submit, cancel, or touch another DocType |
 | The User Permission on `Company`, the configured `finance_platform_staging_agency_company`, and a read showing another Company's document is invisible | both the site configuration and Frappe's effective User Permission restrict Company scope |
-| A complete read with all session prerequisites captured: MariaDB, `REPEATABLE READ`, autocommit off, active request transaction, and InnoDB for the DocType and permission tables | every page ran under the required transaction/snapshot conditions |
-| A concurrent writer inserts a matching row during pagination | the complete result remains the same transaction snapshot or the whole read refuses |
-| A concurrent writer deletes a matching row during pagination | the complete result remains the same transaction snapshot or the whole read refuses |
-| A concurrent writer deletes one matching row and inserts another while preserving the total count | an unchanged count cannot hide a skipped identity; the result is one snapshot or a refusal |
-| A complete read with server-imposed short pages, stable ordering, duplicate/missing identities, missing fields and a result over 500 rows | page advancement, identity checks, malformed-input refusal and the maximum work as specified |
-| Complete reads using users with and without applicable User Permissions | `frappe.get_list()` enforces the actual integration user's permission boundary |
+| A complete read with MariaDB, session `REPEATABLE READ`, autocommit off, active request transaction and InnoDB evidence | the endpoint's existing database prerequisites are satisfied on the tested Site |
+| A captured execution trace showing one `frappe.get_list()` call with `start=0`, `page_length=501`, and no further page/count query | one bounded Frappe permission evaluation produced the complete visible result |
+| A 500-row result accepted and a 501-row result refused by the real endpoint | the fixed 500-row acceptance boundary and immediate overflow refusal work on the Site |
+| A read with and without applicable role/User Permissions, ownership restrictions and document shares | Frappe's actual list permission behavior is retained by the one `get_list()` call |
+| Permission-query hooks for the tested DocTypes, including their returned conditions and any external/cache dependencies | the real hooks used by the Site are safe for one bounded invocation; no Redis snapshot is claimed |
+| Missing/duplicate identities, missing requested fields, a foreign Company and malformed list output | the endpoint refuses every incomplete or misattributed result |
 | A foreign-Company update attempt refused by the Site, with the Site's own error | the Site enforces Company isolation, not only the platform |
 | A Company-reassignment attempt refused by the Site | a document cannot be moved between Companies |
 | A two-transaction update test where transaction B commits an unrelated field change before transaction A obtains the lock | the locked document is loaded after the wait and the unrelated committed value is preserved |
