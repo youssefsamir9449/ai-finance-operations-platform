@@ -245,7 +245,41 @@ class HttpSiteOperator:
         except httpx.HTTPError as exc:
             raise SiteUnavailable(f"{method}: {type(exc).__name__}") from exc
         if response.status_code >= 400:
-            raise SiteUnavailable(f"{method} answered {response.status_code}")
+            detail = ""
+            try:
+                error_body = response.json()
+            except ValueError:
+                error_body = None
+            if isinstance(error_body, Mapping):
+                error_type = error_body.get("exc_type")
+                if isinstance(error_type, str) and error_type.isidentifier():
+                    detail = error_type
+                server_messages = error_body.get("_server_messages")
+                if isinstance(server_messages, str):
+                    try:
+                        import json
+
+                        parsed_messages = json.loads(server_messages)
+                    except ValueError:
+                        parsed_messages = []
+                    if isinstance(parsed_messages, list):
+                        messages = []
+                        for item in parsed_messages:
+                            if not isinstance(item, str):
+                                continue
+                            try:
+                                import json
+
+                                decoded = json.loads(item)
+                            except ValueError:
+                                decoded = None
+                            message_text = decoded.get("message") if isinstance(decoded, Mapping) else None
+                            if isinstance(message_text, str) and message_text.strip():
+                                messages.append(" ".join(message_text.split()))
+                        if messages:
+                            detail = "; ".join(([detail] if detail else []) + messages)[:1200]
+            suffix = f": {detail}" if detail else ""
+            raise SiteUnavailable(f"{method} answered {response.status_code}{suffix}")
         try:
             body = response.json()
         except ValueError as exc:
