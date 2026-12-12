@@ -849,6 +849,8 @@ def test_live_mariadb_concurrent_restore_requests_are_compare_and_swap_serialize
                 })
                 assert state["company_permissions"] == expected_current[user]["company_permissions"]
 
+        # Either submitted target is an explicitly permitted concurrent outcome for cleanup.
+        known_test_states.extend([copy.deepcopy(target_a), copy.deepcopy(target_b)])
         barrier = Barrier(3)
 
         def restore_competing_target(target: dict) -> tuple[str, object]:
