@@ -352,23 +352,31 @@ def apply_permissions(users=None):
     return {"applied": applied, "state": state}
 
 
-@frappe.whitelist(methods=["POST"])
-def restore_state(state=None):
-    """Restore exact Company User Permission identities and access-relevant attributes."""
-    _require_authority()
-    parsed = _parse_json(state or "{}", "rollback state")
-    if not isinstance(parsed, dict) or not parsed:
-        _refuse("a non-empty snapshot of the previous state is required")
-    allowlist = set(_integration_allowlist())
-    if set(parsed) != allowlist:
-        _refuse("the rollback targets must exactly match the Site-side integration-account allowlist")
+class RollbackConflictError(frappe.ValidationError):
+    """A compare-and-swap precondition failed; no rollback mutation was made."""
+
+    http_status_code = 409
+
+
+def _validated_restore_state(raw, label, allowlist):
+    parsed = _parse_json(raw, label)
+    if not isinstance(parsed, dict) or set(parsed) != allowlist:
+        _refuse(
+            f"{label} must contain exactly the Site-side integration-account allowlist",
+            frappe.ValidationError,
+        )
 
     validated = {}
     permission_names = set()
-    for user, snapshot in parsed.items():
+    for user in sorted(allowlist):
         target = _require_integration_target(user)
+        snapshot = parsed[target]
         if not isinstance(snapshot, dict) or set(snapshot) != {"roles", "company_permissions"}:
-            _refuse(f"the snapshot for {target} must contain exactly roles and company_permissions")
+            _refuse(
+                f"{label} for {target} must contain exactly roles and company_permissions",
+                frappe.ValidationError,
+            )
+
         roles = snapshot.get("roles")
         permissions = snapshot.get("company_permissions")
         if (
@@ -377,66 +385,224 @@ def restore_state(state=None):
             or len(roles) != len(set(roles))
             or set(roles) - ASSIGNABLE_ROLES
         ):
-            _refuse(f"the snapshot roles for {target} are incomplete, duplicated or invalid")
+            _refuse(f"{label} roles for {target} are incomplete, duplicated or invalid", frappe.ValidationError)
         for role in roles:
             if not frappe.db.exists("Role", role):
-                _refuse(f"the snapshot for {target} references missing Role {role}")
+                _refuse(f"{label} for {target} references missing Role {role}", frappe.ValidationError)
+
         if not isinstance(permissions, list):
-            _refuse(f"the snapshot for {target} lacks complete Company permission rows")
+            _refuse(f"{label} for {target} lacks complete Company permission rows", frappe.ValidationError)
+        copied_permissions = []
         for row in permissions:
             if not isinstance(row, dict) or set(row) != set(PERMISSION_FIELDS):
-                _refuse(f"the snapshot for {target} contains an incomplete permission row")
+                _refuse(f"{label} for {target} contains an incomplete permission row", frappe.ValidationError)
             if row.get("user") != target or row.get("allow") != "Company":
-                _refuse(f"the snapshot for {target} contains a foreign permission row")
+                _refuse(f"{label} for {target} contains a foreign User Permission row", frappe.ValidationError)
             if (
                 not isinstance(row.get("name"), str)
                 or not row["name"]
                 or not isinstance(row.get("for_value"), str)
                 or not row["for_value"]
             ):
-                _refuse(f"the snapshot for {target} contains a permission without identity")
+                _refuse(f"{label} for {target} contains a permission without identity", frappe.ValidationError)
             if row["name"] in permission_names:
-                _refuse("the rollback snapshot contains duplicate permission identities")
+                _refuse(f"{label} contains duplicate User Permission identities", frappe.ValidationError)
             permission_names.add(row["name"])
-            existing_identity = frappe.db.get_value(
-                "User Permission", row["name"], ["user", "allow"], as_dict=True
-            )
-            if existing_identity and (
-                existing_identity.user != target or existing_identity.allow != "Company"
-            ):
-                _refuse(
-                    f"the snapshot permission identity {row['name']} belongs to another User Permission; "
-                    "no rollback changes were applied"
-                )
-            if not frappe.db.exists("Company", row["for_value"]):
-                _refuse(
-                    f"the snapshot for {target} references missing Company {row['for_value']}; "
-                    "no rollback changes were applied"
-                )
             for field in ("apply_to_all_doctypes", "is_default", "hide_descendants"):
                 value = row.get(field)
                 if not (_flag_is(value, 0) or _flag_is(value, 1)):
-                    _refuse(f"the snapshot for {target} contains an invalid {field} flag")
+                    _refuse(f"{label} for {target} contains an invalid {field} flag", frappe.ValidationError)
             if row.get("applicable_for") not in (None, "") and not isinstance(row.get("applicable_for"), str):
-                _refuse(f"the snapshot for {target} contains invalid DocType applicability")
-        validated[target] = {"roles": roles, "company_permissions": permissions}
+                _refuse(f"{label} for {target} contains invalid DocType applicability", frappe.ValidationError)
+            if not frappe.db.exists("Company", row["for_value"]):
+                _refuse(
+                    f"{label} for {target} references missing Company {row['for_value']}",
+                    frappe.ValidationError,
+                )
+            copied_permissions.append(dict(row))
 
-    restored = {}
-    for user, snapshot in validated.items():
-        document = frappe.get_doc("User", user)
-        wanted_roles = sorted(snapshot["roles"])
-        if sorted(str(row.role) for row in document.roles) != wanted_roles:
-            document.set("roles", [{"role": role} for role in wanted_roles])
+        validated[target] = {
+            "roles": sorted(roles),
+            "company_permissions": sorted(copied_permissions, key=lambda row: row["name"]),
+        }
+    return validated
+
+
+def _lock_restore_targets(users, permission_names):
+    """Hold locks that prevent role/permission writes and permission phantoms until request commit.
+
+    MariaDB uses the indexed User Permission.user range under InnoDB REPEATABLE READ, which acquires
+    next-key locks for each allowlisted target (including empty ranges). PostgreSQL takes table locks
+    that conflict with every concurrent INSERT/UPDATE/DELETE. Other engines/isolation modes fail closed.
+    """
+    db_type = getattr(frappe.db, "db_type", None)
+    placeholders = ", ".join(["%s"] * len(users))
+    if db_type == "mariadb":
+        isolation_rows = frappe.db.sql(
+            "SELECT @@transaction_isolation AS isolation",
+            as_dict=True,
+        )
+        isolation = (
+            str(isolation_rows[0].get("isolation") or "").upper().replace("_", "-")
+            if isolation_rows
+            else ""
+        )
+        if isolation != "REPEATABLE-READ":
+            _refuse(
+                "conflict-safe rollback requires MariaDB InnoDB REPEATABLE READ; "
+                f"the current isolation is {isolation or 'unknown'}",
+                frappe.ValidationError,
+            )
+
+        engine_rows = frappe.db.sql(
+            "SELECT TABLE_NAME AS table_name, ENGINE AS engine "
+            "FROM information_schema.TABLES "
+            "WHERE TABLE_SCHEMA = DATABASE() "
+            "AND TABLE_NAME IN ('tabUser', 'tabUser Permission')",
+            as_dict=True,
+        )
+        engines = {
+            str(row.get("table_name") or ""): str(row.get("engine") or "").upper()
+            for row in engine_rows
+        }
+        if engines.get("tabUser") != "INNODB" or engines.get("tabUser Permission") != "INNODB":
+            _refuse(
+                "conflict-safe rollback requires both tabUser and tabUser Permission to use InnoDB",
+                frappe.ValidationError,
+            )
+
+        locked_users = frappe.db.sql(
+            f"SELECT `name` FROM `tabUser` WHERE `name` IN ({placeholders}) FOR UPDATE",
+            tuple(users),
+            as_dict=True,
+        )
+        if {str(row.get("name") or "") for row in locked_users} != set(users):
+            raise RollbackConflictError(
+                "rollback conflict: one or more integration User records changed or disappeared; "
+                "no Site state was modified"
+            )
+        frappe.db.sql(
+            "SELECT `name` FROM `tabUser Permission` FORCE INDEX (`user`) "
+            f"WHERE `user` IN ({placeholders}) FOR UPDATE",
+            tuple(users),
+            as_dict=True,
+        )
+        if permission_names:
+            name_placeholders = ", ".join(["%s"] * len(permission_names))
+            frappe.db.sql(
+                "SELECT `name` FROM `tabUser Permission` "
+                f"WHERE `name` IN ({name_placeholders}) FOR UPDATE",
+                tuple(permission_names),
+                as_dict=True,
+            )
+        return
+
+    if db_type == "postgres":
+        frappe.db.sql('LOCK TABLE "tabUser" IN SHARE ROW EXCLUSIVE MODE')
+        frappe.db.sql('LOCK TABLE "tabUser Permission" IN SHARE ROW EXCLUSIVE MODE')
+        if permission_names:
+            name_placeholders = ", ".join(["%s"] * len(permission_names))
+            frappe.db.sql(
+                f'SELECT "name" FROM "tabUser Permission" WHERE "name" IN ({name_placeholders}) FOR UPDATE',
+                tuple(permission_names),
+                as_dict=True,
+            )
+        return
+
+    _refuse(
+        f"conflict-safe rollback is unsupported on database engine {db_type or 'unknown'}; "
+        "no Site state was modified",
+        frappe.ValidationError,
+    )
+
+
+def _rollback_conflicts(actual, expected):
+    conflicts = []
+    for user in sorted(expected):
+        expected_state = expected[user]
+        actual_state = actual[user]
+        details = []
+        if actual_state["roles"] != expected_state["roles"]:
+            details.append("roles changed")
+        expected_rows = {row["name"]: row for row in expected_state["company_permissions"]}
+        actual_rows = {row["name"]: row for row in actual_state["company_permissions"]}
+        added = sorted(set(actual_rows) - set(expected_rows))
+        removed = sorted(set(expected_rows) - set(actual_rows))
+        changed = sorted(
+            name for name in set(expected_rows) & set(actual_rows)
+            if expected_rows[name] != actual_rows[name]
+        )
+        if added or removed or changed:
+            details.append(
+                "Company User Permissions changed "
+                f"(added={added}, removed={removed}, changed={changed})"
+            )
+        if details:
+            conflicts.append(f"{user}: " + "; ".join(details))
+    return conflicts
+
+
+@frappe.whitelist(methods=["POST"])
+def restore_state(state=None, expected_current=None):
+    """Compare and restore atomically; a newer Site change is a conflict, never overwritten."""
+    _require_authority()
+    allowlist = set(_integration_allowlist())
+    desired = _validated_restore_state(state, "rollback snapshot", allowlist)
+    expected = _validated_restore_state(expected_current, "expected current state", allowlist)
+
+    users = sorted(allowlist)
+    permission_names = sorted(
+        {
+            row["name"]
+            for state_by_user in desired.values()
+            for row in state_by_user["company_permissions"]
+        }
+    )
+    _lock_restore_targets(users, permission_names)
+
+    # Recheck name ownership only after the target rows and missing-name gaps are locked.
+    for user, snapshot in desired.items():
+        for row in snapshot["company_permissions"]:
+            existing = frappe.db.get_value(
+                "User Permission", row["name"], ["user", "allow"], as_dict=True
+            )
+            if existing and (existing.user != user or existing.allow != "Company"):
+                raise RollbackConflictError(
+                    f"rollback conflict: permission identity {row['name']} for {user} "
+                    "is now owned by another User Permission; no Site state was modified"
+                )
+
+    # This read and every mutation below run in this same Frappe request transaction while the
+    # engine-specific locks remain held. Frappe commits only after the request succeeds and rolls
+    # back the transaction when this method raises.
+    actual = {user: _user_state(user) for user in users}
+    conflicts = _rollback_conflicts(actual, expected)
+    if conflicts:
+        raise RollbackConflictError(
+            "rollback conflict; no Site state was modified: " + " | ".join(conflicts)
+        )
+
+    # An already-restored state is a no-op. Avoid deleting/recreating identical permission records.
+    if actual == desired:
+        return {"restored": actual}
+
+    for user in users:
+        current = actual[user]
+        snapshot = desired[user]
+        if current["roles"] != snapshot["roles"]:
+            document = frappe.get_doc("User", user)
+            document.set("roles", [{"role": role} for role in snapshot["roles"]])
             document.save(ignore_permissions=True)
 
-        current = _company_rows(user)
-        for row in current:
-            frappe.delete_doc("User Permission", row["name"], ignore_permissions=True, force=True)
+        if current["company_permissions"] != snapshot["company_permissions"]:
+            for row in current["company_permissions"]:
+                frappe.delete_doc(
+                    "User Permission", row["name"], ignore_permissions=True, force=True
+                )
+            for row in snapshot["company_permissions"]:
+                values = {field: row[field] for field in PERMISSION_FIELDS}
+                values["doctype"] = "User Permission"
+                frappe.get_doc(values).insert(ignore_permissions=True, set_name=row["name"])
 
-        for row in snapshot["company_permissions"]:
-            values = {field: row[field] for field in PERMISSION_FIELDS}
-            values["doctype"] = "User Permission"
-            frappe.get_doc(values).insert(ignore_permissions=True, set_name=row["name"])
-
-        restored[user] = _user_state(user)
+    restored = {user: _user_state(user) for user in users}
     return {"restored": restored}
