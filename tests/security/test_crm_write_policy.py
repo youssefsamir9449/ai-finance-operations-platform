@@ -24,6 +24,7 @@ from finance_platform.integrations.frappe_crm.client import (
     CRM_OPERATION_KEY_FIELD,
     CRM_ORGANIZATION,
     CRM_REQUIRED_DOCTYPES,
+    ERP_NEXT_CUSTOMER_FIELD,
     CrmRequestRefused,
     FrappeCrmClient,
 )
@@ -38,7 +39,7 @@ STATUS = "New"
 #: The DocTypes the platform reads but never writes: no typed create, no typed update.
 READ_ONLY = (CRM_CONTACT, CRM_LEAD_STATUS, CRM_DEAL_STATUS)
 #: The DocTypes with a typed create and no typed update.
-CREATE_ONLY = (CRM_ORGANIZATION, CRM_DEAL)
+CREATE_ONLY = (CRM_ORGANIZATION,)
 
 
 def site() -> FakeFrappeSite:
@@ -85,6 +86,19 @@ def test_a_crm_doctype_without_a_typed_update_cannot_be_updated(doctype: str):
     assert fake.requests == []
 
 
+def test_a_deal_can_be_updated_with_its_customer_link_and_nothing_else():
+    """The one Deal update the platform performs, and the refusal of every other field."""
+    fake = site()
+    fake.rows[CRM_DEAL] = [{"name": "DEAL-1", "organization": "Acme", "status": "New"}]
+    bound = crm(fake)
+    for field in ("status", "organization", "expected_deal_value", "deal_owner"):
+        with pytest.raises(CrmRequestRefused):
+            bound.update_document(CRM_DEAL, "DEAL-1", {field: "anything"})
+    assert fake.requests == []
+    updated = bound.update_document(CRM_DEAL, "DEAL-1", {ERP_NEXT_CUSTOMER_FIELD: "CUST-0001"})
+    assert updated[ERP_NEXT_CUSTOMER_FIELD] == "CUST-0001"
+
+
 def test_a_doctype_with_no_declared_policy_is_refused_rather_than_unrestricted(monkeypatch):
     """A future CRM DocType must be refused until somebody decides what it may write."""
     from finance_platform.integrations.frappe_crm import client as crm_module
@@ -111,8 +125,11 @@ def test_an_empty_policy_is_a_refusal_not_a_free_pass():
     assert CRM_LEAD_STATUS not in policy
     assert CRM_DEAL_STATUS not in policy
     assert set(policy[CRM_ORGANIZATION]) == {"create"}
-    assert set(policy[CRM_DEAL]) == {"create"}
     assert set(policy[CRM_LEAD]) == {"create", "update"}
+    # A Deal has one updatable field and no more: the link to its ERPNext Customer, which is what
+    # stops the CRM's own Sales Order and Quotation paths from creating a second Customer.
+    assert set(policy[CRM_DEAL]) == {"create", "update"}
+    assert policy[CRM_DEAL]["update"] == frozenset({ERP_NEXT_CUSTOMER_FIELD})
 
 
 # -- field restrictions --------------------------------------------------

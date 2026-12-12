@@ -58,6 +58,12 @@ accounts, reconciliation, accounting periods and financial statements.
 The platform creates drafts, submits only after an authorised approval, and verifies the result by
 reading it back. It stores no balances.
 
+An agency `Customer` is created through `AgencyErpNext.ensure_customer` and nowhere else in the
+platform: the call is keyed by the Customer's business name through the durable idempotency writer, so a
+replay finds the record it created rather than a second one. `onboarding/customer_lifecycle.py` is the
+one caller that ties that creation to a CRM Deal; see `docs/integrations/frappe-crm.md` for the
+upstream CRM paths it has to pre-empt and for the link fields it writes.
+
 ## What was verified in the source
 
 | Fact | Where |
