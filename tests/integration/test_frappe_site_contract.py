@@ -293,7 +293,7 @@ def test_installed_extension_exposes_exact_authorized_user_state(site: HttpSiteO
 def test_real_apply_and_restore_round_trip_complete_frappe_permission_state(
     site: HttpSiteOperator,
 ) -> None:
-    """Opt-in: mutate only the Site's explicit integration allowlist, then restore its exact baseline."""
+    """Opt-in CAS test: successful restore and drift refusal on the allowlisted disposable Site."""
     users_json = json.dumps(INTEGRATION_USERS)
     original = site.call(extension_api_method(EXTENSION, "user_state"), params={"users": users_json})
     expected_names = {entry["user"] for entry in INTEGRATION_USERS}
@@ -331,6 +331,7 @@ def test_real_apply_and_restore_round_trip_complete_frappe_permission_state(
                 limit=1,
             ), f"baseline Company {row['for_value']} no longer exists"
 
+    expected_current = None
     try:
         applied = site.call(
             extension_api_method(EXTENSION, "apply_permissions"),
@@ -338,23 +339,58 @@ def test_real_apply_and_restore_round_trip_complete_frappe_permission_state(
         )
         assert isinstance(applied, dict) and set(applied) == {"applied", "state"}
         assert applied["applied"] == [entry["user"] for entry in INTEGRATION_USERS]
-        readback = site.call(extension_api_method(EXTENSION, "user_state"), params={"users": users_json})
-        assert applied["state"] == readback
-        isolation = site.call(extension_api_method(EXTENSION, "isolation"), params={"users": users_json})
-        assert isolation["isolated"] is True
-        assert set(isolation["per_user"]) == expected_names
-        assert all(item["ok"] is True for item in isolation["per_user"].values())
-    finally:
-        restored = site.call(
-            extension_api_method(EXTENSION, "restore_state"),
-            params={"state": json.dumps(original)},
-        )
-        after_restore = site.call(
+
+        # Use an independent Site read-back as the compare-and-swap precondition.
+        expected_current = site.call(
             extension_api_method(EXTENSION, "user_state"),
             params={"users": users_json},
         )
-        assert restored == {"restored": after_restore}
-        assert after_restore == original
+        assert isinstance(expected_current, dict) and set(expected_current) == expected_names
+        assert applied["state"] == expected_current
+
+        isolation = site.call(
+            extension_api_method(EXTENSION, "isolation"),
+            params={"users": users_json},
+        )
+        assert isolation["isolated"] is True
+        assert set(isolation["per_user"]) == expected_names
+        assert all(item["ok"] is True for item in isolation["per_user"].values())
+
+        # A stale but structurally valid expected state must conflict, and must not change the Site.
+        stale_expected = json.loads(json.dumps(expected_current))
+        first_user = INTEGRATION_USERS[0]["user"]
+        first_row = stale_expected[first_user]["company_permissions"][0]
+        first_row["hide_descendants"] = 0 if first_row["hide_descendants"] == 1 else 1
+        with pytest.raises(SiteUnavailable, match=r"answered 409.*rollback conflict"):
+            site.call(
+                extension_api_method(EXTENSION, "restore_state"),
+                params={
+                    "state": json.dumps(original),
+                    "expected_current": json.dumps(stale_expected),
+                },
+            )
+        after_conflict = site.call(
+            extension_api_method(EXTENSION, "user_state"),
+            params={"users": users_json},
+        )
+        assert after_conflict == expected_current
+    finally:
+        # Never guess a post-deployment state if the independent read-back was not obtained.
+        # In that case the disposable Site requires operator reconciliation.
+        if expected_current is not None:
+            restored = site.call(
+                extension_api_method(EXTENSION, "restore_state"),
+                params={
+                    "state": json.dumps(original),
+                    "expected_current": json.dumps(expected_current),
+                },
+            )
+            after_restore = site.call(
+                extension_api_method(EXTENSION, "user_state"),
+                params={"users": users_json},
+            )
+            assert restored == {"restored": after_restore}
+            assert after_restore == original
 
 
 @needs_site
@@ -385,7 +421,10 @@ def test_authorized_deployment_principal_cannot_target_an_unregistered_user(
     with pytest.raises(SiteUnavailable):
         site.call(
             extension_api_method(EXTENSION, "restore_state"),
-            params={"state": json.dumps({UNREGISTERED_USER: {"roles": [], "company_permissions": []}})},
+            params={
+                "state": json.dumps({UNREGISTERED_USER: {"roles": [], "company_permissions": []}}),
+                "expected_current": json.dumps({UNREGISTERED_USER: {"roles": [], "company_permissions": []}}),
+            },
         )
 
 
@@ -416,6 +455,15 @@ def test_an_ordinary_authenticated_user_cannot_call_deployment_readbacks() -> No
     with pytest.raises(SiteUnavailable, match=r"answered (401|403)"):
         unauthorized.call(
             extension_api_method(EXTENSION, "restore_state"),
-            params={"state": json.dumps({entry["user"]: {"roles": [], "company_permissions": []} for entry in INTEGRATION_USERS})},
+            params={
+                "state": json.dumps({
+                    entry["user"]: {"roles": [], "company_permissions": []}
+                    for entry in INTEGRATION_USERS
+                }),
+                "expected_current": json.dumps({
+                    entry["user"]: {"roles": [], "company_permissions": []}
+                    for entry in INTEGRATION_USERS
+                }),
+            },
         )
 
