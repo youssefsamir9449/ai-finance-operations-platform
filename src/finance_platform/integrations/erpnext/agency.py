@@ -119,6 +119,10 @@ AGENCY_WRITE_OPERATION = "agency_erpnext.create_draft"
 CONDITIONAL_UPDATE_METHOD = "finance_platform_staging.company_update.conditional_update"
 CONDITIONAL_UPDATE_PATH = f"/api/method/{CONDITIONAL_UPDATE_METHOD}"
 
+#: The only complete-read operation. It is a named POST endpoint, not a general RPC facility.
+AGENCY_COMPLETE_READ_METHOD = "finance_platform_staging.agency_reads.complete_read"
+AGENCY_COMPLETE_READ_PATH = f"/api/method/{AGENCY_COMPLETE_READ_METHOD}"
+
 #: The fields the Site-side conditional update may change on a Company-scoped document. Anything else
 #: is refused on this side and again on the Site, because a field list that lives in one place only is
 #: a field list that widens by accident.
@@ -331,6 +335,137 @@ class _AgencySiteClient(FrappeClient):
                 f"the Site did not confirm the update: {message.get('reason') or message!r}",
             )
         return dict(message)
+    def _complete_read_request(self, method, path, *, json, **kw):  # type: ignore[no-untyped-def]
+        """Read one complete set through the exact permission-aware Site-side endpoint."""
+        if str(method).upper() != "POST":
+            raise AgencyRequestRefused("complete agency read", "the Site-side complete read is POST-only")
+        if not isinstance(json, Mapping):
+            raise AgencyRequestRefused("complete agency read", "the Site-side read takes one object")
+        allowed = {"doctype", "filters", "fields", "company", "max_rows", "page_size"}
+        unknown = set(json) - allowed
+        if unknown or set(json) != allowed:
+            raise AgencyRequestRefused(
+                "complete agency read",
+                f"the Site-side read has missing or unsupported arguments: {sorted(unknown)}",
+            )
+
+        doctype = json.get("doctype")
+        if doctype not in self.ALLOWED_DOCTYPES:
+            raise AgencyRequestRefused("complete agency read", f"{doctype!r} is not an agency DocType")
+        filters = _load_json_param(json.get("filters"), "filters", "complete agency read")
+        fields = _load_json_param(json.get("fields"), "fields", "complete agency read")
+        if filters is None or fields is None:
+            raise AgencyRequestRefused("complete agency read", "filters and fields are required")
+        if "name" not in fields:
+            raise AgencyRequestRefused("complete agency read", "the name identity field is required")
+
+        if doctype in self.COMPANY_SCOPED_DOCTYPES:
+            filters = self._scoped_filters(filters, "complete agency read")
+            if "company" not in fields:
+                fields.append("company")
+            supplied_company = json.get("company")
+            if supplied_company not in (None, "", self.company):
+                raise AgencyRequestRefused(
+                    "complete agency read",
+                    "the requested Company is not the transport's independently bound Company",
+                )
+            company = self.company
+        else:
+            if json.get("company") not in (None, ""):
+                raise AgencyRequestRefused(
+                    "complete agency read", "a non-Company-scoped read cannot carry Company authority"
+                )
+            company = None
+
+        max_rows = json.get("max_rows")
+        page_size = json.get("page_size")
+        if isinstance(max_rows, bool) or max_rows != AGENCY_LIST_MAX_ROWS:
+            raise AgencyRequestRefused(
+                "complete agency read", f"the maximum is fixed at {AGENCY_LIST_MAX_ROWS} rows"
+            )
+        if isinstance(page_size, bool) or not isinstance(page_size, int) or not 1 <= page_size <= 100:
+            raise AgencyRequestRefused("complete agency read", "page_size must be between 1 and 100")
+
+        self._authorize(self.READ_OPERATION)
+        payload = {
+            "doctype": doctype,
+            "filters": filters,
+            "fields": fields,
+            "company": company,
+            "max_rows": AGENCY_LIST_MAX_ROWS,
+            "page_size": page_size,
+        }
+        try:
+            response = super().request("POST", path, json=payload, **kw)
+        except ForbiddenError as exc:
+            raise AgencyRequestRefused(
+                "complete agency read", f"the Site refused the complete read: {exc}"
+            ) from exc
+        except NotFoundError as exc:
+            raise AgencyRequestRefused(
+                "complete agency read",
+                "the Site does not have the required snapshot-consistent complete-read endpoint "
+                f"({AGENCY_COMPLETE_READ_METHOD}); no multi-request fallback was attempted",
+            ) from exc
+
+        body = json_body(response, service=self.service, operation="complete agency read")
+        message = body.get("message") if isinstance(body, Mapping) else None
+        if not isinstance(message, Mapping) or message.get("doctype") != doctype:
+            raise MalformedResponse(
+                self.service, "complete agency read", "the Site did not return the expected result object"
+            )
+        if message.get("company") != company:
+            raise MalformedResponse(
+                self.service, "complete agency read", "the Site answered for a different Company"
+            )
+        if message.get("snapshot") != "mariadb-innodb-repeatable-read":
+            raise MalformedResponse(
+                self.service, "complete agency read", "the Site did not attest to the required snapshot"
+            )
+        rows = message.get("rows")
+        if not isinstance(rows, list):
+            raise MalformedResponse(
+                self.service, "complete agency read", "the Site result does not contain a row list"
+            )
+        if len(rows) > AGENCY_LIST_MAX_ROWS:
+            raise MalformedResponse(
+                self.service, "complete agency read", "the Site exceeded the 500-row maximum"
+            )
+        for index, row in enumerate(rows):
+            if not isinstance(row, Mapping):
+                raise MalformedResponse(
+                    self.service, "complete agency read", f"row {index} is not an object"
+                )
+            if doctype in self.COMPANY_SCOPED_DOCTYPES:
+                self._check_record_company(doctype, row, "complete agency read")
+        return rows
+
+    def complete_documents(
+        self,
+        doctype: str,
+        filters,
+        *,
+        fields,
+        max_rows: int,
+        page_size: int,
+        operation: str,
+    ) -> list[dict[str, Any]]:
+        """One named Site-side request returns the entire matching set or refuses it."""
+        return self.request(
+            "POST",
+            AGENCY_COMPLETE_READ_PATH,
+            json={
+                "doctype": doctype,
+                "filters": list(filters),
+                "fields": list(fields),
+                "company": self.company if doctype in self.COMPANY_SCOPED_DOCTYPES else None,
+                "max_rows": max_rows,
+                "page_size": page_size,
+            },
+            idempotent=False,
+            operation=operation,
+        )
+
     def _scoped_filters(self, filters, operation: str):  # type: ignore[no-untyped-def]
         """The caller's filters plus the agency Company, never a caller's Company.
 
@@ -425,6 +560,8 @@ class _AgencySiteClient(FrappeClient):
         """
         if str(path) == CONDITIONAL_UPDATE_PATH:
             return self._conditional_update_request(method, path, json=json, **kw)
+        if str(path) == AGENCY_COMPLETE_READ_PATH:
+            return self._complete_read_request(method, path, json=json, **kw)
         route = self._route(method, path)
         doctype = route.doctype
         operation = f"{route.operation} {doctype}"
@@ -577,6 +714,25 @@ class AgencySiteTransport:
         self, doctype: str, name: str, values: Mapping[str, Any]
     ) -> dict[str, Any]:
         return self.__site.conditional_company_update(doctype, name, values)
+
+    def complete_documents(
+        self,
+        doctype: str,
+        filters,
+        *,
+        fields,
+        max_rows: int,
+        page_size: int,
+        operation: str,
+    ) -> list[dict[str, Any]]:
+        return self.__site.complete_documents(
+            doctype,
+            filters,
+            fields=fields,
+            max_rows=max_rows,
+            page_size=page_size,
+            operation=operation,
+        )
 
     def update_document(self, doctype: str, name: str, document) -> dict[str, Any]:  # type: ignore[no-untyped-def]
         return self.__site.update_document(doctype, name, document)
