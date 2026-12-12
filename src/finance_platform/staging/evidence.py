@@ -1,14 +1,4 @@
-"""Evidence: one report per gate, with the status and the checks behind it.
-
-The report is written whether the gate closed or not, because a gate that could not be verified is
-evidence too - the honest record is that it was blocked, and why. Nothing in this file decides a status;
-it records what `verify` found.
-
-Every report carries its origin, so a reader can tell what produced it. `origin` is `site` only when a
-Site answered the questions; a run with no Site records `no-site` and every gate it could not take is
-BLOCKED. A double, a canned response or a snapshot loaded from disk never makes a gate CLOSED, so no
-report written here can describe a check that did not happen against the deployment it names.
-"""
+"""Evidence reports with provenance derived from the authenticated Site transport."""
 
 from __future__ import annotations
 
@@ -18,6 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from finance_platform.staging.config import StagingConfig
+from finance_platform.staging.site import SiteOperator, is_authenticated_live_site
 from finance_platform.staging.verify import GateResult
 
 
@@ -45,12 +36,35 @@ def build(
     config: StagingConfig,
     results: tuple[GateResult, ...],
     *,
+    operator: SiteOperator | None = None,
     now: datetime | None = None,
-    origin: str = "no-site",
 ) -> EvidenceReport:
-    """Build the report. `origin` says what answered: `site`, or `no-site` for a run without one."""
-    if origin not in ("site", "no-site"):
-        raise ValueError(f"{origin!r} is not an origin this kit records")
+    """Derive origin; callers cannot label a double or an offline run as a Site."""
+    if operator is None:
+        origin = "no-site"
+    elif is_authenticated_live_site(
+        operator,
+        site_url=config.site_url,
+        frappe_major=config.frappe_major,
+        extension=config.extension.name,
+        extension_version=config.extension.version,
+    ):
+        origin = "site"
+    else:
+        origin = "test-double"
+
+    for result in results:
+        if result.status == "CLOSED" and (origin != "site" or result.origin != "site"):
+            raise ValueError(
+                f"{result.gate} cannot be reported CLOSED without authenticated live Site evidence"
+            )
+        if result.origin == "site" and origin != "site":
+            raise ValueError("gate provenance claims a Site but the evidence source is not authenticated")
+        if origin == "site" and result.origin not in ("site", "not-applicable"):
+            raise ValueError(
+                f"{result.gate} provenance ({result.origin}) contradicts the authenticated Site report"
+            )
+
     stamp = (now or datetime.now(tz=timezone.utc)).isoformat()
     return EvidenceReport(
         site=config.site_url,
@@ -65,6 +79,7 @@ def build(
                 "gate": result.gate,
                 "status": result.status,
                 "reason": result.reason,
+                "origin": result.origin,
                 "checks": [asdict(check) for check in result.checks],
             }
             for result in results
@@ -75,28 +90,33 @@ def build(
 def _prerequisites(
     config: StagingConfig, results: tuple[GateResult, ...], origin: str
 ) -> tuple[str, ...]:
-    """What a reader has to know before trusting, or before dismissing, the statuses below."""
     notes: list[str] = []
     if origin == "no-site":
         notes.append(
-            "no Site answered this run: every gate that needs one is BLOCKED, and none of the "
-            "statuses is evidence about a deployment"
+            "no Site answered this run: every Site-dependent gate is BLOCKED and no status is evidence "
+            "about a deployment"
+        )
+    elif origin == "test-double":
+        notes.append(
+            "a test double or injected transport answered this run: its responses are not Site evidence "
+            "and cannot close a Site-dependent gate"
         )
     notes.append(
         "the kit verifies an installed extension; installing it is an operator step "
         "(`bench get-app` / `bench install-app`) and is not performed here"
     )
     if config.posting is None:
-        notes.append(
-            "no posting under test is configured, so C11 and C12 cannot be taken even against a Site"
-        )
+        notes.append("no posting under test is configured, so C11 and C12 cannot be taken")
+    notes.append(
+        "C11 remains BLOCKED until an authoritative durable approval record can be bound to the exact "
+        "posting; a filesystem snapshot is not approval evidence"
+    )
     if not any(result.closed for result in results):
         notes.append("no gate closed in this run")
     return tuple(notes)
 
 
 def write(report: EvidenceReport, out_dir: str | Path) -> Path:
-    """Write the per-gate reports and a summary, and return the directory they are in."""
     directory = Path(out_dir) / report.generated_at.replace(":", "").replace("+", "_")
     directory.mkdir(parents=True, exist_ok=True)
     for gate in report.gates:
@@ -118,17 +138,19 @@ def _summary(report: EvidenceReport) -> str:
         f"- Closed: {', '.join(report.closed) or 'none'}",
         f"- Outstanding: {', '.join(report.outstanding) or 'none'}",
         "",
-        "",
         "## Prerequisites",
         "",
         *(f"- {note}" for note in report.prerequisites),
         "",
-        "| Gate | Status | Reason |",
-        "| --- | --- | --- |",
+        "| Gate | Status | Origin | Reason |",
+        "| --- | --- | --- | --- |",
     ]
     for gate in report.gates:
         reason = str(gate.get("reason") or "").replace("|", "\\|")
-        lines.append(f"| {gate['gate']} | {gate['status']} | {reason or 'checks below'} |")
+        lines.append(
+            f"| {gate['gate']} | {gate['status']} | {gate.get('origin', 'unknown')} | "
+            f"{reason or 'checks below'} |"
+        )
     lines.append("")
     for gate in report.gates:
         if not gate["checks"]:
