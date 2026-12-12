@@ -286,12 +286,27 @@ def _posting(raw: Any) -> "PostingUnderTest | None":
 def _extension(raw: Any) -> ExtensionSpec:
     if not isinstance(raw, Mapping):
         raise StagingConfigError("the Site extension must be described as an object")
+    name = _text(raw, "name")
+    version = _text(raw, "version")
     methods = tuple(str(method).strip() for method in _list(raw, "methods"))
-    if not methods:
-        raise StagingConfigError("the Site extension must declare the methods the gates call")
-    return ExtensionSpec(
-        name=_text(raw, "name"), version=_text(raw, "version"), methods=methods
-    )
+    required = {
+        f"{name}.api.version",
+        f"{name}.api.user_roles",
+        f"{name}.api.company_permissions",
+        f"{name}.api.isolation",
+        f"{name}.api.user_state",
+        f"{name}.api.apply_permissions",
+        f"{name}.api.restore_state",
+    }
+    if len(methods) != len(set(methods)):
+        raise StagingConfigError("the Site extension method contract contains duplicate endpoints")
+    if set(methods) != required:
+        missing = sorted(required - set(methods))
+        unexpected = sorted(set(methods) - required)
+        raise StagingConfigError(
+            f"the Site extension method contract is incompatible: missing {missing}, unexpected {unexpected}"
+        )
+    return ExtensionSpec(name=name, version=version, methods=methods)
 
 
 def _text(raw: Mapping[str, Any], key: str) -> str:
