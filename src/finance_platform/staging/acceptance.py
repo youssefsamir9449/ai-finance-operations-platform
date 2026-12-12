@@ -250,7 +250,105 @@ def evidence_summary(data: Mapping, sha: str = "") -> str:
     return "\n".join(lines)
 
 
-def run_suite(label: str, names: Sequence[str], env: Mapping[str, str]) -> bool:
+def validate_mutating_evidence(evidence: object) -> list[str]:
+    """Validate the exact facts and per-test cleanup records required for mutating acceptance."""
+    if not isinstance(evidence, Mapping):
+        return ["evidence root must be an object"]
+
+    errors: list[str] = []
+    allowed_keys = set(EVIDENCE_KEYS.values()) | {"cleanup"}
+    if set(evidence) - allowed_keys:
+        errors.append("unexpected top-level evidence keys")
+
+    apply_restore = evidence.get("apply_restore")
+    if not isinstance(apply_restore, Mapping) or set(apply_restore) != {
+        "state_transition", "stale_cas_conflict_http_status"
+    }:
+        errors.append("apply_restore evidence is missing, malformed, or has unexpected fields")
+    else:
+        if apply_restore.get("state_transition") is not True:
+            errors.append("apply_restore.state_transition must be true")
+        status = apply_restore.get("stale_cas_conflict_http_status")
+        if not isinstance(status, int) or isinstance(status, bool) or status != 409:
+            errors.append("apply_restore.stale_cas_conflict_http_status must be 409")
+
+    preservation = evidence.get("non_company_preservation")
+    if not isinstance(preservation, Mapping) or set(preservation) != {
+        "state_transition", "restoration_verified", "preserved"
+    }:
+        errors.append("non_company_preservation evidence is missing, malformed, or has unexpected fields")
+    else:
+        for field in ("state_transition", "restoration_verified", "preserved"):
+            if preservation.get(field) is not True:
+                errors.append(f"non_company_preservation.{field} must be true")
+
+    concurrent = evidence.get("concurrent_restore")
+    if not isinstance(concurrent, Mapping) or set(concurrent) != {
+        "winner", "loser", "loser_http_status", "winner_readback_verified"
+    }:
+        errors.append("concurrent_restore evidence is missing, malformed, or has unexpected fields")
+    else:
+        winner, loser = concurrent.get("winner"), concurrent.get("loser")
+        if winner not in ("target_a", "target_b"):
+            errors.append("concurrent_restore.winner must be target_a or target_b")
+        expected_loser = "target_b" if winner == "target_a" else "target_a" if winner == "target_b" else None
+        if expected_loser is None or loser != expected_loser:
+            errors.append("concurrent_restore.loser must be the other target")
+        status = concurrent.get("loser_http_status")
+        if not isinstance(status, int) or isinstance(status, bool) or status != 409:
+            errors.append("concurrent_restore.loser_http_status must be 409")
+        if concurrent.get("winner_readback_verified") is not True:
+            errors.append("concurrent_restore.winner_readback_verified must be true")
+
+    rollback = evidence.get("client_rollback")
+    rollback_fields = {
+        "confirmed_journal_restored", "stale_journal_refused",
+        "unconfirmed_journals_refused", "independent_readback_verified",
+    }
+    if not isinstance(rollback, Mapping) or set(rollback) != rollback_fields:
+        errors.append("client_rollback evidence is missing, malformed, or has unexpected fields")
+    else:
+        for field in sorted(rollback_fields):
+            if rollback.get(field) is not True:
+                errors.append(f"client_rollback.{field} must be true")
+
+    cleanup = evidence.get("cleanup")
+    if not isinstance(cleanup, list):
+        errors.append("cleanup evidence must be a list of exactly four per-test records")
+    else:
+        if len(cleanup) != len(MUTATING_TESTS):
+            errors.append("cleanup evidence must contain exactly four records")
+        seen_tests: set[str] = set()
+        allowed_outcomes = (
+            "original-state-noop",
+            "restored-and-independently-verified",
+        )
+        for index, item in enumerate(cleanup, start=1):
+            if not isinstance(item, Mapping) or set(item) != {
+                "test", "outcome", "non_company_baseline_verified"
+            }:
+                errors.append(f"cleanup record {index} is malformed or has unexpected fields")
+                continue
+            test_name = item.get("test")
+            if not isinstance(test_name, str) or test_name not in MUTATING_TESTS:
+                errors.append(f"cleanup record {index} has an unexpected test identity")
+            elif test_name in seen_tests:
+                errors.append(f"cleanup contains a duplicate record for {test_name}")
+            else:
+                seen_tests.add(test_name)
+            if item.get("non_company_baseline_verified") is not True:
+                errors.append(f"cleanup record {index} did not verify the Non-Company baseline")
+            if item.get("outcome") not in allowed_outcomes:
+                errors.append(f"cleanup record {index} has an unexpected outcome")
+        if set(MUTATING_TESTS) - seen_tests:
+            errors.append("cleanup is missing one or more mutating-test outcomes")
+
+    return list(dict.fromkeys(errors))
+
+
+def run_suite(
+    label: str, names: Sequence[str], env: Mapping[str, str], *, fail_fast: bool = False
+) -> bool:
     ok = True
     for name in names:
         command = [
@@ -264,6 +362,8 @@ def run_suite(label: str, names: Sequence[str], env: Mapping[str, str]) -> bool:
         except OSError as exc:
             print(f"[ERROR] {name}: pytest could not start ({type(exc).__name__}).")
             ok = False
+            if fail_fast:
+                break
             continue
 
         # Captured test output exists only in memory and is never printed or saved.
@@ -276,6 +376,9 @@ def run_suite(label: str, names: Sequence[str], env: Mapping[str, str]) -> bool:
         else:
             print(f"[FAIL] {name}: {outcome.reason}")
             ok = False
+
+        if fail_fast and outcome.status in {"FAIL", "SKIP"}:
+            break
 
     print(f"{label}: " + ("PASS" if ok else "INCOMPLETE/FAILED; skips are not passes"))
     return ok
@@ -306,6 +409,8 @@ def run_acceptance(mode: str, environ: Mapping[str, str] | None = None) -> int:
             evidence = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             evidence = {}
+        if not isinstance(evidence, Mapping):
+            evidence = {}
         missing = sorted({EVIDENCE_KEYS[name] for name in readonly_names} - set(evidence))
         if missing:
             print("Required read-only evidence missing: " + ", ".join(missing))
@@ -321,7 +426,7 @@ def run_acceptance(mode: str, environ: Mapping[str, str] | None = None) -> int:
         mutation_env = dict(configured)
         mutation_env["FINPLAT_LIVE_ACCEPTANCE_EVIDENCE_PATH"] = str(path)
         mutation_env[MUTATION[0]] = mutation_env[MUTATION[1]] = "1"
-        if not run_suite("Mutating acceptance", MUTATING_TESTS, mutation_env):
+        if not run_suite("Mutating acceptance", MUTATING_TESTS, mutation_env, fail_fast=True):
             try:
                 print(evidence_summary(json.loads(path.read_text(encoding="utf-8")), str(env.get("GITHUB_SHA", ""))))
             except (OSError, json.JSONDecodeError):
@@ -332,15 +437,9 @@ def run_acceptance(mode: str, environ: Mapping[str, str] | None = None) -> int:
             evidence = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             evidence = {}
-        missing = sorted({EVIDENCE_KEYS[name] for name in MUTATING_TESTS} - set(evidence))
-        cleanup = evidence.get("cleanup")
-        clean = (isinstance(cleanup, list) and len(cleanup) == 4 and
-                 all(isinstance(x, dict) and x.get("non_company_baseline_verified") is True and
-                     x.get("outcome") in {"original-state-noop", "restored-and-independently-verified"} for x in cleanup))
-        if not clean:
-            missing.append("four independently verified cleanup outcomes")
-        if missing:
-            print("Mutating evidence missing: " + ", ".join(missing))
+        evidence_errors = validate_mutating_evidence(evidence)
+        if evidence_errors:
+            print("Mutating evidence invalid: " + "; ".join(evidence_errors))
             print(evidence_summary(evidence, str(env.get("GITHUB_SHA", ""))))
             return 1
         for name, reason in not_run:

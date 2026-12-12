@@ -3,12 +3,15 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+import finance_platform.staging.acceptance as acceptance_module
 from finance_platform.staging.acceptance import (
     AcceptanceError, CORE_READ_ONLY, MUTATION, MUTATING_TESTS, build_mutating_user_targets,
-    build_read_only_test_plan, parse_pytest_result, sanitize, validate_environment,
+    build_read_only_test_plan, parse_pytest_result, run_suite, sanitize,
+    validate_environment, validate_mutating_evidence,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -100,6 +103,181 @@ def test_pytest_result_parser_distinguishes_pass_skip_and_failure() -> None:
     assert failed.reason == "pytest exited with status 1"
 
 
+
+
+
+def _valid_mutating_evidence() -> dict:
+    return {
+        "apply_restore": {
+            "state_transition": True,
+            "stale_cas_conflict_http_status": 409,
+        },
+        "non_company_preservation": {
+            "state_transition": True,
+            "restoration_verified": True,
+            "preserved": True,
+        },
+        "concurrent_restore": {
+            "winner": "target_a",
+            "loser": "target_b",
+            "loser_http_status": 409,
+            "winner_readback_verified": True,
+        },
+        "client_rollback": {
+            "confirmed_journal_restored": True,
+            "stale_journal_refused": True,
+            "unconfirmed_journals_refused": True,
+            "independent_readback_verified": True,
+        },
+        "cleanup": [
+            {
+                "test": name,
+                "outcome": "restored-and-independently-verified",
+                "non_company_baseline_verified": True,
+            }
+            for name in MUTATING_TESTS
+        ],
+    }
+
+
+def test_mutating_suite_stops_immediately_after_first_failure(monkeypatch, capsys) -> None:
+    launched = []
+
+    def fake_run(command, **kwargs):
+        launched.append(command[-1].rsplit("::", 1)[-1])
+        return SimpleNamespace(returncode=1, stdout="FAILED\n", stderr="")
+
+    monkeypatch.setattr(acceptance_module.subprocess, "run", fake_run)
+    assert not run_suite("Mutating acceptance", ("first", "second", "third"), ENV, fail_fast=True)
+    assert launched == ["first"]
+    assert "[FAIL] first: pytest exited with status 1" in capsys.readouterr().out
+
+
+def test_mutating_suite_stops_immediately_after_first_skip(monkeypatch, capsys) -> None:
+    launched = []
+
+    def fake_run(command, **kwargs):
+        launched.append(command[-1].rsplit("::", 1)[-1])
+        return SimpleNamespace(
+            returncode=0,
+            stdout="SKIPPED [1] tests/example.py:17: cleanup prerequisite was refused",
+            stderr="",
+        )
+
+    monkeypatch.setattr(acceptance_module.subprocess, "run", fake_run)
+    assert not run_suite("Mutating acceptance", ("first", "second"), ENV, fail_fast=True)
+    assert launched == ["first"]
+    assert "[SKIP] first: cleanup prerequisite was refused" in capsys.readouterr().out
+
+
+def test_fully_passing_mutating_suite_executes_all_four_tests(monkeypatch) -> None:
+    launched = []
+
+    def fake_run(command, **kwargs):
+        launched.append(command[-1].rsplit("::", 1)[-1])
+        return SimpleNamespace(returncode=0, stdout="1 passed", stderr="")
+
+    monkeypatch.setattr(acceptance_module.subprocess, "run", fake_run)
+    assert run_suite("Mutating acceptance", MUTATING_TESTS, ENV, fail_fast=True)
+    assert launched == list(MUTATING_TESTS)
+
+
+def test_read_only_suite_keeps_collecting_after_a_failure(monkeypatch) -> None:
+    launched = []
+    results = [
+        SimpleNamespace(returncode=1, stdout="FAILED", stderr=""),
+        SimpleNamespace(returncode=0, stdout="1 passed", stderr=""),
+    ]
+
+    def fake_run(command, **kwargs):
+        launched.append(command[-1].rsplit("::", 1)[-1])
+        return results[len(launched) - 1]
+
+    monkeypatch.setattr(acceptance_module.subprocess, "run", fake_run)
+    assert not run_suite("Read-only acceptance", ("first", "second"), ENV)
+    assert launched == ["first", "second"]
+
+
+def test_mutating_evidence_accepts_only_complete_verified_records() -> None:
+    assert validate_mutating_evidence(_valid_mutating_evidence()) == []
+
+
+def test_mutating_evidence_rejects_false_missing_contradictory_and_unexpected_values() -> None:
+    invalid = []
+
+    evidence = _valid_mutating_evidence()
+    evidence["apply_restore"]["state_transition"] = False
+    invalid.append(evidence)
+
+    evidence = _valid_mutating_evidence()
+    evidence["apply_restore"]["stale_cas_conflict_http_status"] = 500
+    invalid.append(evidence)
+
+    evidence = _valid_mutating_evidence()
+    evidence["non_company_preservation"]["restoration_verified"] = False
+    invalid.append(evidence)
+
+    evidence = _valid_mutating_evidence()
+    evidence["non_company_preservation"]["preserved"] = 0
+    invalid.append(evidence)
+
+    evidence = _valid_mutating_evidence()
+    evidence["concurrent_restore"]["loser"] = "target_a"
+    invalid.append(evidence)
+
+    evidence = _valid_mutating_evidence()
+    evidence["concurrent_restore"]["winner"] = []
+    invalid.append(evidence)
+
+    evidence = _valid_mutating_evidence()
+    evidence["concurrent_restore"]["loser_http_status"] = True
+    invalid.append(evidence)
+
+    evidence = _valid_mutating_evidence()
+    evidence["concurrent_restore"]["winner_readback_verified"] = False
+    invalid.append(evidence)
+
+    evidence = _valid_mutating_evidence()
+    evidence["client_rollback"]["stale_journal_refused"] = False
+    invalid.append(evidence)
+
+    evidence = _valid_mutating_evidence()
+    evidence["client_rollback"]["unexpected"] = True
+    invalid.append(evidence)
+
+    evidence = _valid_mutating_evidence()
+    evidence["cleanup"][1]["test"] = evidence["cleanup"][0]["test"]
+    invalid.append(evidence)
+
+    evidence = _valid_mutating_evidence()
+    evidence["cleanup"][0]["outcome"] = "restored"
+    invalid.append(evidence)
+
+    evidence = _valid_mutating_evidence()
+    evidence["cleanup"][0]["outcome"] = []
+    invalid.append(evidence)
+
+    evidence = _valid_mutating_evidence()
+    evidence["cleanup"][0]["non_company_baseline_verified"] = False
+    invalid.append(evidence)
+
+    evidence = _valid_mutating_evidence()
+    evidence["cleanup"].pop()
+    invalid.append(evidence)
+
+    evidence = _valid_mutating_evidence()
+    evidence["apply_restore"]["unexpected"] = True
+    invalid.append(evidence)
+
+    assert all(validate_mutating_evidence(candidate) for candidate in invalid)
+
+
+def test_cleanup_evidence_is_tagged_once_for_each_mutating_test() -> None:
+    source = (ROOT / "tests/integration/test_frappe_site_contract.py").read_text()
+    names = re.findall(r'test_name="(test_[A-Za-z0-9_]+)"', source)
+    assert len(names) == 4
+    assert set(names) == set(MUTATING_TESTS)
+    assert '"test": test_name' in source
 
 
 def test_failure_details_are_redacted() -> None:

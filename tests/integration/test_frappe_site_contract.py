@@ -39,7 +39,7 @@ from finance_platform.domain.precision import (
 from finance_platform.domain.gl import GL_ENTRY_FIELDS
 from finance_platform.staging import deploy as deploy_module
 from finance_platform.staging.config import extension_api_method
-from finance_platform.staging.acceptance import build_mutating_user_targets
+from finance_platform.staging.acceptance import MUTATING_TESTS, build_mutating_user_targets
 from finance_platform.staging.site import HttpSiteOperator, SiteFacts, SiteUnavailable, parse_versions
 
 pytestmark = pytest.mark.live
@@ -160,8 +160,12 @@ def _restore_original_from_known_test_states(
     original: dict,
     known_test_states: list[dict],
     non_company_original: dict,
+    *,
+    test_name: str,
 ) -> None:
     """Restore only when both live permission domains still match a recorded test outcome."""
+    if test_name not in MUTATING_TESTS:
+        raise SiteUnavailable("cleanup refused: unknown mutating-test identity")
     expected_users = set(original)
 
     def validated_state(value: object, label: str) -> dict:
@@ -210,7 +214,7 @@ def _restore_original_from_known_test_states(
         )
 
     if current == original_state:
-        _record_live_acceptance_evidence("cleanup", {"outcome": "original-state-noop", "non_company_baseline_verified": True}, append=True)
+        _record_live_acceptance_evidence("cleanup", {"test": test_name, "outcome": "original-state-noop", "non_company_baseline_verified": True}, append=True)
         return
 
     if not any(current == allowed for allowed in allowed_states):
@@ -270,7 +274,7 @@ def _restore_original_from_known_test_states(
             "cleanup could not confirm both the original Company state and original "
             "non-Company User Permission records; manual reconciliation is required"
         )
-    _record_live_acceptance_evidence("cleanup", {"outcome": "restored-and-independently-verified", "non_company_baseline_verified": True}, append=True)
+    _record_live_acceptance_evidence("cleanup", {"test": test_name, "outcome": "restored-and-independently-verified", "non_company_baseline_verified": True}, append=True)
 
 
 def _validate_live_baseline(site: HttpSiteOperator, users_json: str) -> dict:
@@ -709,7 +713,8 @@ def test_real_apply_and_restore_round_trip_complete_frappe_permission_state(
     finally:
         if mutation_started:
             _restore_original_from_known_test_states(
-                site, original_users_json, original, known_test_states, non_company_original
+                site, original_users_json, original, known_test_states, non_company_original,
+                test_name="test_real_apply_and_restore_round_trip_complete_frappe_permission_state",
             )
 
 @needs_site
@@ -795,6 +800,7 @@ def test_live_apply_and_restore_preserves_non_company_user_permissions(
             site, users_json, applied, expected_names,
             non_company_original, known_test_states,
         )
+        assert current != original, "apply_permissions must produce a real state transition before restoration"
 
         restore_answer = site.call(
             extension_api_method(EXTENSION, "restore_state"),
@@ -812,7 +818,8 @@ def test_live_apply_and_restore_preserves_non_company_user_permissions(
     finally:
         if mutation_started:
             _restore_original_from_known_test_states(
-                site, original_users_json, original, known_test_states, non_company_original
+                site, original_users_json, original, known_test_states, non_company_original,
+                test_name="test_live_apply_and_restore_preserves_non_company_user_permissions",
             )
 
 @needs_site
@@ -945,7 +952,8 @@ def test_live_mariadb_concurrent_restore_requests_are_compare_and_swap_serialize
     finally:
         if mutation_started:
             _restore_original_from_known_test_states(
-                site, original_users_json, original, known_test_states, non_company_original
+                site, original_users_json, original, known_test_states, non_company_original,
+                test_name="test_live_mariadb_concurrent_restore_requests_are_compare_and_swap_serialized",
             )
 
 @needs_site
@@ -1104,7 +1112,8 @@ def test_live_client_rollback_uses_confirmed_journal_state_and_reads_back_site(
     finally:
         if mutation_started:
             _restore_original_from_known_test_states(
-                site, original_users_json, original, known_test_states, non_company_original
+                site, original_users_json, original, known_test_states, non_company_original,
+                test_name="test_live_client_rollback_uses_confirmed_journal_state_and_reads_back_site",
             )
 
 @needs_site
