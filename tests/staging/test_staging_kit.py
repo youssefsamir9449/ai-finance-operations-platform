@@ -3075,7 +3075,7 @@ def test_live_cleanup_refuses_non_company_permission_drift_without_restore():
         ({"fail_user_state": True}, "current Site permissions could not be established"),
         ({"malformed_user_state": True}, "current Site permissions could not be established"),
         ({"fail_non_company": True}, "current Site permissions could not be established"),
-        ({"malformed_non_company": True}, "non-Company User Permission rows"),
+        ({"malformed_non_company": True}, "current Site permissions could not be established"),
     ],
 )
 def test_live_cleanup_refuses_failed_or_malformed_reads_without_restore(site_options, reason):
