@@ -211,9 +211,10 @@ class FakeErpNextSite:
                         "docstatus": stored.get("docstatus"),
                     })
             exact_count = len(matches)
-            row_limit = self.match_lookup_page_cap if self.match_lookup_page_cap is not None else 2
+            row_limit = self.match_lookup_page_cap if self.match_lookup_page_cap is not None else 3
             matches = matches[:row_limit]
             overflow = exact_count > 2
+            matches = matches[:2]
             complete = not overflow and exact_count == len(matches)
             message = {
                 "contract": "finance-platform.purchase-invoice-match.v2",
@@ -222,7 +223,8 @@ class FakeErpNextSite:
                 "identity": {"bill_no": params.get("bill_no"), "supplier": params.get("supplier")},
                 "complete": complete,
                 "overflow": overflow,
-                "match_count": exact_count,
+                "match_count": None if overflow else exact_count,
+                "match_count_lower_bound": 3 if overflow else None,
                 "matches": matches,
             }
             return httpx.Response(200, json={"message": message})
