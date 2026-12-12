@@ -980,6 +980,17 @@ def test_configuration_rejects_roles_the_site_extension_cannot_assign():
         config_module.from_mapping(raw)
 
 
+def test_frappe15_rollback_preserves_user_permission_names_and_uses_narrow_authority():
+    source = (EXTENSION / "api.py").read_text(encoding="utf-8")
+    assert 'insert(ignore_permissions=True, set_name=row["name"])' in source
+    assert 'frappe.delete_doc("User Permission", row["name"], ignore_permissions=True, force=True)' in source
+    assert 'frappe.delete_doc("User Permission", row["name"], ignore_permissions=False' not in source
+    assert "frappe.get_doc(values).insert(ignore_permissions=True, set_name=row[\"name\"])" in source
+    assert source.index("_require_authority()") < source.index("def restore_state(state=None):")
+    restore = source.split("def restore_state(state=None):", 1)[1]
+    assert 'set(row) != set(PERMISSION_FIELDS)' in restore
+
+
 def test_the_extension_separates_deployment_principals_from_target_accounts():
     source = (EXTENSION / "api.py").read_text(encoding="utf-8")
     assert 'AUTHORITY_KEY = "finance_platform_staging_deployment_users"' in source
