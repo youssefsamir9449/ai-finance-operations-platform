@@ -51,7 +51,7 @@ class FakeSite:
     def __init__(
         self,
         *,
-        installed: str | None = "0.2.0",
+        installed: str | None = "0.3.0",
         frappe_version: str = "15.30.0",
         state: Mapping[str, Any] | None = None,
         fail_on: str | None = None,
@@ -404,7 +404,7 @@ def secrets(**values):
 def test_the_shipped_template_is_valid():
     loaded = config()
     assert loaded.extension.name == "finance_platform_staging"
-    assert loaded.extension.version == "0.2.0"
+    assert loaded.extension.version == "0.3.0"
     assert loaded.deployment_authority.secret_ref.startswith("openbao:")
 
 
@@ -534,12 +534,12 @@ def test_versions_are_read_from_the_shapes_frappe_sends():
         [
             {"name": "frappe", "title": "Frappe", "version": "15.30.0"},
             {"app": "erpnext", "title": "ERPNext", "version": "15.29.1"},
-            {"app_name": "finance_platform_staging", "version": "0.2.0"},
+            {"app_name": "finance_platform_staging", "version": "0.3.0"},
         ],
         site="s",
     )
     assert objects.frappe_version == "15.30.0"
-    assert objects.version_of("finance_platform_staging") == "0.2.0"
+    assert objects.version_of("finance_platform_staging") == "0.3.0"
 
 
 @pytest.mark.parametrize(
@@ -725,7 +725,7 @@ def test_deploy_captures_the_previous_state_before_it_changes_anything(tmp_path)
     written = json.loads((tmp_path / "journal.json").read_text())
     assert written["snapshot"] == journal.snapshot
     assert written["snapshot_version"] == 2
-    assert written["extension_version"] == "0.2.0"
+    assert written["extension_version"] == "0.3.0"
 
 
 def test_a_step_is_journalled_before_it_is_sent_and_confirmed_after(tmp_path):
@@ -1057,7 +1057,7 @@ def test_rollback_refuses_a_journal_with_no_snapshot():
             deploy_module.Journal(
                 site="https://staging.erp.example.test",
                 extension="finance_platform_staging",
-                extension_version="0.2.0",
+                extension_version="0.3.0",
                 entries=(),
                 snapshot={},
             ),
@@ -1071,7 +1071,7 @@ def test_a_journal_naming_a_step_this_kit_cannot_undo_is_refused():
             deploy_module.Journal(
                 site="https://staging.erp.example.test",
                 extension="finance_platform_staging",
-                extension_version="0.2.0",
+                extension_version="0.3.0",
                 entries=(
                     deploy_module.JournalEntry(
                         step="install", method="x.install", params={}, state="confirmed"
@@ -1390,7 +1390,7 @@ def test_the_extension_is_a_complete_app_package():
     assert "app_description" in hooks
     assert "app_title" in hooks
     init = (EXTENSION / "__init__.py").read_text(encoding="utf-8")
-    assert '__version__ = "0.2.0"' in init
+    assert '__version__ = "0.3.0"' in init
     package = (root / "pyproject.toml").read_text(encoding="utf-8")
     assert 'dynamic = ["version", "dependencies"]' in package
     assert 'version = {attr = "finance_platform_staging.__version__"}' in package
@@ -1409,7 +1409,7 @@ def test_frappe_15_get_versions_metadata_and_single_version_source(monkeypatch):
         assert hooks.app_name == "finance_platform_staging"
         assert hooks.app_title.strip()
         assert hooks.app_description.strip()
-        assert hooks.app_version == package.__version__ == "0.2.0"
+        assert hooks.app_version == package.__version__ == "0.3.0"
 
         # Frappe 15 get_versions() returns this exact mapping shape per installed app:
         # title, description, branch and package __version__.
@@ -2519,7 +2519,7 @@ def test_a_mutable_operator_field_cannot_forge_authenticated_probe_provenance():
         site_url="https://staging.erp.example.test",
         frappe_major="15",
         extension="finance_platform_staging",
-        extension_version="0.2.0",
+        extension_version="0.3.0",
     )
 
 
