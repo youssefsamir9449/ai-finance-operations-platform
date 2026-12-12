@@ -907,6 +907,8 @@ def test_live_client_rollback_uses_confirmed_journal_state_and_reads_back_site(
     users_json = json.dumps(INTEGRATION_USERS)
     expected_names = {entry["user"] for entry in INTEGRATION_USERS}
     original = _validate_live_baseline(site, users_json)
+    non_company_original = _non_company_rows(site, users_json, expected_names)
+    known_test_states = [copy.deepcopy(original)]
     mutation_started = False
     journal_path = tmp_path / "confirmed-deployment-journal.json"
     try:
@@ -915,12 +917,10 @@ def test_live_client_rollback_uses_confirmed_journal_state_and_reads_back_site(
             extension_api_method(EXTENSION, "apply_permissions"),
             params={"users": users_json},
         )
-        assert isinstance(applied, dict) and set(applied) == {"applied", "state"}
-        post_apply = site.call(
-            extension_api_method(EXTENSION, "user_state"), params={"users": users_json}
+        post_apply = _record_confirmed_apply_state(
+            site, users_json, applied, expected_names,
+            non_company_original, known_test_states,
         )
-        assert set(post_apply) == expected_names
-        assert applied["state"] == post_apply
         if post_apply == original:
             pytest.skip(
                 "client rollback test skipped: apply_permissions produced no state transition, "
@@ -968,10 +968,16 @@ def test_live_client_rollback_uses_confirmed_journal_state_and_reads_back_site(
         journal_bytes = journal_path.read_bytes()
         with pytest.raises(SiteUnavailable, match=r"answered 409.*rollback conflict"):
             deploy_module.rollback(stale_journal, operator=site)
-        after_stale = site.call(
-            extension_api_method(EXTENSION, "user_state"), params={"users": users_json}
+        after_stale = deploy_module._validate_user_state_map(
+            site.call(
+                extension_api_method(EXTENSION, "user_state"),
+                params={"users": users_json},
+            ),
+            expected_names,
+            label="independent read-back after stale journal refusal",
         )
         assert after_stale == post_apply
+        assert _non_company_rows(site, users_json, expected_names) == non_company_original
         assert journal_path.read_bytes() == journal_bytes
 
         for unconfirmed_state in (
@@ -994,25 +1000,36 @@ def test_live_client_rollback_uses_confirmed_journal_state_and_reads_back_site(
             )
             with pytest.raises(SiteUnavailable, match="no confirmed post-deployment read-back"):
                 deploy_module.rollback(unconfirmed_journal, operator=site)
-            after_unconfirmed = site.call(
-                extension_api_method(EXTENSION, "user_state"), params={"users": users_json}
+            after_unconfirmed = deploy_module._validate_user_state_map(
+                site.call(
+                    extension_api_method(EXTENSION, "user_state"),
+                    params={"users": users_json},
+                ),
+                expected_names,
+                label=f"independent read-back after {unconfirmed_state} journal refusal",
             )
             assert after_unconfirmed == post_apply
+            assert _non_company_rows(site, users_json, expected_names) == non_company_original
 
         result = deploy_module.rollback(persisted_journal, operator=site)
         assert result == [
             f"{deploy_module.APPLY_PERMISSIONS} -> {deploy_module.RESTORE_STATE}: "
             f"restored {len(original)} user(s)"
         ]
-        after_client_rollback = site.call(
-            extension_api_method(EXTENSION, "user_state"), params={"users": users_json}
+        after_client_rollback = deploy_module._validate_user_state_map(
+            site.call(
+                extension_api_method(EXTENSION, "user_state"),
+                params={"users": users_json},
+            ),
+            expected_names,
+            label="independent post-client-rollback read-back",
         )
         assert after_client_rollback == original
+        assert _non_company_rows(site, users_json, expected_names) == non_company_original
         assert journal_path.is_file()
         assert deploy_module.load_journal(journal_path).to_json() == journal.to_json()
 
-        # With no confirmed post-apply read-back, the actual Site is already at the original
-        # snapshot. The client must accept only this read-only reconciliation no-op.
+        # An unconfirmed journal is a no-op only after the original Site state is independently present.
         no_op = deploy_module.rollback(
             deploy_module.Journal(
                 site=journal.site,
@@ -1030,10 +1047,12 @@ def test_live_client_rollback_uses_confirmed_journal_state_and_reads_back_site(
             operator=site,
         )
         assert len(no_op) == 1 and "original state is already present" in no_op[0]
+        assert _non_company_rows(site, users_json, expected_names) == non_company_original
     finally:
         if mutation_started:
-            _restore_original_from_actual_state(site, users_json, original)
-
+            _restore_original_from_known_test_states(
+                site, users_json, original, known_test_states, non_company_original
+            )
 
 @needs_site
 @needs_integration_users
