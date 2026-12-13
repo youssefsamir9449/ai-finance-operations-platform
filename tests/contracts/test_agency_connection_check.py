@@ -290,6 +290,118 @@ def test_the_handoff_file_with_broader_permissions_is_refused(
     assert "must be 0600" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("kind", ["symlink", "broken-symlink", "fifo", "directory"])
+def test_non_regular_or_linked_handoff_files_are_refused(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture, kind: str
+) -> None:
+    import json
+    import os
+
+    target = tmp_path / "target.json"
+    target.write_text(json.dumps({"api_key": "secret-key", "api_secret": "secret-value"}))
+    target.chmod(0o600)
+    handoff = tmp_path / "handoff.json"
+    if kind == "symlink":
+        handoff.symlink_to(target)
+    elif kind == "broken-symlink":
+        handoff.symlink_to(tmp_path / "missing-target")
+    elif kind == "fifo":
+        os.mkfifo(handoff)
+    else:
+        handoff.mkdir()
+
+    with pytest.raises(SystemExit) as refusal:
+        run_cli(
+            monkeypatch,
+            {**BASE_ENV, "AGENCY_CREDENTIAL_HANDOFF_FILE": str(handoff)},
+        )
+    assert refusal.value.code == 2
+    output = capsys.readouterr()
+    assert "secret-key" not in output.out + output.err
+    assert "secret-value" not in output.out + output.err
+
+
+def test_a_malformed_handoff_is_refused_without_echoing_its_contents(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    handoff = tmp_path / "handoff.json"
+    handoff.write_text('{"api_key":"do-not-print-this",', encoding="utf-8")
+    handoff.chmod(0o600)
+    with pytest.raises(SystemExit) as refusal:
+        run_cli(monkeypatch, {**BASE_ENV, "AGENCY_CREDENTIAL_HANDOFF_FILE": str(handoff)})
+    assert refusal.value.code == 2
+    err = capsys.readouterr().err
+    assert "valid UTF-8 JSON" in err
+    assert "do-not-print-this" not in err
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "{}",
+        '{"api_key":"key"}',
+        '{"api_key":"","api_secret":"secret"}',
+        '{"api_key":"key","api_secret":"  "}',
+        '{"api_key":"key","api_secret":"secret","extra":"unexpected"}',
+        '{"api_key":"key","api_key":"duplicate","api_secret":"secret"}',
+    ],
+)
+def test_incomplete_or_ambiguous_handoff_pairs_are_refused(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture, payload: str
+) -> None:
+    handoff = tmp_path / "handoff.json"
+    handoff.write_text(payload, encoding="utf-8")
+    handoff.chmod(0o600)
+    with pytest.raises(SystemExit) as refusal:
+        run_cli(monkeypatch, {**BASE_ENV, "AGENCY_CREDENTIAL_HANDOFF_FILE": str(handoff)})
+    assert refusal.value.code == 2
+    assert "non-empty string api_key and api_secret" in capsys.readouterr().err
+
+
+def test_an_oversized_handoff_is_refused_before_json_parsing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    handoff = tmp_path / "handoff.json"
+    handoff.write_text(" " * (16 * 1024 + 1), encoding="utf-8")
+    handoff.chmod(0o600)
+    with pytest.raises(SystemExit) as refusal:
+        run_cli(monkeypatch, {**BASE_ENV, "AGENCY_CREDENTIAL_HANDOFF_FILE": str(handoff)})
+    assert refusal.value.code == 2
+    assert "exceeds the 16384-byte limit" in capsys.readouterr().err
+
+
+def test_handoff_reader_uses_the_opened_descriptor_if_the_path_is_replaced(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import json
+    import os
+
+    original = tmp_path / "original.json"
+    original.write_text(json.dumps({"api_key": "opened-key", "api_secret": "opened-secret"}))
+    original.chmod(0o600)
+    handoff = tmp_path / "handoff.json"
+    handoff.write_text(original.read_text())
+    handoff.chmod(0o600)
+
+    real_fstat = os.fstat
+    replaced = False
+
+    def replace_after_open(fd: int):
+        nonlocal replaced
+        info = real_fstat(fd)
+        if not replaced:
+            moved = tmp_path / "moved.json"
+            handoff.rename(moved)
+            handoff.symlink_to(original)
+            replaced = True
+        return info
+
+    monkeypatch.setattr(cli.os, "fstat", replace_after_open)
+    monkeypatch.setenv("AGENCY_CREDENTIAL_HANDOFF_FILE", str(handoff))
+    assert cli._handoff_pair() == ("opened-key", "opened-secret")
+    assert handoff.is_symlink()
+
+
 def test_a_describe_run_reports_the_configured_state_without_contacting_the_site(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
 ) -> None:
