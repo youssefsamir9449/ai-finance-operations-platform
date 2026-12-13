@@ -356,6 +356,18 @@ def agency_clients(
     """
     authorizer = agency_authorizer_for(settings)
     section = settings.agency_frappe
+    deployed = settings.environment in (Environment.STAGING, Environment.PRODUCTION)
+    policy_error = section.credential_source_error(deployed=deployed)
+    if deployed and policy_error:
+        raise ConfigurationError(policy_error)
+    if deployed and not (section.integration_user or "").strip():
+        raise ConfigurationError(
+            "the deployed Agency connection requires its designated integration_user"
+        )
+    if deployed and section.state() is not IntegrationState.CONFIGURED:
+        raise ConfigurationError(
+            "the deployed Agency connection requires a configured base URL and Company"
+        )
     if (section.secret_path or "").strip():
         from finance_platform.integrations.erpnext.agency_connection import (
             resolve_agency_credentials,
@@ -404,7 +416,8 @@ def deployment_capabilities(
     checks are read-only metadata reads, and the Temporal check opens and closes a connection.
     """
     checks: list[CapabilityCheck] = []
-    if settings.agency_frappe.state() is IntegrationState.CONFIGURED:
+    agency_state = settings.integration_states()["agency_frappe"]
+    if agency_state is IntegrationState.CONFIGURED:
         try:
             reader = (
                 openbao_reader_for(settings)
@@ -423,6 +436,15 @@ def deployment_capabilities(
                     f"the agency Site probe could not be taken: {type(exc).__name__}: {exc}"[:300],
                 )
             )
+    elif settings.requires_capability_probe:
+        policy_error = settings.agency_frappe.credential_source_error(deployed=True)
+        detail = policy_error or (
+            "the deployed Agency connection is incomplete: verify its URL, Company, "
+            "credential source, OpenBao connection and integration identity"
+        )
+        checks.append(
+            CapabilityCheck("agency_frappe:credentials", False, detail)
+        )
     if settings.environment in {Environment.STAGING, Environment.PRODUCTION}:
         if customer_erpnext_clients is None:
             checks.append(CapabilityCheck(
