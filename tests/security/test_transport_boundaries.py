@@ -306,3 +306,33 @@ def test_the_crm_client_still_reads_and_writes_its_own_doctypes():
     bound = crm_client(fake)
     assert bound.get_document(CRM_LEAD, "LEAD-1")["name"] == "LEAD-1"
     assert bound.find_documents(CRM_LEAD, [["email", "=", "buyer@acme.test"]])
+
+
+# -- the native Customer-creation gate is readable but never writable --------
+def test_the_erpnext_crm_sync_settings_are_read_only_through_the_agency_transport():
+    """The platform reads the native gate; even a direct write through the transport is refused."""
+    from finance_platform.integrations.erpnext.agency import (
+        ERPNEXT_CRM_SYNC_FIELD,
+        ERPNEXT_CRM_SYNC_SETTINGS,
+    )
+
+    fake = site()
+    fake.rows[ERPNEXT_CRM_SYNC_SETTINGS] = [
+        {"name": ERPNEXT_CRM_SYNC_SETTINGS, ERPNEXT_CRM_SYNC_FIELD: 0}
+    ]
+    bound = transport(fake, authorizer=authorizer())
+
+    # The read works: it is how the platform verifies the native path cannot create a Customer.
+    settings = bound.get_document(ERPNEXT_CRM_SYNC_SETTINGS, ERPNEXT_CRM_SYNC_SETTINGS)
+    assert settings[ERPNEXT_CRM_SYNC_FIELD] == 0
+
+    # The writes are refused at the boundary, before any request is sent - including through the
+    # inherited generic methods, so a Site-wide switch cannot be flipped through this transport.
+    with pytest.raises(AgencyRequestRefused):
+        bound.create_document(ERPNEXT_CRM_SYNC_SETTINGS, {ERPNEXT_CRM_SYNC_FIELD: 1})
+    with pytest.raises(AgencyRequestRefused):
+        bound.update_document(
+            ERPNEXT_CRM_SYNC_SETTINGS, ERPNEXT_CRM_SYNC_SETTINGS, {ERPNEXT_CRM_SYNC_FIELD: 1}
+        )
+    assert fake.writes() == []
+    assert settings[ERPNEXT_CRM_SYNC_FIELD] == 0

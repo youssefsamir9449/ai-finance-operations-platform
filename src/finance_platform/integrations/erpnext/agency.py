@@ -53,6 +53,7 @@ from finance_platform.domain.idempotency import (
     IdempotentWriter,
     IdempotencyStore,
     IdempotencyStoreUnavailable,
+    OperationState,
     WriteResult,
 )
 from finance_platform.integrations.base import (
@@ -91,7 +92,21 @@ TIMESHEET = "Timesheet"
 SALES_INVOICE = "Sales Invoice"
 PAYMENT_ENTRY = "Payment Entry"
 
+#: ERPNext's own CRM Settings, a Single DocType in ERPNext itself. Do not confuse it with the CRM
+#: app's `ERPNext CRM Settings`: this one gates `erpnext.crm.frappe_crm_api.create_customer`, which
+#: is the single function every native CRM Customer-creation path funnels into at the pinned
+#: revision (`erpnext@316a03a`, `crm@b625726a`). Its `enable_frappe_crm_data_synchronization`
+#: check runs as the first statement of that function, *before* the `is_crm_installed()` shortcut,
+#: so it holds even on the same-site CRM+ERPNext installation the Agency Site uses. While it stays
+#: clear (its pinned default), no native path can create a Customer; `get_local_customer` still
+#: resolves a Deal the platform has already linked, so native processing reuses the platform's
+#: Customer instead of creating one.
+ERPNEXT_CRM_SYNC_SETTINGS = "CRM Settings"
+ERPNEXT_CRM_SYNC_FIELD = "enable_frappe_crm_data_synchronization"
+
 #: The DocTypes the agency operations need. A Site missing one is not ready for them.
+#: `CRM Settings` is needed to read the native Customer-creation gate; it is read-only through
+#: this transport (see `AGENCY_READ_ONLY_DOCTYPES`).
 AGENCY_REQUIRED_DOCTYPES: tuple[str, ...] = (
     CUSTOMER,
     QUOTATION,
@@ -100,6 +115,7 @@ AGENCY_REQUIRED_DOCTYPES: tuple[str, ...] = (
     TIMESHEET,
     SALES_INVOICE,
     PAYMENT_ENTRY,
+    ERPNEXT_CRM_SYNC_SETTINGS,
 )
 
 #: The custom field the platform uses to make an uncertain create reconcilable on the remote side.
@@ -116,13 +132,20 @@ AGENCY_OPERATION_KEY_FIELD = "platform_operation_key"
 #: docs/integrations/erpnext.md for the exact definition and the readiness validation.
 CUSTOMER_ORGANIZATION_FIELD = "platform_crm_organization"
 
+#: The custom field that makes an agency Customer identifiable by the CRM Contact it belongs to, for
+#: a person who is a legal customer on their own (`customer_type` "Individual"). It holds the
+#: framework `Contact` document's *name*, never a person's display name or email: those are values
+#: two people can share, and a legal identity must be a record. Like the Organization field it is
+#: unique on the Site, so one Contact resolves to at most one Individual Customer however many Deals
+#: carry it. See docs/integrations/erpnext.md for the definition and the readiness validation.
+CUSTOMER_CONTACT_FIELD = "platform_crm_contact"
+
 #: The custom field Frappe CRM adds to Customer to record the Deal a customer came from. It is the
 #: reverse of the Deal's own `erpnext_customer` field, and it is read-only upstream: the CRM sets it
 #: when the CRM creates a Customer. The platform sets it only when it created the Customer itself and
 #: the field is empty, which is why the write is a single allowlisted field and nothing else.
 CUSTOMER_DEAL_FIELD = "crm_deal"
 
-CUSTOMER_TYPES = ("Company", "Individual")
 PAYMENT_TYPES = ("Receive", "Pay", "Internal Transfer")
 
 AGENCY_READ_OPERATION = "agency_erpnext.read_document"
@@ -187,6 +210,13 @@ AGENCY_COMPANY_SCOPED_DOCTYPES: frozenset[str] = frozenset(
     {QUOTATION, PROJECT, TIMESHEET, SALES_INVOICE, PAYMENT_ENTRY}
 )
 
+#: DocTypes this transport may read but never write. The ERPNext-side native Customer-creation gate
+#: lives in `CRM Settings`, and a gate the platform cannot read is a gate it cannot verify - so the
+#: DocType is readable. It is not writable through this transport: the agency adapter has no typed
+#: operation that writes it, and the boundary here keeps even an inherited generic write out, so a
+#: caller who reaches the private client still cannot flip a Site-wide switch with it.
+AGENCY_READ_ONLY_DOCTYPES: frozenset[str] = frozenset({ERPNEXT_CRM_SYNC_SETTINGS})
+
 
 class _AgencySiteClient(FrappeClient):
     """The one object that may send a request for the agency Site. Private to this module.
@@ -204,6 +234,7 @@ class _AgencySiteClient(FrappeClient):
     SUBMIT_OPERATION = None
     ALLOWED_DOCTYPES = AGENCY_REQUIRED_DOCTYPES
     COMPANY_SCOPED_DOCTYPES = AGENCY_COMPANY_SCOPED_DOCTYPES
+    READ_ONLY_DOCTYPES = AGENCY_READ_ONLY_DOCTYPES
 
     #: The query parameters each route may carry. Anything else - `or_filters`, a second filter
     #: dialect, a field list on a single read - is refused rather than forwarded to the Site.
@@ -609,6 +640,12 @@ class _AgencySiteClient(FrappeClient):
         # method directly cannot send anything the typed methods would not.
         self.authorize_route(route)
         self._check_doctype(doctype, operation)
+        if doctype in self.READ_ONLY_DOCTYPES and route.operation in {"create", "update"}:
+            raise AgencyRequestRefused(
+                operation,
+                f"{doctype} is read-only through the agency transport: the platform reads its "
+                "settings and never writes them, so a Site-wide switch cannot be flipped here",
+            )
         scoped_params = dict(params or {})
         unknown = set(scoped_params) - self.ALLOWED_PARAMS[route.operation]
         if unknown:
@@ -714,6 +751,7 @@ class AgencySiteTransport:
     SUBMIT_OPERATION = None
     ALLOWED_DOCTYPES = AGENCY_REQUIRED_DOCTYPES
     COMPANY_SCOPED_DOCTYPES = AGENCY_COMPANY_SCOPED_DOCTYPES
+    READ_ONLY_DOCTYPES = AGENCY_READ_ONLY_DOCTYPES
 
     def __init__(self, *args: Any, **kw: Any) -> None:
         self.__site = _AgencySiteClient(*args, **kw)
@@ -827,6 +865,22 @@ class AgencyRecord:
     doctype: str
     name: str
     created: bool
+
+
+@dataclass(frozen=True)
+class CustomerIdentityView:
+    """What a Customer's own record says about its legal identity.
+
+    The four facts every adoption is verified against: the Customer type the DocType declares, the
+    CRM Organization or CRM Contact it is identified by, and the Deal it records as its origin.
+    Empty strings are the record's own answer, never a substitute for a read that failed.
+    """
+
+    name: str
+    customer_type: str
+    crm_organization: str = ""
+    crm_contact: str = ""
+    crm_deal: str = ""
 
 
 def _text(value: object, label: str, operation: str) -> str:
@@ -1013,53 +1067,219 @@ class AgencyErpNext:
         self,
         customer_name: str,
         *,
-        crm_organization: str,
-        customer_type: str = "Company",
+        crm_organization: str = "",
+        crm_contact: str = "",
         customer_group: str = "",
         territory: str = "",
     ) -> AgencyRecord:
-        """Return the Customer that belongs to this CRM Organization, creating it once.
+        """Return the Customer for this one legal CRM identity, creating it once.
 
-        The identity is the CRM Organization's document name, stored in `platform_crm_organization`,
-        not the Customer's display name: two Organizations may share a display name, and a lookup by
-        name can return the Customer of the wrong one. The field is unique on the Site, so two
-        concurrent creates cannot both succeed - the loser's unique violation is caught here, the
-        winner is read back by identity, and it is adopted rather than a second Customer being made.
+        The identity is a CRM record, never a display name: either the CRM Organization's document
+        name (`platform_crm_organization`, `customer_type` \"Company\") or the CRM Contact
+        document's name (`platform_crm_contact`, `customer_type` \"Individual\"). Exactly one of the
+        two is accepted - a Customer is one kind of legal party or the other, the Customer type
+        follows from the identity rather than being the caller's fourth choice, and two parties may
+        share a display name so a name decides nothing. Both identity fields are unique on the
+        Site, so two concurrent creates cannot both succeed; when the loser's unique violation is
+        the Site's validation refusal, the winner is read back by identity, verified against its own
+        record (identity field and Customer type) and adopted rather than a second Customer being
+        made.
+
+        A create refused for any other reason propagates: an authentication, authorization, missing
+        or malformed answer is not reinterpreted as a race, and only the Site's validation refusal
+        (HTTP 417, the class a unique-index violation raises) may even be considered for adoption -
+        the identity re-read then decides whether a winner actually exists.
         """
         name = _text(customer_name, "customer_name", "ensure_customer")
-        organization = _text(crm_organization, "crm_organization", "ensure_customer")
-        if customer_type not in CUSTOMER_TYPES:
+        organization = (crm_organization or "").strip()
+        contact = (crm_contact or "").strip()
+        if bool(organization) == bool(contact):
             raise AgencyRequestRefused(
                 "ensure_customer",
-                f"customer_type must be one of {', '.join(CUSTOMER_TYPES)}, not {customer_type!r}",
+                "a Customer is identified by exactly one legal CRM record: pass crm_organization "
+                "for a Company Customer or crm_contact for an Individual Customer, never both and "
+                "never neither",
             )
-        existing = self.find_customer_by_organization(organization)
+        if organization:
+            expected_type = "Company"
+            identity = organization
+            identity_field = CUSTOMER_ORGANIZATION_FIELD
+            find_by_identity = self.find_customer_by_organization
+            self._require_customer_identity("ensure_customer")
+        else:
+            expected_type = "Individual"
+            identity = contact
+            identity_field = CUSTOMER_CONTACT_FIELD
+            find_by_identity = self.find_customer_by_contact
+            self._require_customer_contact_identity("ensure_customer")
+        key = f"agency:customer:{'organization' if organization else 'contact'}:{identity}"
+        existing = find_by_identity(identity)
         if existing:
+            self._verify_customer_record(
+                existing,
+                identity_field=identity_field,
+                identity=identity,
+                expected_type=expected_type,
+            )
+            self._settle_reconciled(key, existing)
             return AgencyRecord(CUSTOMER, existing, created=False)
         self._authorize(AGENCY_READ_OPERATION)
         payload = {
             "customer_name": name,
-            "customer_type": customer_type,
+            "customer_type": expected_type,
             "customer_group": customer_group,
             "territory": territory,
-            CUSTOMER_ORGANIZATION_FIELD: organization,
+            identity_field: identity,
         }
         try:
             result = self._create_once(
                 operation="ensure_customer",
-                key=f"agency:customer:{organization}",
+                key=key,
                 doctype=CUSTOMER,
                 payload=payload,
                 identity_keyed=True,
-                find_existing=lambda: self.find_customer_by_organization(organization),
+                find_existing=lambda: find_by_identity(identity),
             )
-        except PermanentError:
-            # A unique violation is the other attempt winning the race, not a failure to create.
-            adopted = self.find_customer_by_organization(organization)
-            if adopted:
-                return AgencyRecord(CUSTOMER, adopted, created=False)
-            raise
+        except PermanentError as refusal:
+            # Only the Site's validation refusal (HTTP 417) can be the other attempt winning the
+            # unique-identity race. Authentication, authorization, not-found and malformed answers
+            # are answers about this attempt, and they propagate untouched.
+            if refusal.status_code != 417:
+                raise
+            adopted = find_by_identity(identity)
+            if not adopted:
+                raise
+            self._verify_customer_record(
+                adopted,
+                identity_field=identity_field,
+                identity=identity,
+                expected_type=expected_type,
+            )
+            # The record the writer settled as failed described this attempt's create, which did
+            # fail; the Customer it exists to ensure now exists and is verified, so the record is
+            # completed with that outcome instead of tombstoning the identity.
+            if self._idempotency is not None:
+                self._idempotency.transition(
+                    key,
+                    expected=(OperationState.FAILED,),
+                    state=OperationState.SUCCEEDED,
+                    remote_ref=adopted,
+                    detail="adopted the concurrent winner of the unique-identity race",
+                )
+            return AgencyRecord(CUSTOMER, adopted, created=False)
+        self._verify_customer_record(
+            result.remote_ref,
+            identity_field=identity_field,
+            identity=identity,
+            expected_type=expected_type,
+        )
         return AgencyRecord(CUSTOMER, result.remote_ref, created=result.created)
+
+    def _settle_reconciled(self, key: str, adopted: str) -> None:
+        """Complete a durable record whose outcome an identity re-read has now established.
+
+        A record left `uncertain` by an attempt whose remote answer was lost is the one case where
+        the same identity may already exist remotely. When the identity lookup finds a Customer and
+        that Customer has been verified against its own record, the operation's outcome is known, so
+        the record is completed with it rather than left blocked. A `pending` claim is another
+        worker's in-flight attempt and is never touched here, and an already-succeeded record is
+        left exactly as it is.
+        """
+        if self._idempotency is None:
+            return
+        record = self._idempotency.get(key)
+        if record is None or record.state is OperationState.SUCCEEDED:
+            return
+        if record.state is OperationState.PENDING:
+            return
+        self._idempotency.transition(
+            key,
+            expected=(OperationState.UNCERTAIN, OperationState.FAILED),
+            state=OperationState.SUCCEEDED,
+            remote_ref=adopted,
+            detail="reconciled by the legal identity and verified against its own record",
+        )
+
+    def _verify_customer_record(
+        self,
+        customer: str,
+        *,
+        identity_field: str,
+        identity: str,
+        expected_type: str,
+    ) -> CustomerIdentityView:
+        """Verify the Customer against its own record, or refuse.
+
+        The verification every adoption goes through: the Customer must exist as a record (a missing
+        one is a not-found refusal), its Customer type must be the kind its identity claims, and the
+        matching identity field must carry exactly the identity that was asked for. A name match
+        proves nothing and is not consulted.
+        """
+        view = self.read_customer_identity(customer)
+        if view.customer_type != expected_type:
+            raise AgencyRequestRefused(
+                "ensure_customer",
+                f"customer {customer} is a {view.customer_type or 'blank'} Customer, not the "
+                f"{expected_type} this CRM identity requires; refusing to adopt or create it as "
+                "another kind of legal party",
+            )
+        recorded = (
+            view.crm_organization
+            if identity_field == CUSTOMER_ORGANIZATION_FIELD
+            else view.crm_contact
+        )
+        if recorded != identity:
+            raise AgencyRequestRefused(
+                "ensure_customer",
+                f"customer {customer} records {identity_field} {recorded!r}, not {identity!r}; it "
+                "is another legal party's Customer and is not adopted",
+            )
+        return view
+
+    def read_customer_identity(self, customer: str) -> CustomerIdentityView:
+        """The Customer's own record: its type, its CRM identity fields and its originating Deal.
+
+        One GET, so a caller that verifies a Customer reads the record it is about to trust. A
+        Customer that does not exist is a not-found error, never an empty identity.
+        """
+        name = _text(customer, "customer", "read_customer_identity")
+        self._authorize(AGENCY_READ_OPERATION)
+        document = self._transport.get_document(CUSTOMER, name)
+        return CustomerIdentityView(
+            name=str(document.get("name") or name),
+            customer_type=str(document.get("customer_type") or ""),
+            crm_organization=str(document.get(CUSTOMER_ORGANIZATION_FIELD) or ""),
+            crm_contact=str(document.get(CUSTOMER_CONTACT_FIELD) or ""),
+            crm_deal=str(document.get(CUSTOMER_DEAL_FIELD) or ""),
+        )
+
+    def native_crm_customer_creation_blocked(self) -> bool:
+        """Whether the Site's native CRM Customer creation is blocked by ERPNext's own gate.
+
+        Every native CRM path at the pinned revision funnels into
+        `erpnext.crm.frappe_crm_api.create_customer`, whose first statement is
+        `validate_frappe_crm_sync()`: it throws unless ERPNext's `CRM Settings
+        .enable_frappe_crm_data_synchronization` is set. The check runs before the
+        same-site shortcut, so it governs the Agency Site too. `True` means that gate
+        is closed and no native path can create a Customer.
+
+        The answer is fail-closed: a `CRM Settings` document without the field is a
+        Site the platform cannot reason about, so it is refused rather than assumed
+        safe. The platform never writes the setting; it only reads it.
+        """
+        self._authorize(AGENCY_READ_OPERATION)
+        document = self._transport.get_document(
+            ERPNEXT_CRM_SYNC_SETTINGS, ERPNEXT_CRM_SYNC_SETTINGS
+        )
+        if ERPNEXT_CRM_SYNC_FIELD not in document:
+            raise AgencyRequestRefused(
+                "native_crm_customer_creation_blocked",
+                f"the Site's {ERPNEXT_CRM_SYNC_SETTINGS} does not carry "
+                f"{ERPNEXT_CRM_SYNC_FIELD}, so the native Customer-creation gate cannot be read; "
+                "the pinned ERPNext defines it, and a Site without it is refused rather than "
+                "assumed safe",
+            )
+        return not bool(document[ERPNEXT_CRM_SYNC_FIELD])
 
     def customer_organization_identity_supported(self) -> bool:
         """Whether the Site's Customer carries the CRM Organization identity field.
@@ -1106,6 +1326,90 @@ class AgencyErpNext:
             )
         name = rows[0].get("name")
         return str(name) if name else None
+
+    def customer_contact_identity_supported(self) -> bool:
+        """Whether the Site's Customer carries the CRM Contact identity field.
+
+        False only when the Site says the field is not there. A credential, permission, transient or
+        malformed failure propagates from the probe, so a probe that could not be taken stops the
+        caller instead of being read as "add a custom field".
+        """
+        return bool(self._transport.supports_field(CUSTOMER, CUSTOMER_CONTACT_FIELD))
+
+    def _require_customer_contact_identity(self, operation: str) -> None:
+        if not self.customer_contact_identity_supported():
+            raise AgencyRequestRefused(
+                operation,
+                f"this Site's {CUSTOMER} has no {CUSTOMER_CONTACT_FIELD} field, so an Individual "
+                "Customer cannot be identified by its CRM Contact. Add the unique custom field "
+                "described in docs/integrations/erpnext.md before onboarding an individual customer",
+            )
+
+    def find_customer_by_contact(self, crm_contact: str) -> str | None:
+        """The one Individual Customer that belongs to this CRM Contact, or None.
+
+        More than one is a refusal rather than a choice, exactly as for the Organization identity:
+        the field is supposed to be unique on the Site, and two Customers carrying one Contact is
+        the duplicate this exists to prevent. Neither is adopted.
+        """
+        contact = _text(crm_contact, "crm_contact", "find_customer_by_contact")
+        self._require_customer_contact_identity("find_customer_by_contact")
+        self._authorize(AGENCY_READ_OPERATION)
+        rows = read_complete(
+            self._transport,
+            doctype=CUSTOMER,
+            filters=[[CUSTOMER_CONTACT_FIELD, "=", contact]],
+            fields=["name"],
+            operation="find Customer by CRM Contact",
+        )
+        if not rows:
+            return None
+        if len(rows) > 1:
+            raise AgencyRequestRefused(
+                "find_customer_by_contact",
+                f"{len(rows)} customers carry CRM Contact {contact!r}; the identity is not unique "
+                "on this Site, so none of them is adopted",
+            )
+        name = rows[0].get("name")
+        return str(name) if name else None
+
+    def customer_contact_link(self, customer: str) -> str:
+        """The CRM Contact this Customer records, or an empty string when it records none."""
+        name = _text(customer, "customer", "customer_contact_link")
+        self._require_customer_contact_identity("customer_contact_link")
+        self._authorize(AGENCY_READ_OPERATION)
+        document = self._transport.get_document(CUSTOMER, name)
+        return str(document.get(CUSTOMER_CONTACT_FIELD) or "")
+
+    def link_customer_contact(self, customer: str, crm_contact: str) -> str:
+        """Record the CRM Contact identity on an Individual Customer that lacks one, once.
+
+        Only an empty field is written. A Customer that already names another Contact is refused:
+        rewriting it would move a person's legal identity, which is the thing this field exists to
+        stop.
+        """
+        name = _text(customer, "customer", "link_customer_contact")
+        contact = _text(crm_contact, "crm_contact", "link_customer_contact")
+        self._require_customer_contact_identity("link_customer_contact")
+        current = self.customer_contact_link(name)
+        if current:
+            if current != contact:
+                raise AgencyRequestRefused(
+                    "link_customer_contact",
+                    f"customer {name} already records CRM Contact {current!r}; refusing to "
+                    f"replace it with {contact!r}",
+                )
+            return name
+        self._authorize(AGENCY_WRITE_OPERATION)
+        self._transport.update_document(CUSTOMER, name, {CUSTOMER_CONTACT_FIELD: contact})
+        verified = self.customer_contact_link(name)
+        if verified != contact:
+            raise AgencyRequestRefused(
+                "link_customer_contact",
+                f"the Site did not keep the CRM Contact on customer {name}: it reports {verified!r} "
+                "after the write",
+            )
+        return name
 
     def find_customer_by_deal(self, deal: str) -> str | None:
         """The Customer that records this Deal as its origin, or None.
@@ -1618,6 +1922,7 @@ __all__ = [
     "AGENCY_LIST_MAX_ROWS",
     "AGENCY_OPERATION_KEY_FIELD",
     "AGENCY_READ_OPERATION",
+    "AGENCY_READ_ONLY_DOCTYPES",
     "AGENCY_REQUIRED_DOCTYPES",
     "AGENCY_WRITE_OPERATION",
     "AgencyErpNext",
@@ -1628,6 +1933,12 @@ __all__ = [
     "CONDITIONAL_UPDATE_METHOD",
     "CONDITIONAL_UPDATE_PATH",
     "CUSTOMER",
+    "CUSTOMER_CONTACT_FIELD",
+    "CUSTOMER_DEAL_FIELD",
+    "CUSTOMER_ORGANIZATION_FIELD",
+    "CustomerIdentityView",
+    "ERPNEXT_CRM_SYNC_FIELD",
+    "ERPNEXT_CRM_SYNC_SETTINGS",
     "PAYMENT_ENTRY",
     "PROJECT",
     "ResultIncomplete",
