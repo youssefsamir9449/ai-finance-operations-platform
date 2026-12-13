@@ -58,7 +58,7 @@ print(by_name["crm"]["sha"])
 print(env["bench_runtime"]["python"]["version"])
 print(env["bench_runtime"]["bench_cli"]["version"])
 print(env["services"]["database"]["version"])
-print(env["services"]["redis"]["version"])
+print(env["services"]["cache"]["version"])
 print(env["node"]["version"])
 print(env["javascript_package_manager"]["version"])
 PY
