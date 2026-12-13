@@ -903,7 +903,6 @@ def test_enabled_language_name_resolves_to_its_exact_persisted_code(
     [
         ("Klingon", {"English": {"language_code": "en", "enabled": 1}}),
         ("Deutsch", {"Deutsch": {"language_code": "de", "enabled": 0}}),
-        ("", {"English": {"language_code": "en", "enabled": 1}}),
         ("english", {"English": {"language_code": "en", "enabled": 1}}),
     ],
 )
@@ -917,6 +916,70 @@ def test_unknown_disabled_empty_or_case_mismatched_language_is_refused_before_wi
     )
     assert error is not None
     assert "not an enabled, code-mapped Language record" in str(error)
+    assert all(op[0] != "setup_complete" for op in site.ops)
+
+
+def test_an_empty_language_is_missing_required_input_not_an_english_fallback() -> None:
+    environ = dict(WIZARD_INPUTS)
+    environ["AGENCY_LANGUAGE"] = ""
+    site, error, output = run_wizard(
+        setup_complete=False, companies={}, environ=environ
+    )
+    assert error is not None
+    assert "AGENCY_LANGUAGE" in str(error) or "language" in str(error).lower()
+    assert all(op[0] != "setup_complete" for op in site.ops)
+    assert "PASS ERPNext initial setup" not in output
+
+
+def test_multiple_historical_fiscal_years_are_partial_when_no_expected_period_was_supplied() -> None:
+    environ = {"AGENCY_ERPNext_COMPANY": COMPANY}
+    site, error, output = run_wizard(
+        setup_complete=True,
+        companies={COMPANY: company_row()},
+        fiscal_years=[
+            {
+                "name": "FY 2024",
+                "year_start_date": "2024-01-01",
+                "year_end_date": "2024-12-31",
+                "is_disabled": 0,
+            },
+            {
+                "name": "FY 2025",
+                "year_start_date": "2025-01-01",
+                "year_end_date": "2025-12-31",
+                "is_disabled": 0,
+            },
+            {
+                "name": "FY 2026",
+                "year_start_date": "2026-01-01",
+                "year_end_date": "2026-12-31",
+                "is_disabled": 0,
+            },
+        ],
+        environ=environ,
+    )
+    assert isinstance(error, SystemExit) and error.code == 3
+    assert "fiscal year dates" in output
+    assert "PARTIAL ERPNext setup prerequisites exist" in output
+    assert all(op[0] not in {"insert", "save", "commit", "delete"} for op in site.ops)
+
+
+def test_an_invalid_calendar_date_is_refused_before_the_wizard() -> None:
+    environ = dict(WIZARD_INPUTS)
+    environ["AGENCY_FY_START_DATE"] = "2026-02-30"
+    site, error, _output = run_wizard(setup_complete=False, companies={}, environ=environ)
+    assert error is not None
+    assert "real calendar date" in str(error)
+    assert all(op[0] != "setup_complete" for op in site.ops)
+
+
+def test_an_unknown_chart_template_is_refused_before_the_wizard() -> None:
+    environ = dict(WIZARD_INPUTS)
+    environ["AGENCY_CHART_OF_ACCOUNTS"] = "Unknown Chart"
+    site, error, _output = run_wizard(setup_complete=False, companies={}, environ=environ)
+    assert error is not None
+    assert "cannot be resolved by the pinned ERPNext chart resolver" in str(error)
+    assert "Setup Wizard will not be invoked" in str(error)
     assert all(op[0] != "setup_complete" for op in site.ops)
 
 
