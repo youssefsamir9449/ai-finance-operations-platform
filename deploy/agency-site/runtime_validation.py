@@ -218,11 +218,13 @@ def _connect(endpoint: Endpoint, connector: Callable[..., Any]) -> Any:
         raise RuntimeValidationError(f"Redis endpoint {endpoint.address} is unreachable or rejected the connection") from None
 
 
-def _get(sock: Any, key: str) -> str:
+def _get(sock: Any, key: str, label: str = "Redis") -> str:
     try:
         answer = _command(sock, "CONFIG", "GET", key)
     except RuntimeValidationError:
-        raise RuntimeValidationError(f"Redis CONFIG GET {key} failed") from None
+        raise RuntimeValidationError(
+            f"Redis {label} introspection was refused for CONFIG GET {key}: the validating user needs "
+            "CONFIG GET access, otherwise the running configuration cannot be verified") from None
     if not isinstance(answer, list) or len(answer) != 2 or answer[0] != key:
         raise RuntimeValidationError(f"Redis CONFIG GET {key} returned an unexpected response")
     return "" if answer[1] is None else str(answer[1])
@@ -244,8 +246,13 @@ def _redis_binary_version(runner: Callable[..., Any], expected: str) -> None:
 # The Redis runtime the Agency host runs is declared once, in the environment lock, and this
 # validator enforces that declaration. Keeping a second copy of the topology here is what let the
 # lock and the checks drift apart, so every expectation below is read from the lock and a lock that
-# is missing, malformed or unsupported fails closed.
+# is missing, malformed, unsupported or self-contradictory fails closed.
 DEFAULT_ENVIRONMENT_LOCK = Path(__file__).resolve().with_name("environment.lock.json")
+
+# The one deployment model this validator knows how to check. A container or Compose topology is a
+# different deployment, and validating it with these checks would prove nothing.
+STANDALONE_DEPLOYMENT_MODEL = "standalone Bench-managed host runtime"
+ENDPOINT_SETTINGS = {"cache": "redis_cache", "queue": "redis_queue", "socketio": "redis_socketio"}
 
 
 @dataclass(frozen=True)
@@ -261,6 +268,7 @@ class RedisProcess:
     rdb_enabled: bool
     rdb_filename: str
     rdb_dir: str
+    rdb_save: tuple[int, ...]
     eviction_policy: str | None
     separate_process: bool
 
@@ -273,6 +281,7 @@ class RedisContract:
     processes: tuple[RedisProcess, ...]
     socketio_setting: str
     socketio_shares: str
+    maxmemory_informational: bool
 
     def process(self, name: str) -> RedisProcess:
         for process in self.processes:
@@ -299,6 +308,65 @@ def _lock_object(value: object, label: str) -> dict[str, object]:
     return value
 
 
+def _lock_count(value: object, label: str) -> int:
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise RuntimeValidationError(f"Agency environment lock is malformed: {label} must be an integer")
+    return value
+
+
+def _lock_loopback(value: object, label: str) -> str:
+    bind = _lock_text(value, label)
+    try:
+        loopback = ipaddress.ip_address(bind).is_loopback
+    except ValueError:
+        loopback = False
+    if not loopback:
+        raise RuntimeValidationError(
+            f"Agency environment lock is unsupported: {label} must be a loopback address, found {bind}")
+    return bind
+
+
+def _lock_config_path(value: object, label: str) -> str:
+    path = _lock_text(value, label)
+    if not re.fullmatch(r"config/[A-Za-z0-9_.-]+\.conf", path):
+        raise RuntimeValidationError(
+            f"Agency environment lock is malformed: {label} must be a config/<name>.conf path, found {path}")
+    return path
+
+
+def _lock_relative_dir(value: object, label: str) -> str:
+    path = _lock_text(value, label)
+    if path.startswith("/") or ".." in Path(path).parts or not path.startswith("config/"):
+        raise RuntimeValidationError(
+            f"Agency environment lock is malformed: {label} must be a path inside the Bench config directory, "
+            f"found {path}")
+    return path
+
+
+def _lock_filename(value: object, label: str) -> str:
+    name = _lock_text(value, label)
+    if Path(name).name != name or name in (".", ".."):
+        raise RuntimeValidationError(
+            f"Agency environment lock is malformed: {label} must be a plain file name, found {name}")
+    return name
+
+
+def _lock_schedule(value: object, label: str) -> tuple[int, ...]:
+    if not isinstance(value, list) or not value:
+        raise RuntimeValidationError(
+            f"Agency environment lock is malformed: {label} must be a non-empty list of save points")
+    points: list[int] = []
+    for item in value:
+        if not isinstance(item, int) or isinstance(item, bool) or item <= 0:
+            raise RuntimeValidationError(
+                f"Agency environment lock is malformed: {label} must contain positive integers")
+        points.append(item)
+    if len(points) % 2:
+        raise RuntimeValidationError(
+            f"Agency environment lock is malformed: {label} must be second/count pairs")
+    return tuple(points)
+
+
 def load_redis_contract(path: str | Path | None = None) -> RedisContract:
     """Read and check the standalone Bench Redis contract from the Agency environment lock."""
     lock_path = Path(path) if path is not None else DEFAULT_ENVIRONMENT_LOCK
@@ -317,47 +385,139 @@ def load_redis_contract(path: str | Path | None = None) -> RedisContract:
     version = _lock_text(cache.get("version"), "services.cache.version")
     if not re.fullmatch(r"\d+\.\d+\.\d+", version):
         raise RuntimeValidationError(f"Agency environment lock pins an unsupported Redis version: {version}")
+
     deployment = _lock_object(cache.get("deployment"), "services.cache.deployment")
+    model = _lock_text(deployment.get("model"), "services.cache.deployment.model").strip()
+    if model.lower() != STANDALONE_DEPLOYMENT_MODEL.lower():
+        raise RuntimeValidationError(
+            f"Agency environment lock is unsupported: services.cache.deployment.model must be "
+            f"'{STANDALONE_DEPLOYMENT_MODEL}', found '{model}'")
+    manager = _lock_text(deployment.get("managed_by"), "services.cache.deployment.managed_by").strip()
+    if manager.lower() != "bench":
+        raise RuntimeValidationError(
+            f"Agency environment lock is unsupported: services.cache.deployment.managed_by must be bench, "
+            f"found '{manager}'")
+
     processes_document = _lock_object(cache.get("processes"), "services.cache.processes")
-    declared = deployment.get("redis_processes")
-    if declared != 2 or len([name for name in processes_document if name != "socketio"]) != 2:
-        raise RuntimeValidationError("Agency environment lock must declare exactly two Redis processes")
+    if set(processes_document) != {"cache", "queue", "socketio"}:
+        raise RuntimeValidationError(
+            "Agency environment lock is malformed: services.cache.processes must declare exactly cache, queue "
+            f"and socketio, found {', '.join(sorted(processes_document))}")
+    declared = _lock_count(deployment.get("redis_processes"), "services.cache.deployment.redis_processes")
+    if declared != 2:
+        raise RuntimeValidationError(
+            f"Agency environment lock is unsupported: services.cache.deployment.redis_processes must be 2, found {declared}")
+
+    socketio_document = _lock_object(processes_document.get("socketio"), "services.cache.processes.socketio")
+    socketio_processes = _lock_count(socketio_document.get("redis_processes"),
+                                     "services.cache.processes.socketio.redis_processes")
+    if socketio_processes != 0:
+        raise RuntimeValidationError(
+            "Agency environment lock is unsupported: Socket.IO must not run a third Redis process")
+    shares = _lock_text(socketio_document.get("shares"), "services.cache.processes.socketio.shares")
+    if shares != "cache":
+        raise RuntimeValidationError(
+            f"Agency environment lock is unsupported: Socket.IO must share the cache endpoint, found '{shares}'")
+    socketio_setting = _lock_text(socketio_document.get("endpoint_setting"),
+                                  "services.cache.processes.socketio.endpoint_setting")
+    if socketio_setting != ENDPOINT_SETTINGS["socketio"]:
+        raise RuntimeValidationError(
+            f"Agency environment lock is unsupported: unknown Frappe endpoint setting '{socketio_setting}' "
+            "for Socket.IO")
 
     processes: list[RedisProcess] = []
     for name in ("cache", "queue"):
         entry = _lock_object(processes_document.get(name), f"services.cache.processes.{name}")
+        setting = _lock_text(entry.get("endpoint_setting"), f"services.cache.processes.{name}.endpoint_setting")
+        if setting != ENDPOINT_SETTINGS[name]:
+            raise RuntimeValidationError(
+                f"Agency environment lock is unsupported: unknown Frappe endpoint setting '{setting}' "
+                f"for the {name} Redis process")
+        rdb_enabled = _lock_flag(entry.get("rdb_enabled"), f"services.cache.processes.{name}.rdb_enabled")
+        aof_enabled = _lock_flag(entry.get("aof_enabled"), f"services.cache.processes.{name}.aof_enabled")
+        separate = _lock_flag(entry.get("separate_process"), f"services.cache.processes.{name}.separate_process")
+        if aof_enabled:
+            raise RuntimeValidationError(
+                f"Agency environment lock is unsupported: the {name} Redis process must not enable AOF")
+        if name == "cache" and (rdb_enabled or separate):
+            raise RuntimeValidationError(
+                "Agency environment lock is contradictory: the cache Redis process must disable RDB "
+                "snapshots and must not be a separate process")
+        if name == "queue" and not (rdb_enabled and separate):
+            raise RuntimeValidationError(
+                "Agency environment lock is contradictory: the queue Redis process must enable RDB "
+                "persistence and must be a separate process")
+        schedule: tuple[int, ...] = ()
+        if rdb_enabled:
+            schedule = _lock_schedule(entry.get("rdb_save"), f"services.cache.processes.{name}.rdb_save")
+        elif entry.get("rdb_save") not in (None, []):
+            raise RuntimeValidationError(
+                f"Agency environment lock is contradictory: {name} disables RDB persistence but declares a save schedule")
         eviction = entry.get("eviction_policy")
         if eviction is not None and not isinstance(eviction, str):
             raise RuntimeValidationError(
                 f"Agency environment lock is malformed: services.cache.processes.{name}.eviction_policy")
         processes.append(RedisProcess(
             name=name,
-            config_path=_lock_text(entry.get("bench_config"), f"services.cache.processes.{name}.bench_config"),
-            endpoint_setting=_lock_text(entry.get("endpoint_setting"),
-                                        f"services.cache.processes.{name}.endpoint_setting"),
+            config_path=_lock_config_path(entry.get("bench_config"), f"services.cache.processes.{name}.bench_config"),
+            endpoint_setting=setting,
             procfile_process=_lock_text(entry.get("procfile_process"),
                                         f"services.cache.processes.{name}.procfile_process"),
-            bind=_lock_text(entry.get("bind"), f"services.cache.processes.{name}.bind"),
-            aof_enabled=_lock_flag(entry.get("aof_enabled"), f"services.cache.processes.{name}.aof_enabled"),
-            rdb_enabled=_lock_flag(entry.get("rdb_enabled"), f"services.cache.processes.{name}.rdb_enabled"),
-            rdb_filename=_lock_text(entry.get("rdb_filename"), f"services.cache.processes.{name}.rdb_filename"),
-            rdb_dir=_lock_text(entry.get("rdb_dir"), f"services.cache.processes.{name}.rdb_dir"),
+            bind=_lock_loopback(entry.get("bind"), f"services.cache.processes.{name}.bind"),
+            aof_enabled=aof_enabled,
+            rdb_enabled=rdb_enabled,
+            rdb_filename=_lock_filename(entry.get("rdb_filename"),
+                                        f"services.cache.processes.{name}.rdb_filename"),
+            rdb_dir=_lock_relative_dir(entry.get("rdb_dir"), f"services.cache.processes.{name}.rdb_dir"),
+            rdb_save=schedule,
             eviction_policy=eviction,
-            separate_process=_lock_flag(entry.get("separate_process"),
-                                        f"services.cache.processes.{name}.separate_process"),
+            separate_process=separate,
         ))
 
-    socketio = _lock_object(processes_document.get("socketio"), "services.cache.processes.socketio")
-    shares = _lock_text(socketio.get("shares"), "services.cache.processes.socketio.shares")
-    if shares != "cache":
-        raise RuntimeValidationError("Agency environment lock does not put Socket.IO on the Redis cache endpoint")
+    if processes[0].config_path == processes[1].config_path:
+        raise RuntimeValidationError(
+            "Agency environment lock is contradictory: cache and queue must use different Bench configs")
+    if processes[0].endpoint_setting == processes[1].endpoint_setting:
+        raise RuntimeValidationError(
+            "Agency environment lock is contradictory: cache and queue must use different endpoints")
+
+    maxmemory = _lock_object(processes_document["cache"].get("maxmemory"),  # type: ignore[union-attr]
+                             "services.cache.processes.cache.maxmemory")
+    if _lock_flag(maxmemory.get("informational"),
+                  "services.cache.processes.cache.maxmemory.informational") is not True:
+        raise RuntimeValidationError(
+            "Agency environment lock is unsupported: maxmemory is derived by bench from host memory, so the "
+            "validator can only accept it as an informational field")
+    _lock_text(maxmemory.get("source"), "services.cache.processes.cache.maxmemory.source")
+
     return RedisContract(
         version=version,
         processes=tuple(processes),
-        socketio_setting=_lock_text(socketio.get("endpoint_setting"),
-                                    "services.cache.processes.socketio.endpoint_setting"),
+        socketio_setting=socketio_setting,
         socketio_shares=shares,
+        maxmemory_informational=True,
     )
+
+
+def _schedule(value: str, label: str) -> tuple[int, ...]:
+    """Normalise a Redis save value into second/count pairs, rejecting anything unusable."""
+    parts = value.split()
+    if not parts or len(parts) % 2 or any(not part.isdigit() or int(part) <= 0 for part in parts):
+        raise RuntimeValidationError(f"Redis {label} runtime has no valid RDB snapshot policy")
+    return tuple(int(part) for part in parts)
+
+
+def _check_live_bind(process: RedisProcess, value: str) -> None:
+    tokens = value.split()
+    if not tokens:
+        raise RuntimeValidationError(
+            f"Redis {process.name} runtime bind is unset, which exposes every interface; expected {process.bind}")
+    if any(token.startswith("-") or token in ("*", "0.0.0.0", "::") for token in tokens):
+        raise RuntimeValidationError(
+            f"Redis {process.name} runtime bind {value} exposes a wildcard interface; expected only {process.bind}")
+    if set(tokens) != {process.bind}:
+        raise RuntimeValidationError(
+            f"Redis {process.name} runtime bind is {value}; expected only {process.bind}")
 
 
 def validate_redis(bench_path: str | Path, expected_version: str, *,
@@ -425,6 +585,13 @@ def validate_redis(bench_path: str | Path, expected_version: str, *,
         if process.rdb_enabled:
             if any(not item.strip() for item in config.get("save", [])):
                 raise RuntimeValidationError(f"Bench Redis {process.name} config disables RDB snapshots")
+            declared_save = config.get("save")
+            if declared_save is not None:
+                actual_save = _schedule(" ".join(declared_save), process.name)
+                if actual_save != process.rdb_save:
+                    raise RuntimeValidationError(
+                        f"Bench Redis {process.name} config sets an RDB schedule that does not match the "
+                        "environment lock")
             _expect(config, "dir", str((bench / process.rdb_dir).resolve()), f"{process.name} RDB directory")
         else:
             _expect(config, "save", "", f"{process.name} RDB")
@@ -461,23 +628,38 @@ def validate_redis(bench_path: str | Path, expected_version: str, *,
                 actual = match.group(1) if match else "unrecognized"
                 raise RuntimeValidationError(
                     f"Redis {process.name} runtime version mismatch: expected {resolved.version}, found {actual}")
-            if _get(live, "appendonly").lower() != ("yes" if process.aof_enabled else "no"):
+
+            # A healthy PING says nothing about what the process actually listens on.
+            _check_live_bind(process, _get(live, "bind", process.name))
+            live_port = _get(live, "port", process.name).strip()
+            expected_port = endpoints[process.endpoint_setting].port
+            if live_port != str(expected_port):
+                raise RuntimeValidationError(
+                    f"Redis {process.name} runtime port is {live_port or '<unset>'}; "
+                    f"the configured endpoint is {expected_port}")
+
+            if _get(live, "appendonly", process.name).lower() != ("yes" if process.aof_enabled else "no"):
                 raise RuntimeValidationError(f"Redis {process.name} runtime must have AOF "
                                              f"{'enabled' if process.aof_enabled else 'disabled'}")
-            save = _get(live, "save").split()
+            live_save = _get(live, "save", process.name)
             if process.rdb_enabled:
-                if not save or len(save) % 2 or any(not part.isdigit() or int(part) <= 0 for part in save):
+                actual_schedule = _schedule(live_save, process.name)
+                if actual_schedule != process.rdb_save:
+                    declared = " ".join(str(point) for point in process.rdb_save)
+                    found = " ".join(str(point) for point in actual_schedule)
                     raise RuntimeValidationError(
-                        f"Redis {process.name} runtime has no valid RDB snapshot policy")
-                if str(Path(_get(live, "dir")).resolve()) != str((bench / process.rdb_dir).resolve()):
+                        f"Redis {process.name} runtime RDB snapshot policy does not match the environment lock: "
+                        f"expected {declared}, found {found}")
+                if str(Path(_get(live, "dir", process.name)).resolve()) != str((bench / process.rdb_dir).resolve()):
                     raise RuntimeValidationError(
                         f"Redis {process.name} runtime RDB directory does not match Bench {process.rdb_dir}")
-                if _get(live, "dbfilename") != process.rdb_filename:
+                if _get(live, "dbfilename", process.name) != process.rdb_filename:
                     raise RuntimeValidationError(
                         f"Redis {process.name} runtime RDB filename must be {process.rdb_filename}")
-            elif save:
+            elif live_save.split():
                 raise RuntimeValidationError(f"Redis {process.name} runtime must have RDB snapshots disabled")
-            if process.eviction_policy is not None and _get(live, "maxmemory-policy") != process.eviction_policy:
+            if process.eviction_policy is not None and _get(live, "maxmemory-policy",
+                                                            process.name) != process.eviction_policy:
                 raise RuntimeValidationError(
                     f"Redis {process.name} runtime eviction policy must be {process.eviction_policy}")
     finally:

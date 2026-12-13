@@ -113,7 +113,11 @@
           "rdb_filename": "redis_cache.rdb",
           "rdb_dir": "config/pids",
           "eviction_policy": "allkeys-lru",
-          "maxmemory": "sites/common_site_config.json cache_maxmemory, otherwise 5% of host RAM with a 50 MB floor"
+          "maxmemory": {
+            "informational": true,
+            "source": "sites/common_site_config.json cache_maxmemory, otherwise 5% of host RAM with a 50 MB floor (bench.config.redis.get_max_redis_memory)",
+            "note": "informational only: bench derives this value from host memory at bench init, so it differs per host and is not a stable deployment invariant. The enforced cache property is the allkeys-lru eviction policy"
+          }
         },
         "queue": {
           "bench_config": "config/redis_queue.conf",
@@ -123,7 +127,15 @@
           "separate_process": true,
           "aof_enabled": false,
           "rdb_enabled": true,
-          "rdb_policy": "Redis default snapshot policy: bench writes no save directive, so redis-server applies 3600 1 300 100 60 10000",
+          "rdb_save": [
+            3600,
+            1,
+            300,
+            100,
+            60,
+            10000
+          ],
+          "rdb_save_source": "Redis 8.6 default snapshot points: bench writes no save directive into config/redis_queue.conf, so redis-server applies these. The validator requires this exact schedule on the running queue",
           "rdb_filename": "redis_queue.rdb",
           "rdb_dir": "config/pids"
         },

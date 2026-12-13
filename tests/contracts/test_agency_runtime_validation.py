@@ -86,11 +86,15 @@ class FakeRedis:
             info = f"# Server\r\nredis_version:{self.overrides.get('__version__', '8.6.10')}\r\n".encode()
             self.buffer = b"$" + str(len(info)).encode() + b"\r\n" + info + b"\r\n"
         elif args[:2] == ["CONFIG", "GET"]:
+            if self.overrides.get("__deny__"):
+                self.buffer = b"-NOPERM this user has no permissions to run the 'config' command\r\n"
+                return
             key = args[2]
-            config = ({13000: {"appendonly": "no", "save": "", "maxmemory-policy": "allkeys-lru"},
-                       11000: {"appendonly": "no", "save": "3600 1 300 100 60 10000",
-                               "dir": self.overrides.get("__dir__", "/srv/bench/config/pids"),
-                               "dbfilename": "redis_queue.rdb"}}[self.port])
+            config = ({"appendonly": "no", "save": "", "maxmemory-policy": "allkeys-lru",
+                       "bind": "127.0.0.1", "port": "13000"} if self.port != 11000 else
+                      {"appendonly": "no", "save": "3600 1 300 100 60 10000",
+                       "dir": self.overrides.get("__dir__", "/srv/bench/config/pids"),
+                       "dbfilename": "redis_queue.rdb", "bind": "127.0.0.1", "port": "11000"})
             value = self.overrides.get(key, config.get(key, ""))
             pair = [key.encode(), value.encode()]
             self.buffer = b"*2\r\n" + b"".join(
@@ -276,3 +280,58 @@ def test_rediss_enforces_tls_1_2_or_newer(monkeypatch: pytest.MonkeyPatch) -> No
     assert result is connection
     assert context.minimum_version == runtime.ssl.TLSVersion.TLSv1_2
 
+
+def test_live_bind_on_an_unexpected_interface_is_rejected(tmp_path: Path) -> None:
+    # A reachable endpoint is not proof that the process is bound where the contract says.
+    with pytest.raises(runtime.RuntimeValidationError, match="cache runtime bind is 10.0.0.5"):
+        check_redis(bench_fixture(tmp_path), changes={13000: {"bind": "10.0.0.5"}})
+    with pytest.raises(runtime.RuntimeValidationError, match="queue runtime bind is 192.168.1.5"):
+        check_redis(bench_fixture(tmp_path / "q"), changes={11000: {"bind": "192.168.1.5"}})
+
+
+@pytest.mark.parametrize("wildcard", ["* -::*", "*", "-::*", "", "0.0.0.0", "127.0.0.1 10.0.0.5"])
+def test_live_wildcard_or_unset_bind_is_rejected(tmp_path: Path, wildcard: str) -> None:
+    with pytest.raises(runtime.RuntimeValidationError, match="Redis cache runtime bind"):
+        check_redis(bench_fixture(tmp_path), changes={13000: {"bind": wildcard}})
+
+
+def test_live_port_differing_from_the_endpoint_is_rejected(tmp_path: Path) -> None:
+    with pytest.raises(runtime.RuntimeValidationError, match="runtime port is 13001"):
+        check_redis(bench_fixture(tmp_path), changes={13000: {"port": "13001"}})
+
+
+def test_introspection_denied_fails_closed(tmp_path: Path) -> None:
+    with pytest.raises(runtime.RuntimeValidationError, match="introspection was refused for CONFIG GET bind"):
+        check_redis(bench_fixture(tmp_path), changes={13000: {"__deny__": "1"}})
+
+
+def test_a_healthy_ping_does_not_hide_a_contract_violation(tmp_path: Path) -> None:
+    # PING succeeds on every instance here; the cache is still persisting to disk, which the contract forbids.
+    with pytest.raises(runtime.RuntimeValidationError, match="RDB snapshots disabled"):
+        check_redis(bench_fixture(tmp_path), changes={13000: {"save": "3600 1"}})
+
+
+def test_the_declared_queue_save_schedule_is_enforced_exactly(tmp_path: Path) -> None:
+    with pytest.raises(runtime.RuntimeValidationError, match="does not match the environment lock"):
+        check_redis(bench_fixture(tmp_path), changes={11000: {"save": "900 1 300 10"}})
+
+
+@pytest.mark.parametrize("schedule", ["3600", "3600 1 300", "abc", "0 1"])
+def test_malformed_queue_save_schedule_is_rejected(tmp_path: Path, schedule: str) -> None:
+    with pytest.raises(runtime.RuntimeValidationError, match="no valid RDB snapshot policy"):
+        check_redis(bench_fixture(tmp_path), changes={11000: {"save": schedule}})
+
+
+def test_a_queue_config_schedule_must_match_the_lock(tmp_path: Path) -> None:
+    bench = bench_fixture(tmp_path)
+    file = bench / "config" / "redis_queue.conf"
+    file.write_text(file.read_text() + "save 900 1\n")
+    with pytest.raises(runtime.RuntimeValidationError, match="RDB schedule that does not match"):
+        check_redis(bench)
+
+
+def test_maxmemory_is_informational_and_not_enforced(tmp_path: Path) -> None:
+    # bench derives maxmemory from host memory, so the lock declares it informational; a live value that
+    # differs from the prose must not fail validation, and that is exactly what this asserts.
+    check_redis(bench_fixture(tmp_path), changes={13000: {"maxmemory": "4096mb"}})
+    check_redis(bench_fixture(tmp_path / "zero"), changes={13000: {"maxmemory": "0"}})

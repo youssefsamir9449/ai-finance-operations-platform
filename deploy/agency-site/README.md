@@ -108,6 +108,28 @@ eviction. The queue config retains Redis' RDB snapshot policy, disables AOF, and
 `PING` to cache, queue, and the effective Socket.IO endpoint. Credential-bearing URLs are
 never printed.
 
+The checks split in two. The generated files (`config/redis_cache.conf`,
+`config/redis_queue.conf`), the effective endpoints and the Procfile are configuration checks. The
+running processes are checked by introspection: `INFO SERVER` for the version, `CONFIG GET bind`
+and `CONFIG GET port` for what each instance actually listens on, and `CONFIG GET` for AOF, the
+RDB save schedule, the RDB directory and file name, and the eviction policy. A successful `PING`
+is never taken as proof of anything else: a process bound to a wildcard, to `0.0.0.0` or to an
+extra interface fails, and so does one whose live port differs from the configured endpoint.
+Whatever answers on the endpoint has to report the contracted values, so a foreign listener on the
+port fails the same checks. If `CONFIG GET` is refused, the run fails closed with the command and
+the process named, because an unverifiable runtime is not a passing one; grant the validating user
+`CONFIG GET` instead of skipping the check.
+
+The queue's RDB schedule is exact: `3600 1 300 100 60 10000`, recorded in the lock and compared
+pair by pair against the running queue. Bench writes no `save` directive into
+`config/redis_queue.conf`, so a stock redis-server 8.6.10 applies those defaults, and a host that
+changes them fails validation instead of silently keeping a different persistence window.
+
+Cache `maxmemory` is informational, not enforced. Bench derives it at `bench init` from
+`cache_maxmemory`, or 5% of host RAM with a 50 MB floor, so the value differs per host and cannot
+be a stable contract. The lock marks it `informational`, and the enforced cache property is the
+`allkeys-lru` eviction policy.
+
 Bench's Procfile defines cache and queue processes. In development, `bench start` manages the
 Procfile processes; production deployments use the systemd units bench generates
 (`<bench>-redis.target` wanting `<bench>-redis-cache.service` and `<bench>-redis-queue.service`,

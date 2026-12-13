@@ -18,6 +18,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+from typing import Callable
 
 import pytest
 
@@ -313,7 +314,9 @@ def test_cache_persistence_and_eviction_match_the_bench_cache_template() -> None
     assert cache["rdb_enabled"] is False
     assert cache["rdb_filename"] == "redis_cache.rdb"
     assert cache["eviction_policy"] == "allkeys-lru"
-    assert "cache_maxmemory" in str(cache["maxmemory"])
+    maxmemory = section(cache, "maxmemory")
+    assert maxmemory["informational"] is True, "the lock must not claim a host-derived value is enforced"
+    assert "cache_maxmemory" in str(maxmemory["source"])
 
 
 def test_queue_keeps_rdb_persistence_in_the_bench_pid_directory() -> None:
@@ -325,7 +328,8 @@ def test_queue_keeps_rdb_persistence_in_the_bench_pid_directory() -> None:
     assert queue["rdb_enabled"] is True
     assert queue["rdb_filename"] == "redis_queue.rdb"
     assert queue["rdb_dir"] == "config/pids"
-    assert "default snapshot policy" in str(queue["rdb_policy"])
+    assert queue["rdb_save"] == [3600, 1, 300, 100, 60, 10000]
+    assert "default snapshot points" in str(queue["rdb_save_source"])
 
 
 def test_the_lock_redis_contract_is_the_one_the_validator_enforces() -> None:
@@ -373,6 +377,107 @@ def test_the_validator_rejects_the_old_compose_redis_schema(tmp_path: Path) -> N
         runtime.load_redis_contract(legacy)
 
 
+def redis_section(lock: dict[str, object]) -> dict[str, object]:
+    return section(section(section(lock, "services"), "cache"), "processes")
+
+
+def deployment_section(lock: dict[str, object]) -> dict[str, object]:
+    return section(section(section(lock, "services"), "cache"), "deployment")
+
+
+def compose_model(lock: dict[str, object]) -> None:
+    deployment_section(lock)["model"] = "Docker Compose service layout"
+
+
+def compose_manager(lock: dict[str, object]) -> None:
+    deployment_section(lock)["managed_by"] = "docker-compose"
+
+
+def wrong_process_count(lock: dict[str, object]) -> None:
+    deployment_section(lock)["redis_processes"] = 3
+
+
+def socketio_third_process(lock: dict[str, object]) -> None:
+    section(redis_section(lock), "socketio")["redis_processes"] = 1
+
+
+def socketio_on_queue(lock: dict[str, object]) -> None:
+    section(redis_section(lock), "socketio")["shares"] = "queue"
+
+
+def endpoint_collision(lock: dict[str, object]) -> None:
+    section(redis_section(lock), "queue")["endpoint_setting"] = "redis_cache"
+
+
+def unknown_endpoint_setting(lock: dict[str, object]) -> None:
+    section(redis_section(lock), "cache")["endpoint_setting"] = "redis_broker"
+
+
+def missing_version(lock: dict[str, object]) -> None:
+    del section(section(lock, "services"), "cache")["version"]
+
+
+def missing_schedule(lock: dict[str, object]) -> None:
+    del section(redis_section(lock), "queue")["rdb_save"]
+
+
+def cache_persisting(lock: dict[str, object]) -> None:
+    section(redis_section(lock), "cache")["rdb_enabled"] = True
+
+
+def queue_using_aof(lock: dict[str, object]) -> None:
+    section(redis_section(lock), "queue")["aof_enabled"] = True
+
+
+def schedule_without_rdb(lock: dict[str, object]) -> None:
+    section(redis_section(lock), "cache")["rdb_save"] = [3600, 1]
+
+
+def external_bind(lock: dict[str, object]) -> None:
+    section(redis_section(lock), "queue")["bind"] = "0.0.0.0"
+
+
+def maxmemory_claimed_enforced(lock: dict[str, object]) -> None:
+    section(section(redis_section(lock), "cache"), "maxmemory")["informational"] = False
+
+
+def config_outside_the_bench(lock: dict[str, object]) -> None:
+    section(redis_section(lock), "cache")["bench_config"] = "/etc/redis/redis.conf"
+
+
+def shared_config(lock: dict[str, object]) -> None:
+    section(redis_section(lock), "queue")["bench_config"] = "config/redis_cache.conf"
+
+
+@pytest.mark.parametrize(("mutate", "match"), [
+    (compose_model, "deployment.model must be"),
+    (compose_manager, "managed_by must be bench"),
+    (wrong_process_count, "redis_processes must be 2"),
+    (socketio_third_process, "must not run a third Redis process"),
+    (socketio_on_queue, "must share the cache endpoint"),
+    (endpoint_collision, "unknown Frappe endpoint setting"),
+    (unknown_endpoint_setting, "unknown Frappe endpoint setting"),
+    (missing_version, "version must be a non-empty string"),
+    (missing_schedule, "rdb_save must be a non-empty list"),
+    (cache_persisting, "cache Redis process must disable RDB"),
+    (queue_using_aof, "must not enable AOF"),
+    (schedule_without_rdb, "declares a save schedule"),
+    (external_bind, "must be a loopback address"),
+    (maxmemory_claimed_enforced, "informational field"),
+    (config_outside_the_bench, "must be a config/<name>.conf path"),
+    (shared_config, "must use different Bench configs"),
+])
+def test_the_parser_rejects_unsupported_or_contradictory_topologies(
+    tmp_path: Path, mutate: Callable[[dict[str, object]], None], match: str
+) -> None:
+    lock = load_environment_lock()
+    mutate(lock)
+    path = tmp_path / "tampered.lock.json"
+    path.write_text(json.dumps(lock), encoding="utf-8")
+    with pytest.raises(runtime.RuntimeValidationError, match=match):
+        runtime.load_redis_contract(path)
+
+
 def test_the_validator_fails_closed_on_a_lock_it_cannot_read(tmp_path: Path) -> None:
     with pytest.raises(runtime.RuntimeValidationError, match="missing or unreadable"):
         runtime.load_redis_contract(tmp_path / "absent.lock.json")
@@ -384,7 +489,7 @@ def test_the_validator_fails_closed_on_a_lock_it_cannot_read(tmp_path: Path) -> 
     section(section(section(lock, "services"), "cache"), "processes").pop("queue")
     tampered = tmp_path / "tampered.lock.json"
     tampered.write_text(json.dumps(lock), encoding="utf-8")
-    with pytest.raises(runtime.RuntimeValidationError, match="exactly two Redis processes"):
+    with pytest.raises(runtime.RuntimeValidationError, match="must declare exactly cache, queue and socketio"):
         runtime.load_redis_contract(tampered)
 
 
