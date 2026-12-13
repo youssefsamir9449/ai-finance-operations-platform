@@ -319,3 +319,27 @@ def test_agency_real_site_validator_checks_crm_runtime_and_http_route() -> None:
         "@@innodb_snapshot_isolation",
     ):
         assert required in validator, f"real-Site validator must check {required!r}"
+
+
+def test_provisioning_enforces_platform_and_live_redis_before_site_creation() -> None:
+    script = (AGENCY / "provision.sh").read_text(encoding="utf-8")
+    assert 'RUNTIME_VALIDATOR="$SCRIPT_DIR/runtime_validation.py"' in script
+    platform = 'python3.14 "$RUNTIME_VALIDATOR" platform'
+    init = 'bench init --python python3.14'
+    redis = '"$RUNTIME_VALIDATOR" redis --bench-path "$BENCH_PATH"'
+    site_create = 'bench new-site "$AGENCY_SITE"'
+    assert platform in script
+    assert script.index(platform) < script.index(init)
+    assert redis in script
+    assert script.index(redis) < script.index(site_create)
+    assert 'print(env["services"]["redis"]["version"])' in script
+    assert 'env["services"]["cache"]["version"]' not in script
+
+
+def test_new_site_crm_settings_remain_pending_without_explicit_opt_in() -> None:
+    script = (AGENCY / "provision.sh").read_text(encoding="utf-8")
+    new_site = script.split("# ERPNext's setup wizard must create the real Agency Company", 1)[1]
+    opt_in = 'if [[ "${AGENCY_APPLY_CRM_SETTINGS:-0}" == "1" ]]; then'
+    assert opt_in in new_site
+    assert new_site.index(opt_in) < new_site.index("configure_crm_settings")
+    assert "CRM integration settings remain pending" in new_site

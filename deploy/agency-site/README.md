@@ -109,10 +109,13 @@ Bench's Procfile defines cache and queue processes. In development, `bench start
 Procfile processes; production deployments use Bench-generated Supervisor or systemd service
 configuration. `bench init` writes Redis configs and the Procfile but does not start Redis.
 Provisioning and validation only inspect and health-check Redis. They never start, stop, restart,
-or rewrite its configuration. Before resuming an interrupted provisioning attempt on an existing Bench, start both configured
-Redis processes through the chosen service manager, review the Bench, then explicitly set
-`AGENCY_RESUME_BENCH=1`. An unavailable endpoint is a hard failure, not an invitation to fall
-back to an assumed port.
+or rewrite its configuration. A first run initializes the Bench and verifies the generated Redis
+configuration, then stops with a clear instruction when the Redis processes are not yet running.
+Start both configured processes through the chosen service manager, review the Bench, then rerun
+with `AGENCY_RESUME_BENCH=1` so provisioning can health-check the live endpoints before creating
+the Site. The same explicit resume guard applies to any interrupted provisioning attempt on an
+existing Bench. An unavailable endpoint is a hard failure, not an invitation to fall back to an
+assumed port.
 
 Provide secrets through the environment or the deployment secret manager. Do not put them in
 `.env`, shell history, command output, or committed files. The Bench CLI receives the database
@@ -142,9 +145,10 @@ the explicit `AGENCY_APPLY_CRM_SETTINGS=1` settings update is requested.
 ### ERPNext Company and CRM settings
 
 A new ERPNext Site does not have a Company until its setup wizard is completed. The script does not
-invent a Company name or create business master data. The first pass therefore leaves the Site and
-apps installed but exits with status 3 when no Company has been configured. Start the Bench, complete
-ERPNext's setup wizard, and then apply the approved CRM integration settings:
+invent a Company name or create business master data. The first pass provisions the Bench, Site and
+apps successfully while leaving CRM integration settings pending; it does not return an error merely
+because ERPNext's setup wizard has not created a Company yet. Start the Bench, complete ERPNext's
+setup wizard, and then apply the approved CRM integration settings:
 
 ```bash
 export AGENCY_ERPNext_COMPANY='the-exact-existing-company-name'

@@ -8,6 +8,7 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO_ROOT="$(cd -- "$SCRIPT_DIR/../.." && pwd -P)"
 APP_LOCK="$SCRIPT_DIR/apps.lock.json"
 ENV_LOCK="$SCRIPT_DIR/environment.lock.json"
+RUNTIME_VALIDATOR="$SCRIPT_DIR/runtime_validation.py"
 
 : "${AGENCY_BENCH_PATH:?Set AGENCY_BENCH_PATH to an absolute path outside this repository}"
 : "${AGENCY_SITE:?Set AGENCY_SITE to the new Agency Site hostname}"
@@ -20,8 +21,8 @@ if [[ ! "$AGENCY_SITE" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*[A-Za-z0-9]$ ]]; then
   printf 'AGENCY_SITE must be a valid hostname without a scheme or path.\n' >&2
   exit 2
 fi
-if [[ ! -f "$APP_LOCK" || ! -f "$ENV_LOCK" ]]; then
-  printf 'Agency lock files are missing.\n' >&2
+if [[ ! -f "$APP_LOCK" || ! -f "$ENV_LOCK" || ! -f "$RUNTIME_VALIDATOR" ]]; then
+  printf 'Agency lock files or runtime validator are missing.\n' >&2
   exit 2
 fi
 
@@ -35,6 +36,9 @@ require_command() {
 for command_name in python3.14 bench git node yarn mariadb redis-server; do
   require_command "$command_name"
 done
+
+# Reject unsupported hosts before any Bench creation or host mutation.
+python3.14 "$RUNTIME_VALIDATOR" platform
 
 # Read every app ref and SHA from the committed lock; do not duplicate pins in this script.
 mapfile -t LOCK_VALUES < <(python3.14 - "$APP_LOCK" "$ENV_LOCK" <<'PY'
@@ -54,7 +58,7 @@ print(by_name["crm"]["sha"])
 print(env["bench_runtime"]["python"]["version"])
 print(env["bench_runtime"]["bench_cli"]["version"])
 print(env["services"]["database"]["version"])
-print(env["cache"]["version"] if "cache" in env else env["services"]["cache"]["version"])
+print(env["services"]["redis"]["version"])
 print(env["node"]["version"])
 print(env["javascript_package_manager"]["version"])
 PY
@@ -87,11 +91,6 @@ if ! mariadb --version | grep -Fq "$MARIADB_VERSION"; then
   printf 'MariaDB client must report version %s.\n' "$MARIADB_VERSION" >&2
   exit 2
 fi
-if ! redis-server --version | grep -Fq "v=$REDIS_VERSION"; then
-  printf 'Redis server must report version %s.\n' "$REDIS_VERSION" >&2
-  exit 2
-fi
-
 : "${FRAPPE_DB_ROOT_PASSWORD:?Set FRAPPE_DB_ROOT_PASSWORD to validate the MariaDB server and create the Site}"
 DB_HOST="${FRAPPE_DB_HOST:-127.0.0.1}"
 DB_USER="${FRAPPE_DB_ROOT_USERNAME:-root}"
@@ -152,6 +151,21 @@ fi
 verify_app frappe "$FRAPPE_SHA"
 verify_app erpnext "$ERPNEXT_SHA"
 verify_app crm "$CRM_SHA"
+
+# Bench init writes Redis configuration but does not start the Redis processes.
+REDIS_SITE_ARGS=()
+if [[ -f "$BENCH_PATH/sites/$AGENCY_SITE/site_config.json" ]]; then
+  REDIS_SITE_ARGS+=(--site "$AGENCY_SITE")
+fi
+if ! python3.14 "$RUNTIME_VALIDATOR" redis --bench-path "$BENCH_PATH" \
+  --expected-version "$REDIS_VERSION" "${REDIS_SITE_ARGS[@]}"; then
+  if [[ "$CREATED_BENCH" -eq 1 ]]; then
+    printf 'The new Bench is initialized, but its Redis processes are not healthy yet. Start the configured redis_cache and redis_queue services, then rerun with AGENCY_RESUME_BENCH=1.\n' >&2
+  else
+    printf 'Agency provisioning stopped because the existing Bench Redis runtime did not pass validation. No Site changes were made.\n' >&2
+  fi
+  exit 3
+fi
 
 configure_crm_settings() {
   if [[ "${AGENCY_APPLY_CRM_SETTINGS:-0}" != "1" ]]; then
@@ -231,7 +245,12 @@ bench --site "$AGENCY_SITE" install-app crm
 bench --site "$AGENCY_SITE" migrate
 
 # ERPNext's setup wizard must create the real Agency Company before CRM integration is enabled.
-# The script never invents or creates a Company.
-configure_crm_settings
+# The script never invents or creates a Company. CRM settings remain pending until explicit opt-in.
+if [[ "${AGENCY_APPLY_CRM_SETTINGS:-0}" == "1" ]]; then
+  configure_crm_settings
+  printf 'CRM integration settings applied to the new Agency Site by explicit request.\n'
+else
+  printf 'Agency Site and apps were provisioned. CRM integration settings remain pending until ERPNext setup creates the Company and AGENCY_APPLY_CRM_SETTINGS=1 is explicitly set.\n'
+fi
 
 printf 'Agency Bench and Site provisioning commands completed. Run validate.sh against this Site before accepting it.\n'
