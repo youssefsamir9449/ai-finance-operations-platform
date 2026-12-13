@@ -335,14 +335,31 @@ class CustomerLifecycle:
     def _require_same_legal_customer(
         self, customer: str, origin: CrmDeal, identity: _LegalIdentity
     ) -> None:
-        """The Deal must belong to the same legal party as the Customer being adopted."""
+        """The Deal must belong to the same legal party as the Customer being adopted.
+
+        For a Company this is one comparison: the originating Deal's Organization is the legal
+        party, and a Deal without one - or of another Organization - is not this customer's
+        origin. For an Individual the checks come in the order that decides the identity: a Deal
+        that names an Organization has a Company legal identity no matter which Contact its rows
+        name, so it is refused before any Contact is read; only a Deal with no Organization may
+        prove an Individual, and it does so with exactly one primary Contact row naming the
+        expected Contact. A failed check repairs nothing: the caller refuses, and no
+        reciprocal reference is written.
+        """
         if identity.kind == "company":
             if origin.organization != identity.organization:
+                held = origin.organization or "no Organization"
                 raise CustomerLinkConflict(
                     f"customer {customer} records Deal {origin.name!r} of CRM Organization "
-                    f"{origin.organization!r}, not {identity.organization!r}"
+                    f"{held!r}, not {identity.organization!r}"
                 )
             return
+        if origin.organization:
+            raise CustomerLinkConflict(
+                f"customer {customer} records Deal {origin.name!r} of CRM Organization "
+                f"{origin.organization!r} as its origin; an Individual Customer's origin cannot "
+                "belong to an Organization, whatever Contact its rows name"
+            )
         primaries = [row for row in origin.contacts if row.is_primary and row.contact]
         if len(primaries) != 1 or primaries[0].contact != identity.contact:
             raise CustomerLinkConflict(

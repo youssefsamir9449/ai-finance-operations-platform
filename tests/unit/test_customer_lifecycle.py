@@ -1055,6 +1055,169 @@ def test_an_individual_customer_of_another_contact_is_refused(tmp_path):
     assert len(customer_rows(fake)) == 1
 
 
+# -- 13b: an Individual's originating Deal cannot belong to an Organization ----
+ORGANIZATION_BACKED_DEAL = "CRM-DEAL-ORG-BACKED"
+BARE_DEAL = "CRM-DEAL-BARE"
+ANOTHER_ORG_DEAL = "CRM-DEAL-ANOTHER-ORG"
+
+
+def test_an_individual_origin_deal_without_an_organization_and_with_the_matching_contact_is_accepted(
+    tmp_path,
+):
+    """Individual origin, no Organization, one primary Contact that matches: adopted."""
+    fake = individual_site()
+    fake.rows[CRM_DEAL].append(
+        {
+            "name": OTHER_PERSON_DEAL,
+            "organization": "",
+            "status": "New",
+            "contacts": [{"contact": CONTACT, "full_name": "Nadia Person", "is_primary": 1}],
+        }
+    )
+    fake.rows[CUSTOMER].append(
+        {
+            "name": "CUST-IND",
+            "customer_name": "Nadia Person",
+            "customer_type": "Individual",
+            "crm_deal": OTHER_PERSON_DEAL,
+            CUSTOMER_CONTACT_FIELD: CONTACT,
+        }
+    )
+    registry = registry_with_customer(tmp_path)
+
+    returned = provision_individual(fake, registry)
+
+    assert returned.agency.erpnext_customer == "CUST-IND"
+    # The verified originating Deal stays the origin; the provisioned Deal links to the same Customer.
+    assert returned.agency.crm_deal == OTHER_PERSON_DEAL
+    assert person_deal_row(fake, OTHER_PERSON_DEAL)[ERP_NEXT_CUSTOMER_FIELD] == "CUST-IND"
+    assert person_deal_row(fake, PERSON_DEAL)[ERP_NEXT_CUSTOMER_FIELD] == "CUST-IND"
+    assert len(customer_rows(fake)) == 1
+
+
+def test_an_individual_origin_deal_that_belongs_to_an_organization_is_refused(tmp_path):
+    """A matching primary Contact does not turn an Organization Deal into an individual origin."""
+    fake = individual_site()
+    deal_row(fake, PERSON_DEAL)[ERP_NEXT_CUSTOMER_FIELD] = "CUST-IND"
+    fake.rows[CRM_DEAL].append(
+        {
+            "name": ORGANIZATION_BACKED_DEAL,
+            "organization": ORGANIZATION,
+            "status": "New",
+            "contacts": [{"contact": CONTACT, "full_name": "Nadia Person", "is_primary": 1}],
+        }
+    )
+    fake.rows[CUSTOMER].append(
+        {
+            "name": "CUST-IND",
+            "customer_name": "Nadia Person",
+            "customer_type": "Individual",
+            "crm_deal": ORGANIZATION_BACKED_DEAL,
+            CUSTOMER_CONTACT_FIELD: CONTACT,
+        }
+    )
+    registry = registry_with_customer(tmp_path)
+
+    with pytest.raises(CustomerLinkConflict) as refused:
+        provision_individual(fake, registry)
+
+    assert "Organization" in str(refused.value) and ORGANIZATION in str(refused.value)
+    # The refusal produced no write to the Site or the registry.
+    assert customer_writes(fake) == []
+    assert person_deal_row(fake, ORGANIZATION_BACKED_DEAL).get(ERP_NEXT_CUSTOMER_FIELD) in (
+        None,
+        "",
+    )
+    assert person_deal_row(fake, PERSON_DEAL)[ERP_NEXT_CUSTOMER_FIELD] == "CUST-IND"
+    recorded = registry.get(CUSTOMER_ID).agency
+    assert recorded.erpnext_customer == ""
+    assert recorded.crm_deal == ""
+    assert customer_rows(fake)[0]["crm_deal"] == ORGANIZATION_BACKED_DEAL
+
+
+def test_an_organization_deal_with_a_different_primary_contact_is_also_refused(tmp_path):
+    """The Organization refusal does not depend on which Contact the Deal's rows name."""
+    fake = individual_site()
+    deal_row(fake, PERSON_DEAL)[ERP_NEXT_CUSTOMER_FIELD] = "CUST-IND"
+    fake.rows[CRM_DEAL].append(
+        {
+            "name": ORGANIZATION_BACKED_DEAL,
+            "organization": ORGANIZATION,
+            "status": "New",
+            "contacts": [{"contact": OTHER_CONTACT, "full_name": "Someone At Acme", "is_primary": 1}],
+        }
+    )
+    fake.rows[CUSTOMER].append(
+        {
+            "name": "CUST-IND",
+            "customer_name": "Nadia Person",
+            "customer_type": "Individual",
+            "crm_deal": ORGANIZATION_BACKED_DEAL,
+            CUSTOMER_CONTACT_FIELD: CONTACT,
+        }
+    )
+
+    with pytest.raises(CustomerLinkConflict) as refused:
+        provision_individual(fake, registry_with_customer(tmp_path))
+
+    assert ORGANIZATION in str(refused.value)
+    assert customer_writes(fake) == []
+
+
+def test_a_company_origin_deal_without_an_organization_is_refused(tmp_path):
+    """A Company Customer's origin must be an Organization Deal; a Deal without one is not it."""
+    fake = site()
+    fake.rows[CRM_DEAL].append({"name": BARE_DEAL, "organization": "", "status": "New"})
+    fake.rows[CUSTOMER].append(
+        {
+            "name": "CUST-COMP",
+            "customer_name": CUSTOMER_NAME,
+            "customer_type": "Company",
+            "crm_deal": BARE_DEAL,
+            CUSTOMER_ORGANIZATION_FIELD: ORGANIZATION,
+        }
+    )
+    registry = registry_with_customer(tmp_path)
+
+    with pytest.raises(CustomerLinkConflict) as refused:
+        provision(fake, registry)
+
+    assert "no Organization" in str(refused.value)
+    assert customer_writes(fake) == []
+    assert deal_row(fake, BARE_DEAL).get(ERP_NEXT_CUSTOMER_FIELD) in (None, "")
+    assert customer_rows(fake)[0]["crm_deal"] == BARE_DEAL
+    recorded = registry.get(CUSTOMER_ID).agency
+    assert recorded.erpnext_customer == ""
+    assert recorded.crm_deal == ""
+
+
+def test_a_company_origin_deal_of_another_organization_is_refused(tmp_path):
+    fake = site()
+    fake.rows[CRM_DEAL].append(
+        {"name": ANOTHER_ORG_DEAL, "organization": OTHER_ORGANIZATION, "status": "New"}
+    )
+    fake.rows[CUSTOMER].append(
+        {
+            "name": "CUST-COMP",
+            "customer_name": CUSTOMER_NAME,
+            "customer_type": "Company",
+            "crm_deal": ANOTHER_ORG_DEAL,
+            CUSTOMER_ORGANIZATION_FIELD: ORGANIZATION,
+        }
+    )
+    registry = registry_with_customer(tmp_path)
+
+    with pytest.raises(CustomerLinkConflict) as refused:
+        provision(fake, registry)
+
+    assert OTHER_ORGANIZATION in str(refused.value)
+    assert customer_writes(fake) == []
+    assert deal_row(fake, ANOTHER_ORG_DEAL).get(ERP_NEXT_CUSTOMER_FIELD) in (None, "")
+    recorded = registry.get(CUSTOMER_ID).agency
+    assert recorded.erpnext_customer == ""
+    assert recorded.crm_deal == ""
+
+
 def test_the_registry_refuses_an_individual_deal_for_a_recorded_company(tmp_path):
     fake = individual_site()
     registry = registry_with_customer(tmp_path)
