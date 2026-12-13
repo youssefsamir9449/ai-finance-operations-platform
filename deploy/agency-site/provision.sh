@@ -207,6 +207,10 @@ if [[ -e "$BENCH_PATH/sites/$AGENCY_SITE" ]]; then
   printf 'A partial Site directory exists without site_config.json. Refusing to overwrite or repair it automatically.\n' >&2
   exit 2
 fi
+if [[ "$CREATED_BENCH" -ne 1 && "${AGENCY_RESUME_BENCH:-0}" != "1" ]]; then
+  printf 'Refusing to modify an existing Bench. Set AGENCY_RESUME_BENCH=1 only after reviewing its state and starting its configured Redis services.\n' >&2
+  exit 2
+fi
 : "${FRAPPE_ADMIN_PASSWORD:?Set FRAPPE_ADMIN_PASSWORD for first-time Site creation}"
 
 # Dependencies are resolved only after all three immutable app commits have been verified.

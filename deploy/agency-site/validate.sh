@@ -7,6 +7,7 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO_ROOT="$(cd -- "$SCRIPT_DIR/../.." && pwd -P)"
 APP_LOCK="$SCRIPT_DIR/apps.lock.json"
 ENV_LOCK="$SCRIPT_DIR/environment.lock.json"
+RUNTIME_VALIDATOR="$SCRIPT_DIR/runtime_validation.py"
 
 : "${AGENCY_BENCH_PATH:?Set AGENCY_BENCH_PATH to the provisioned Bench path}"
 : "${AGENCY_SITE:?Set AGENCY_SITE to the provisioned Agency Site hostname}"
@@ -25,12 +26,20 @@ for required_path in apps/frappe/.git apps/erpnext/.git apps/crm/.git sites conf
   fi
 done
 
+if [[ ! -f "$RUNTIME_VALIDATOR" ]]; then
+  printf 'Agency runtime validator is missing.\n' >&2
+  exit 2
+fi
+
 for command_name in python3.14 bench git curl node yarn mariadb redis-server; do
   command -v "$command_name" >/dev/null 2>&1 || {
     printf 'Required validation command is missing: %s\n' "$command_name" >&2
     exit 2
   }
 done
+
+# Reject unsupported hosts before accepting any Agency validation result.
+python3.14 "$RUNTIME_VALIDATOR" platform
 
 mapfile -t LOCK_VALUES < <(python3.14 - "$APP_LOCK" "$ENV_LOCK" <<'PY'
 import json
@@ -48,7 +57,7 @@ print(env["bench_runtime"]["bench_cli"]["version"])
 print(env["node"]["version"])
 print(env["javascript_package_manager"]["version"])
 print(env["services"]["database"]["version"])
-print(env["services"]["cache"]["version"])
+print(env["services"]["redis"]["version"])
 PY
 )
 if [[ "${#LOCK_VALUES[@]}" -ne 9 ]]; then
@@ -81,10 +90,8 @@ if ! mariadb --version | grep -Fq "$EXPECTED_MARIADB"; then
   printf 'MariaDB client version mismatch: expected %s.\n' "$EXPECTED_MARIADB" >&2
   exit 1
 fi
-if ! redis-server --version | grep -Fq "v=$EXPECTED_REDIS"; then
-  printf 'Redis server version mismatch: expected %s.\n' "$EXPECTED_REDIS" >&2
-  exit 1
-fi
+python3.14 "$RUNTIME_VALIDATOR" redis --bench-path "$AGENCY_BENCH_PATH" \
+  --expected-version "$EXPECTED_REDIS" --site "$AGENCY_SITE"
 
 verify_app() {
   local app="$1" expected="$2"

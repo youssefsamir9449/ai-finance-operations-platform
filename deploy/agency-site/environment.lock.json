@@ -2,7 +2,7 @@
   "schema_version": 1,
   "scope": "agency-site-only",
   "applies_to": "the one Agency Bench and Agency Site; never a customer Site",
-  "checked_at": "2026-12-12",
+  "checked_at": "2026-12-13",
   "reproducibility": "partially_locked",
   "companion": "apps.lock.json pins the three applications; this file pins the environment they are installed into. Neither file is complete on its own.",
   "bench_runtime": {
@@ -151,10 +151,8 @@
     "verification": "npm registry dist-tags (latest 1.22.22, published 2024-03-09) and the yarn.lock headers at the three pinned commits"
   },
   "operating_system": {
-    "distribution": "Debian 13 (trixie), slim",
+    "distribution": "Debian 13 (trixie)",
     "architecture": "linux/amd64",
-    "base_image": "docker.io/library/debian:trixie-slim",
-    "base_image_digest": null,
     "external_packages": [
       "mariadb-client",
       "git",
@@ -174,8 +172,11 @@
       "chromium-headless-shell (installed by the upstream image)"
     ],
     "source": "frappe_docker images/bench/Dockerfile (DEBIAN_BASE=trixie, WKHTMLTOPDF_VERSION=0.12.6.1-3)",
-    "verified_at": "2026-12-12",
-    "verification": "frappe_docker images/bench/Dockerfile at the date checked. This is upstream's own container recipe, not a pin this repository controls."
+    "verified_at": "2026-12-13",
+    "verification": "frappe_docker images/bench/Dockerfile at the date checked. This is upstream's own container recipe, not a pin this repository controls.",
+    "deployment_model": "standalone Linux host; not a container image requirement",
+    "upstream_image_reference": "docker.io/library/debian:trixie-slim",
+    "external_packages_note": "Names referenced by the upstream Bench image recipe; this lock does not install them or pin their Debian package versions on the host."
   },
   "unresolved": [
     {
@@ -197,21 +198,15 @@
       "effect": "any installation that follows upstream's recipe instead of this lock can get a different yarn."
     },
     {
-      "id": "base-image-digest",
-      "what": "the Debian base image is named by tag (debian:trixie-slim) with no digest recorded here.",
-      "why": "the upstream recipe does not pin a digest, and recording one would pin a point-in-time image that upstream's own builds do not use.",
-      "effect": "two builds of the container base can differ in system packages even with identical app and service pins."
-    },
-    {
       "id": "system-package-versions",
-      "what": "the Debian packages listed under operating_system are named without versions, apart from wkhtmltopdf.",
-      "why": "their versions come from the distribution's repositories at build time.",
-      "effect": "system library versions are not reproducible from this lock; only their names are."
+      "what": "The Debian system packages referenced by the upstream Bench host/image recipe are named without exact package versions.",
+      "why": "Their versions are resolved from Debian 13 repositories at host setup time; this project does not manage host package installation.",
+      "effect": "Different host setup dates can result in different system-library and utility versions even when application and service locks are unchanged."
     }
   ],
   "notes": [
     "Every entry records what was verified and when. A version that could not be verified from an upstream source is not recorded as a pin.",
-    "The container digests above are the multi-architecture index digests published by Docker Hub, with the two architectures we would deploy named separately.",
+    "The MariaDB digest above is the multi-architecture index digest published by Docker Hub, with selected platform digests recorded separately. Redis is a standalone Bench-managed host runtime and has no Docker image digest in this lock.",
     "A real disposable Bench/Site installation remains a separate acceptance requirement. This lock does not prove one has been provisioned."
   ]
 }

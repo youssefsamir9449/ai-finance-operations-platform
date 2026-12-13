@@ -210,7 +210,6 @@ def test_every_remaining_floating_dependency_is_declared_with_its_effect() -> No
         "python-app-dependencies",
         "uv-version",
         "yarn-version-upstream",
-        "base-image-digest",
         "system-package-versions",
     } <= identifiers
 
@@ -218,7 +217,14 @@ def test_every_remaining_floating_dependency_is_declared_with_its_effect() -> No
     assert resolution["lock"] is None
     assert "python-app-dependencies" in identifiers
     operating_system = section(environment, "operating_system")
-    assert operating_system["base_image_digest"] is None
+    assert operating_system["deployment_model"].startswith("standalone Linux host")
+    assert operating_system["id"] == "debian"
+    assert operating_system["version_id"] == "13"
+    assert operating_system["version_codename"] == "trixie"
+    assert operating_system["architecture"] == "linux/amd64"
+    assert operating_system["dpkg_architecture"] == "amd64"
+    assert operating_system["uname_machine"] == "x86_64"
+    assert operating_system["enforced"] is True
 
 
 def test_the_readme_documents_the_environment_lock_and_how_to_verify_it() -> None:
@@ -237,9 +243,12 @@ def test_the_readme_documents_the_environment_lock_and_how_to_verify_it() -> Non
         assert expected in readme, f"the README must show how to verify {expected!r}"
     assert "What is not locked" in readme
     assert "fully reproducible" in readme, "the README must warn against claiming full reproducibility"
-    for gap in ("ship no lockfile", "uv~=0.13.5", "Yarn without a version", "Debian base image"):
+    for gap in ("ship no lockfile", "uv~=0.13.5", "Yarn without a version", "Debian system packages"):
         assert gap in readme, f"the README must name the floating dependency: {gap!r}"
     assert "one Python line" in readme
+    assert "Standalone Bench Redis topology" in readme
+    assert "AGENCY_RESUME_BENCH=1" in readme
+    assert "Debian system packages" in readme
 
 
 def test_agency_provisioning_is_lock_driven_and_keeps_customer_sites_separate() -> None:
@@ -253,6 +262,7 @@ def test_agency_provisioning_is_lock_driven_and_keeps_customer_sites_separate() 
     for required in (
         "apps.lock.json",
         "environment.lock.json",
+        "AGENCY_RESUME_BENCH",
         "git -C apps/frappe checkout --detach",
         "git -C apps/erpnext checkout --detach",
         "git -C apps/crm checkout --detach",

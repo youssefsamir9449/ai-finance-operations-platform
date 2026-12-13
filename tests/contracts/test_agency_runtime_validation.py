@@ -1,0 +1,256 @@
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "deploy" / "agency-site"))
+import runtime_validation as runtime  # noqa: E402
+
+OS_OK = "ID=debian\nVERSION_ID=13\nVERSION_CODENAME=trixie\n"
+
+
+def arch_runner(arch: str = "amd64", machine: str = "x86_64"):
+    def run(command: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
+        output = {"uname -s": "Linux", "dpkg --print-architecture": arch,
+                  "uname -m": machine}[" ".join(command)]
+        return subprocess.CompletedProcess(command, 0, output, "")
+    return run
+
+
+def test_debian_13_amd64_is_supported(tmp_path: Path) -> None:
+    file = tmp_path / "os-release"
+    file.write_text(OS_OK)
+    runtime.check_host_platform(file, arch_runner())
+
+
+@pytest.mark.parametrize("metadata,arch,machine,reason", [
+    (OS_OK.replace("VERSION_ID=13", "VERSION_ID=12").replace("trixie", "bookworm"),
+     "amd64", "x86_64", "VERSION_ID"),
+    (OS_OK.replace("ID=debian", "ID=ubuntu").replace("trixie", "noble"),
+     "amd64", "x86_64", "ID must be debian"),
+    (OS_OK, "arm64", "aarch64", "dpkg architecture"),
+    (OS_OK, "amd64", "aarch64", "machine architecture"),
+    (OS_OK.replace("VERSION_CODENAME=trixie", "VERSION_CODENAME=bookworm"),
+     "amd64", "x86_64", "codename"),
+])
+def test_rejects_wrong_os_or_architecture(tmp_path: Path, metadata: str,
+                                           arch: str, machine: str, reason: str) -> None:
+    file = tmp_path / "os-release"
+    file.write_text(metadata)
+    with pytest.raises(runtime.RuntimeValidationError, match=reason):
+        runtime.check_host_platform(file, arch_runner(arch, machine))
+
+
+def test_missing_and_malformed_os_metadata_fail_closed(tmp_path: Path) -> None:
+    with pytest.raises(runtime.RuntimeValidationError, match="missing or unreadable"):
+        runtime.check_host_platform(tmp_path / "missing", arch_runner())
+    file = tmp_path / "os-release"
+    file.write_text('ID="debian\nVERSION_ID=13\n')
+    with pytest.raises(runtime.RuntimeValidationError, match="Malformed"):
+        runtime.check_host_platform(file, arch_runner())
+    file.write_text("ID=debian\nVERSION_ID=13\n")
+    with pytest.raises(runtime.RuntimeValidationError, match="codename"):
+        runtime.check_host_platform(file, arch_runner())
+
+
+@pytest.mark.parametrize("missing", ["uname", "dpkg"])
+def test_missing_platform_tools_are_rejected(tmp_path: Path, missing: str) -> None:
+    file = tmp_path / "os-release"
+    file.write_text(OS_OK)
+    def run(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if command[0] == missing:
+            raise FileNotFoundError
+        return arch_runner()(command, **kwargs)
+    with pytest.raises(runtime.RuntimeValidationError, match=f"tool is missing: {missing}"):
+        runtime.check_host_platform(file, run)
+
+
+class FakeRedis:
+    def __init__(self, port: int, overrides: dict[str, str] | None = None):
+        self.port, self.overrides, self.buffer = port, overrides or {}, b""
+    def sendall(self, data: bytes) -> None:
+        fields = data.split(b"\r\n")
+        count = int(fields[0][1:])
+        args = [fields[i * 2 + 2].decode() for i in range(count)]
+        if args[0] == "PING":
+            self.buffer = b"+PONG\r\n"
+        elif args[0] == "AUTH":
+            self.buffer = b"+OK\r\n"
+        elif args[:2] == ["INFO", "SERVER"]:
+            info = f"# Server\r\nredis_version:{self.overrides.get('__version__', '8.6.10')}\r\n".encode()
+            self.buffer = b"$" + str(len(info)).encode() + b"\r\n" + info + b"\r\n"
+        elif args[:2] == ["CONFIG", "GET"]:
+            key = args[2]
+            config = ({13000: {"appendonly": "no", "save": "", "maxmemory-policy": "allkeys-lru"},
+                       11000: {"appendonly": "no", "save": "3600 1 300 100 60 10000",
+                               "dir": self.overrides.get("__dir__", "/srv/bench/config/pids"),
+                               "dbfilename": "redis_queue.rdb"}}[self.port])
+            value = self.overrides.get(key, config.get(key, ""))
+            pair = [key.encode(), value.encode()]
+            self.buffer = b"*2\r\n" + b"".join(
+                b"$" + str(len(x)).encode() + b"\r\n" + x + b"\r\n" for x in pair)
+        else:
+            self.buffer = b"-ERR unsupported\r\n"
+    def recv(self, length: int) -> bytes:
+        value, self.buffer = self.buffer[:length], self.buffer[length:]
+        return value
+    def close(self) -> None:
+        pass
+
+
+def bench_fixture(tmp_path: Path, values: dict[str, str] | None = None) -> Path:
+    bench = tmp_path / "bench"
+    pids = bench / "config" / "pids"
+    pids.mkdir(parents=True)
+    (bench / "sites").mkdir()
+    (bench / "config" / "redis_cache.conf").write_text(
+        f'dbfilename redis_cache.rdb\ndir {pids.resolve()}\nbind 127.0.0.1\nport 13000\n'
+        'maxmemory-policy allkeys-lru\nappendonly no\nsave ""\n')
+    (bench / "config" / "redis_queue.conf").write_text(
+        f'dbfilename redis_queue.rdb\ndir {pids.resolve()}\nbind 127.0.0.1\nport 11000\n')
+    (bench / "Procfile").write_text(
+        "redis_cache: redis-server config/redis_cache.conf\n"
+        "redis_queue: redis-server config/redis_queue.conf\nsocketio: bench socketio\n")
+    config = values or {"redis_cache": "redis://127.0.0.1:13000",
+                        "redis_queue": "redis://127.0.0.1:11000",
+                        "redis_socketio": "redis://127.0.0.1:13000"}
+    (bench / "sites" / "common_site_config.json").write_text(json.dumps(config))
+    return bench
+
+
+def check_redis(bench: Path, *, version: str = "8.6.10",
+                unreachable: set[int] | None = None,
+                changes: dict[int, dict[str, str]] | None = None,
+                environ: dict[str, str] | None = None,
+                site: str | None = None) -> None:
+    def command(command: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(command, 0, f"Redis server v={version} sha=abc", "")
+    def connect(address: tuple[str, int], timeout: float) -> FakeRedis:
+        host, port = address
+        assert host == "127.0.0.1" and timeout == 3
+        if port in (unreachable or set()):
+            raise ConnectionRefusedError
+        override = dict((changes or {}).get(port, {}))
+        if port == 11000 and "__dir__" not in override:
+            override["__dir__"] = str((bench / "config" / "pids").resolve())
+        return FakeRedis(port, override)
+    runtime.validate_redis(bench, "8.6.10", environ=environ or {},
+                           command_runner=command, connector=connect, site=site)
+
+
+def test_all_bench_redis_endpoints_are_healthy(tmp_path: Path) -> None:
+    check_redis(bench_fixture(tmp_path))
+
+
+def test_running_process_not_reachable_is_rejected(tmp_path: Path) -> None:
+    with pytest.raises(runtime.RuntimeValidationError, match="127.0.0.1:11000 is unreachable"):
+        check_redis(bench_fixture(tmp_path), unreachable={11000})
+
+
+@pytest.mark.parametrize("missing", ["redis_cache", "redis_queue", "redis_socketio"])
+def test_missing_endpoints_fail_closed(tmp_path: Path, missing: str) -> None:
+    values = {"redis_cache": "redis://127.0.0.1:13000",
+              "redis_queue": "redis://127.0.0.1:11000",
+              "redis_socketio": "redis://127.0.0.1:13000"}
+    del values[missing]
+    with pytest.raises(runtime.RuntimeValidationError, match=missing):
+        check_redis(bench_fixture(tmp_path, values))
+
+
+def test_socketio_and_queue_endpoint_assignment_is_enforced(tmp_path: Path) -> None:
+    wrong_socket = {"redis_cache": "redis://127.0.0.1:13000",
+                    "redis_queue": "redis://127.0.0.1:11000",
+                    "redis_socketio": "redis://127.0.0.1:12000"}
+    with pytest.raises(runtime.RuntimeValidationError, match="redis_socketio must use"):
+        check_redis(bench_fixture(tmp_path, wrong_socket))
+    wrong_queue = {"redis_cache": "redis://127.0.0.1:13000",
+                   "redis_queue": "redis://127.0.0.1:13000",
+                   "redis_socketio": "redis://127.0.0.1:13000"}
+    with pytest.raises(runtime.RuntimeValidationError, match="redis_queue must be a separate"):
+        check_redis(bench_fixture(tmp_path, wrong_queue))
+
+
+@pytest.mark.parametrize("bad", ["redis://redis-queue:6379", "bad-url"])
+def test_malformed_or_nonlocal_endpoint_is_rejected(tmp_path: Path, bad: str) -> None:
+    values = {"redis_cache": "redis://127.0.0.1:13000", "redis_queue": bad,
+              "redis_socketio": "redis://127.0.0.1:13000"}
+    with pytest.raises(runtime.RuntimeValidationError):
+        check_redis(bench_fixture(tmp_path, values))
+
+
+def test_wrong_redis_binary_and_server_versions_fail(tmp_path: Path) -> None:
+    with pytest.raises(runtime.RuntimeValidationError, match="version mismatch"):
+        check_redis(bench_fixture(tmp_path), version="8.6.9")
+    bench = bench_fixture(tmp_path / "other")
+    def connect(address: tuple[str, int], timeout: float) -> FakeRedis:
+        return FakeRedis(address[1], {"__version__": "8.6.9"} if address[1] == 11000 else {
+            "__dir__": str((bench / "config" / "pids").resolve() if address[1] == 11000 else "")
+        })
+    with pytest.raises(runtime.RuntimeValidationError, match="queue runtime version mismatch"):
+        runtime.validate_redis(bench, "8.6.10",
+            command_runner=lambda command, **_: subprocess.CompletedProcess(
+                command, 0, "Redis server v=8.6.10", ""),
+            connector=connect)
+
+
+@pytest.mark.parametrize("change,reason", [
+    ({"save": ""}, "no valid RDB snapshot policy"),
+    ({"appendonly": "yes"}, "AOF disabled"),
+    ({"dir": "/tmp/other"}, "RDB directory does not match"),
+    ({"dbfilename": "dump.rdb"}, "RDB filename must be"),
+])
+def test_queue_persistence_is_checked_against_live_configuration(
+    tmp_path: Path, change: dict[str, str], reason: str
+) -> None:
+    with pytest.raises(runtime.RuntimeValidationError, match=reason):
+        check_redis(bench_fixture(tmp_path), changes={11000: change})
+
+
+def test_queue_configuration_must_not_disable_rdb(tmp_path: Path) -> None:
+    bench = bench_fixture(tmp_path)
+    file = bench / "config" / "redis_queue.conf"
+    file.write_text(file.read_text() + 'save ""\n')
+    with pytest.raises(runtime.RuntimeValidationError, match="disables RDB snapshots"):
+        check_redis(bench)
+
+
+def test_procfile_and_generated_ports_are_checked(tmp_path: Path) -> None:
+    bench = bench_fixture(tmp_path)
+    (bench / "Procfile").write_text("socketio: bench socketio\n")
+    with pytest.raises(runtime.RuntimeValidationError, match="redis_cache process"):
+        check_redis(bench)
+
+
+def test_site_and_environment_endpoint_overrides_are_validated(tmp_path: Path) -> None:
+    bench = bench_fixture(tmp_path)
+    site = bench / "sites" / "agency.example"
+    site.mkdir()
+    (site / "site_config.json").write_text(json.dumps({"redis_queue": "redis://127.0.0.1:13000"}))
+    with pytest.raises(runtime.RuntimeValidationError, match="redis_queue must be a separate"):
+        check_redis(bench, site="agency.example")
+    with pytest.raises(runtime.RuntimeValidationError, match="redis_socketio must use"):
+        check_redis(bench, environ={"FRAPPE_REDIS_CACHE": "redis://127.0.0.1:12000"})
+
+
+def test_credential_values_never_appear_in_diagnostics(tmp_path: Path) -> None:
+    values = {"redis_cache": "redis://cache-user:cache-secret@127.0.0.1:13000",
+              "redis_queue": "redis://queue-user:queue-secret@127.0.0.1:11000",
+              "redis_socketio": "redis://cache-user:cache-secret@127.0.0.1:13000"}
+    with pytest.raises(runtime.RuntimeValidationError) as error:
+        check_redis(bench_fixture(tmp_path, values), unreachable={13000})
+    for secret in ("cache-user", "cache-secret", "queue-user", "queue-secret"):
+        assert secret not in str(error.value)
+
+
+def test_configured_port_must_match_bench_redis_conf(tmp_path: Path) -> None:
+    values = {"redis_cache": "redis://127.0.0.1:13300",
+              "redis_queue": "redis://127.0.0.1:11000",
+              "redis_socketio": "redis://127.0.0.1:13300"}
+    with pytest.raises(runtime.RuntimeValidationError, match="cache port"):
+        check_redis(bench_fixture(tmp_path, values))
