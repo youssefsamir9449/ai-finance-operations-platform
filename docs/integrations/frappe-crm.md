@@ -221,7 +221,13 @@ been exercised.
 - The user's roles decide what the adapter can reach. The platform asks for the DocTypes it needs and
   nothing else; a role that cannot read a DocType makes the deployment report that capability as
   missing instead of failing on the first request.
-- The credential is stored in OpenBao at `secret/data/platform/agency-frappe`, never in
+- The credential lives in OpenBao, at the KV path named by `FINPLAT_AGENCY_FRAPPE__SECRET_PATH`
+  (conventionally `platform/agency-frappe`, a record holding the `api_key` and `api_secret`
+  fields), and is resolved at connection-construction time through the platform's own OpenBao
+  connection - the worker's customer/agency separation check, the readiness probe and
+  `agency_connection_check.py` all resolve through the same code path. A complete direct
+  `FINPLAT_AGENCY_FRAPPE__API_KEY`/`API_SECRET` environment pair is supported, but naming both a
+  secret path and a direct pair is refused: one authoritative source. The values never appear in
   configuration files, logs or prompts.
 
 ## Endpoints used

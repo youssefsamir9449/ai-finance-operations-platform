@@ -174,3 +174,33 @@ def test_the_endpoint_takes_no_arguments_and_mutates_nothing(facts):
         ("Customer", ("read", "write")),
         ("CRM Deal", ("read",)),
     )
+
+
+def test_the_extension_answers_exactly_what_the_platform_requires_and_provisioning_establishes(facts):
+    """The three permission lists must never drift.
+
+    The Site-side facts the extension answers, the platform's connection verification
+    requirement, and the provisioning stage's grants describe one contract from three sides:
+    the extension answers exactly what the platform's verification requires, and provisioning
+    establishes that set plus the read-only facts the verification itself reads (the Company,
+    the native CRM gate and the ERPNext CRM Settings).
+    """
+    import re
+
+    from finance_platform.integrations.erpnext import agency_connection
+
+    _site, module = facts
+    extension = {
+        (doctype, ptype)
+        for doctype, ptypes in module.PERMISSION_FACTS
+        for ptype in ptypes
+    }
+    platform = set(agency_connection.REQUIRED_PERMISSIONS)
+    assert platform == extension
+
+    script = (REPO / "deploy" / "agency-site" / "provision.sh").read_text(encoding="utf-8")
+    block = script.split("REQUIRED_PERMISSIONS = (", 1)[1].split(")\n", 1)[0]
+    provisioned = {tuple(match) for match in re.findall(r'\("([^"]+)", "([^"]+)"\)', block)}
+    assert platform <= provisioned
+    # And the read-only facts the verification reads beyond the origin-claim permissions.
+    assert {("Company", "read"), ("ERPNext CRM Settings", "read"), ("CRM Settings", "read")} <= provisioned

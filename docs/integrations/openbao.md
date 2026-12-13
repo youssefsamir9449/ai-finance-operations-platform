@@ -23,11 +23,18 @@ repository content, logs or agent prompts.
 secret/data/customers/{customer_id}/erpnext        {api_key, api_secret, site_url}
 secret/data/customers/{customer_id}/euron          {api_key, project_id}
 secret/data/customers/{customer_id}/banking/{ref}  {connector credentials}
-secret/data/platform/agency-frappe                 {base_url, api_key, api_secret}
+secret/data/platform/agency-frappe                 {api_key, api_secret}
 secret/data/platform/storage                       {access_key, secret_key, bucket}
 ```
 
 One path per customer per system. A leaked credential is rotated for one customer only.
+
+The agency Frappe Site's own credential lives at the path named by
+`FINPLAT_AGENCY_FRAPPE__SECRET_PATH` (conventionally `platform/agency-frappe`) and is resolved
+through the platform's own OpenBao connection at connection-construction time - the worker's
+customer/agency separation check, the readiness probe and `agency_connection_check.py` all read
+it through the same resolver. The Site's `base_url` and Company are platform configuration, not
+secret material, so they are not part of the record.
 
 ## Contract implemented
 
