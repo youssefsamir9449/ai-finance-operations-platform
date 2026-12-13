@@ -206,7 +206,9 @@ def _connect(endpoint: Endpoint, connector: Callable[..., Any]) -> Any:
     try:
         sock = connector((endpoint.host, endpoint.port), timeout=3)
         if endpoint.scheme == "rediss":
-            sock = ssl.create_default_context().wrap_socket(sock, server_hostname=endpoint.host)
+            context = ssl.create_default_context()
+            context.minimum_version = ssl.TLSVersion.TLSv1_2
+            sock = context.wrap_socket(sock, server_hostname=endpoint.host)
         if endpoint.username is not None:
             _command(sock, "AUTH", endpoint.username, endpoint.password or "")
         elif endpoint.password is not None:
