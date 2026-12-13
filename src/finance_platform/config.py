@@ -386,7 +386,12 @@ class Settings(BaseSettings):
             # may leave the worker's Agency-key separation check disabled. Direct credentials are
             # opt-in by a separate deployment policy; a secret path also requires OpenBao itself.
             source_error = self.agency_frappe.credential_source_error(deployed=True)
-            if source_error or self.agency_frappe.state() is not IntegrationState.CONFIGURED:
+            identity_missing = not (self.agency_frappe.integration_user or "").strip()
+            if (
+                source_error
+                or identity_missing
+                or self.agency_frappe.state() is not IntegrationState.CONFIGURED
+            ):
                 states["agency_frappe"] = IntegrationState.INVALID
             elif (
                 (self.agency_frappe.secret_path or "").strip()
