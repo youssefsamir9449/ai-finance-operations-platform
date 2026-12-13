@@ -364,12 +364,458 @@ if refused:
 PY
 }
 
-# The Site-side integration-account allowlist the 0.5.0 claim endpoint authorizes against. The
-# account itself is an operator-created record with its own credentials and permissions; this
-# step never creates a user, it only registers an existing one and verifies the write took.
+# Stage 2+3 of activation: ERPNext's initial setup completed and the Agency Company verified.
+#
+# The supported ERPNext 16 setup path, traced from the pinned sources, is the framework's own Setup
+# Wizard completion - `frappe.desk.page.setup_wizard.setup_wizard.setup_complete`, the same
+# function the browser wizard submits to. ERPNext registers its wizard stages (the Company, the
+# fiscal year, the fixtures) through its `setup_wizard_stages` hook, and the completion marker the
+# framework itself trusts is `frappe.is_setup_complete()`, read from the Installed Application
+# records. Nothing here writes an ERPNext table directly: the wizard's own stage functions create
+# the Company and the fiscal year through the document lifecycle.
+#
+# Every business value comes from explicit operator input through the environment - company name,
+# abbreviation, country, currency, chart of accounts, fiscal year start and end, timezone and
+# language. None is invented, defaulted or guessed. The stage is a no-op-with-verification on a
+# Site whose setup is already complete and whose Company matches; it refuses (rather than
+# "repairing") a Site whose setup is incomplete while a Company already exists, because running
+# the wizard there could create a second Company, and it refuses a completed Site whose Company
+# disagrees with the explicit configuration, because an existing Company's accounting settings are
+# never overwritten by activation.
+complete_agency_setup() {
+  if [[ -z "${AGENCY_ERPNext_COMPANY:-}" ]]; then
+    printf 'STAGE 2 ERPNext initial setup is pending: the Site is created with its apps, but the ERPNext setup wizard has not been completed. Set AGENCY_ERPNext_COMPANY and the approved Company configuration (AGENCY_COMPANY_ABBR, AGENCY_COMPANY_COUNTRY, AGENCY_COMPANY_CURRENCY, AGENCY_CHART_OF_ACCOUNTS, AGENCY_FY_START_DATE, AGENCY_FY_END_DATE, AGENCY_TIMEZONE, AGENCY_LANGUAGE), or complete the wizard by hand and rerun with AGENCY_ERPNext_COMPANY alone to verify it.\n' >&2
+    return 3
+  fi
+  export AGENCY_ERPNext_COMPANY AGENCY_COMPANY_ABBR AGENCY_COMPANY_COUNTRY \
+    AGENCY_COMPANY_CURRENCY AGENCY_CHART_OF_ACCOUNTS AGENCY_FY_START_DATE \
+    AGENCY_FY_END_DATE AGENCY_TIMEZONE AGENCY_LANGUAGE
+  bench --site "$AGENCY_SITE" console <<'PY'
+import os
+import re
+
+import frappe
+
+company = os.environ["AGENCY_ERPNext_COMPANY"].strip()
+if not company:
+    raise RuntimeError("the Agency Company name is required")
+
+def _optional(name):
+    value = os.environ.get(name, "").strip()
+    return value or None
+
+abbr = _optional("AGENCY_COMPANY_ABBR")
+country = _optional("AGENCY_COMPANY_COUNTRY")
+currency = _optional("AGENCY_COMPANY_CURRENCY")
+chart = _optional("AGENCY_CHART_OF_ACCOUNTS")
+fy_start = _optional("AGENCY_FY_START_DATE")
+fy_end = _optional("AGENCY_FY_END_DATE")
+timezone = _optional("AGENCY_TIMEZONE")
+language = _optional("AGENCY_LANGUAGE")
+
+for label, value in (("fy_start_date", fy_start), ("fy_end_date", fy_end)):
+    if value is not None and not re.match(r"^\d{4}-\d{2}-\d{2}$", value):
+        raise RuntimeError(f"{label} must be an explicit YYYY-MM-DD date, not {value!r}")
+
+setup_complete = bool(frappe.is_setup_complete())
+companies = [str(row.get("name")) for row in frappe.get_all("Company", fields=["name"])]
+if companies and len(companies) > 1:
+    raise RuntimeError(
+        f"this Site already holds more than one Company ({companies}); an activation never "
+        "chooses between them. Reconcile the Site by hand before rerunning."
+    )
+
+def _verify_company(expect_setup_complete):
+    if company not in companies:
+        raise RuntimeError(
+            f"the configured Agency Company {company!r} does not exist on this Site"
+            + (f" (found {companies})" if companies else "")
+        )
+    row = frappe.db.get_value(
+        "Company", company, ("abbr", "default_currency", "country"), as_dict=True
+    ) or {}
+    mismatched = []
+    if abbr and str(row.get("abbr") or "") != abbr:
+        mismatched.append("abbr")
+    if currency and str(row.get("default_currency") or "") != currency:
+        mismatched.append("default_currency")
+    if country and str(row.get("country") or "") != country:
+        mismatched.append("country")
+    if mismatched:
+        raise RuntimeError(
+            f"the existing Agency Company {company!r} disagrees with the explicit "
+            f"configuration on {', '.join(mismatched)}; activation never overwrites an "
+            "existing Company's accounting settings. Reconcile the Company or the "
+            "configuration and rerun."
+        )
+    if fy_start:
+        fiscal_years = frappe.get_all(
+            "Fiscal Year",
+            filters={
+                "year_start_date": ("<=", fy_start),
+                "year_end_date": (">=", fy_start),
+                "is_disabled": 0,
+            },
+            fields=["name"],
+            limit=1,
+        )
+        if not fiscal_years:
+            raise RuntimeError(
+                f"no enabled fiscal year on this Site covers {fy_start}, so ERPNext's setup "
+                "cannot be complete for the configured Company"
+            )
+    else:
+        fiscal_years = frappe.get_all(
+            "Fiscal Year", filters={"is_disabled": 0}, fields=["name"], limit=1
+        )
+        if not fiscal_years:
+            raise RuntimeError("the Site has no enabled fiscal year, so ERPNext's setup cannot be complete")
+    if expect_setup_complete and not frappe.is_setup_complete():
+        raise RuntimeError("the Site reports its setup as incomplete after the wizard ran")
+
+if setup_complete:
+    _verify_company(True)
+    print(
+        f"PASS ERPNext initial setup is complete and the Agency Company {company!r} is verified"
+    )
+elif companies:
+    raise RuntimeError(
+        f"ERPNext's setup wizard is incomplete while the Company {companies[0]!r} already "
+        "exists. Activation refuses to run the wizard now because its company stage does not "
+        "check for an existing Company and could create a second one. Complete the wizard by "
+        "hand through the desk, or reconcile the Site, then rerun to verify the Company."
+    )
+else:
+    required = {
+        "AGENCY_COMPANY_ABBR": abbr,
+        "AGENCY_COMPANY_COUNTRY": country,
+        "AGENCY_COMPANY_CURRENCY": currency,
+        "AGENCY_CHART_OF_ACCOUNTS": chart,
+        "AGENCY_FY_START_DATE": fy_start,
+        "AGENCY_FY_END_DATE": fy_end,
+        "AGENCY_TIMEZONE": timezone,
+        "AGENCY_LANGUAGE": language,
+    }
+    missing = sorted(name for name, value in required.items() if value is None)
+    if missing:
+        raise RuntimeError(
+            "completing ERPNext's setup wizard requires explicit operator input for every "
+            f"business value; missing: {', '.join(missing)}. No default is invented."
+        )
+    complete_wizard = frappe.get_attr(
+        "frappe.desk.page.setup_wizard.setup_wizard.setup_complete"
+    )
+    result = complete_wizard(
+        {
+            "language": language,
+            "country": country,
+            "timezone": timezone,
+            "currency": currency,
+            "company_name": company,
+            "company_abbr": abbr,
+            "chart_of_accounts": chart,
+            "fy_start_date": fy_start,
+            "fy_end_date": fy_end,
+        }
+    )
+    frappe.db.commit()
+    if not isinstance(result, dict) or result.get("status") != "ok":
+        raise RuntimeError(
+            f"ERPNext's setup wizard did not report success: {result!r}"
+        )
+    companies = [str(row.get("name")) for row in frappe.get_all("Company", fields=["name"])]
+    _verify_company(True)
+    print(
+        f"PASS ERPNext's setup wizard completed through the framework's own completion API and "
+        f"the Agency Company {company!r} is verified"
+    )
+PY
+}
+
+# Stage 6 of activation: the dedicated integration account, created once with narrow permissions.
+#
+# The account is an enabled Frappe Desk/System User the platform authenticates as. It is never
+# Administrator, Guest or a human administrator, never a deployment principal, and never an
+# upstream broad role: it holds one dedicated custom role whose DocType permissions are exactly
+# the ones the Agency workflow needs. The permissions are added through the framework's own
+# `frappe.permissions.add_permission`, which writes a Custom DocPerm for that role alone and never
+# alters any upstream standard role.
+#
+# An existing account is never silently taken over: adoption requires the explicit
+# AGENCY_ADOPT_INTEGRATION_USER=1, only ever adds the integration role, preserves every unrelated
+# role the account already holds, and reports conflicts (a privileged role, a protected or a
+# deployment identity) instead of overwriting them.
+configure_integration_user() {
+  if [[ -z "${AGENCY_INTEGRATION_USER:-}" ]]; then
+    printf 'STAGE 6 the dedicated integration account is pending: set AGENCY_INTEGRATION_USER (its email) and AGENCY_INTEGRATION_USER_FIRST_NAME, then rerun.\n' >&2
+    return 3
+  fi
+  export AGENCY_INTEGRATION_USER AGENCY_INTEGRATION_USER_FIRST_NAME AGENCY_ADOPT_INTEGRATION_USER
+  bench --site "$AGENCY_SITE" console <<'PY'
+import os
+
+import frappe
+
+user = os.environ["AGENCY_INTEGRATION_USER"].strip()
+first_name = (os.environ.get("AGENCY_INTEGRATION_USER_FIRST_NAME") or "").strip()
+adopt_requested = os.environ.get("AGENCY_ADOPT_INTEGRATION_USER", "0") == "1"
+ROLE = "Agency Platform Integration"
+
+PROTECTED = {"Administrator", "Guest", "frappe"}
+if user in PROTECTED:
+    raise RuntimeError(
+        f"{user} is a protected system identity and must never be the integration account"
+    )
+deployment_principals = frappe.conf.get("finance_platform_staging_deployment_users") or ()
+if user in deployment_principals:
+    raise RuntimeError(
+        f"{user} is a configured deployment principal on this Site; deployment authority and "
+        "integration accounts must stay disjoint"
+    )
+
+# Exactly the permissions the Agency workflow needs, and nothing else. Customer write is what the
+# origin claim checks against the locked document; Customer read is what the platform's adoption
+# reads need; CRM Deal read is what the claim's Deal verification needs. Company, ERPNext CRM
+# Settings and ERPNext's own CRM Settings are read-only, and exist for exactly one reason: the
+# platform's Agency connection verification must confirm the configured Company exists, the
+# persisted CRM integration settings, and the closed native Customer-creation gate. No other
+# DocType is granted, and no broad role is assigned.
+REQUIRED_PERMISSIONS = (
+    ("Customer", "read"),
+    ("Customer", "write"),
+    ("CRM Deal", "read"),
+    ("Company", "read"),
+    ("ERPNext CRM Settings", "read"),
+    ("CRM Settings", "read"),
+)
+
+if not frappe.db.exists("Role", ROLE):
+    frappe.get_doc(
+        {
+            "doctype": "Role",
+            "role_name": ROLE,
+            "desk_access": 1,
+            "role_description": (
+                "The finance platform's dedicated Agency integration account: Customer write, "
+                "CRM Deal read, and the read-only facts the platform's connection verification "
+                "checks"
+            ),
+        }
+    ).insert()
+    frappe.db.commit()
+
+from frappe.permissions import add_permission
+
+for doctype, permission_type in REQUIRED_PERMISSIONS:
+    add_permission(doctype, ROLE, ptype=permission_type)
+frappe.db.commit()
+frappe.clear_cache()
+
+if not frappe.db.exists("User", user):
+    if not first_name:
+        raise RuntimeError(
+            f"creating the integration account {user} requires its explicit "
+            "AGENCY_INTEGRATION_USER_FIRST_NAME; no account profile value is invented"
+        )
+    frappe.flags.mute_emails = True
+    # The inserted document is assigned, never left as a bare expression: a console would echo
+    # a document repr, and a User repr carries the account's api_key once it holds one.
+    created_account = frappe.get_doc(
+        {
+            "doctype": "User",
+            "email": user,
+            "first_name": first_name,
+            "user_type": "System User",
+            "enabled": 1,
+            "roles": [{"role": ROLE}],
+        }
+    ).insert()
+    frappe.db.commit()
+    state = "created"
+else:
+    account = frappe.get_doc("User", user)
+    if int(account.get("enabled") or 0) != 1 or account.get("user_type") != "System User":
+        raise RuntimeError(
+            f"the existing account {user} is not an enabled System User; it is refused as the "
+            "integration identity rather than modified"
+        )
+    held_roles = {str(row.role) for row in account.get("roles") or []}
+    privileged = sorted(held_roles & {"System Manager"})
+    if privileged:
+        raise RuntimeError(
+            f"the existing account {user} holds {privileged}, which grants unrestricted Site "
+            "access; an account like that must not be adopted as the integration identity. "
+            "Report the conflict and use a dedicated account instead."
+        )
+    if ROLE not in held_roles:
+        if not adopt_requested:
+            raise RuntimeError(
+                f"the account {user} already exists and does not hold {ROLE!r}. Set "
+                "AGENCY_ADOPT_INTEGRATION_USER=1 to adopt it explicitly: adoption only adds the "
+                "integration role, preserves every unrelated role it already holds, and reports "
+                "them. Nothing was changed."
+            )
+        account.append("roles", {"role": ROLE})
+        saved_account = account.save()
+        frappe.db.commit()
+        state = "adopted"
+    else:
+        state = "verified"
+    if adopt_requested and state == "verified":
+        state = "adopted (already held the integration role)"
+
+frappe.clear_cache()
+account = frappe.get_doc("User", user)
+held_roles = sorted(str(row.role) for row in account.get("roles") or [])
+missing = [
+    f"{doctype}.{permission_type}"
+    for doctype, permission_type in REQUIRED_PERMISSIONS
+    if not frappe.has_permission(doctype, permission_type, user=user)
+]
+if missing:
+    raise RuntimeError(
+        f"the integration account {user} is missing required permissions after the writes "
+        f"took: {', '.join(missing)}"
+    )
+if int(account.get("enabled") or 0) != 1 or account.get("user_type") != "System User":
+    raise RuntimeError(f"the integration account {user} is not an enabled System User")
+api_key_present = bool(frappe.db.get_value("User", user, "api_key"))
+print(
+    f"PASS integration account {user} {state}; enabled System User; roles {held_roles}; "
+    f"permissions verified through the framework; api_key present: {api_key_present}"
+)
+PY
+}
+
+# Stage 7 of activation: the integration account's API credentials, generated once and handed off.
+#
+# The pinned Frappe's supported API for this is `frappe.core.doctype.user.user.generate_keys`:
+# it requires a System Manager caller, generates a new API secret every time it is called and
+# keeps an existing API key, so it is invoked only when the account has no key yet, or when the
+# operator explicitly requests rotation. A rerun that finds a key present never rotates it
+# silently. The secret is written to a restricted operator handoff file (mode 0600) whose path is
+# supplied through the environment - never a shell argument - and it is never printed, never
+# echoed by the console, and never stored anywhere else: the key and secret are readable only
+# from the User record and the handoff file.
+configure_integration_credentials() {
+  if [[ -z "${AGENCY_INTEGRATION_USER:-}" ]]; then
+    printf 'STAGE 7 API credentials are pending: the integration account must exist first (set AGENCY_INTEGRATION_USER), and the first generation needs AGENCY_CREDENTIAL_HANDOFF_FILE (an absolute path outside this repository and the Bench, in an existing directory).\n' >&2
+    return 3
+  fi
+  if [[ -n "${AGENCY_CREDENTIAL_HANDOFF_FILE:-}" ]]; then
+    if [[ "$AGENCY_CREDENTIAL_HANDOFF_FILE" != /* ]]; then
+      printf 'AGENCY_CREDENTIAL_HANDOFF_FILE must be an absolute path.\n' >&2
+      exit 2
+    fi
+    if [[ "$AGENCY_CREDENTIAL_HANDOFF_FILE" == "$REPO_ROOT"/* || "$AGENCY_CREDENTIAL_HANDOFF_FILE" == "$BENCH_PATH"/* ]]; then
+      printf 'AGENCY_CREDENTIAL_HANDOFF_FILE must live outside the platform repository and outside the Bench: it holds a credential and neither tree is a secret store.\n' >&2
+      exit 2
+    fi
+    if [[ ! -d "$(dirname "$AGENCY_CREDENTIAL_HANDOFF_FILE")" ]]; then
+      printf 'AGENCY_CREDENTIAL_HANDOFF_FILE names a directory that does not exist: create the directory by hand (the script never creates directories it was only told a file path in).\n' >&2
+      exit 2
+    fi
+  fi
+  export AGENCY_INTEGRATION_USER AGENCY_CREDENTIAL_HANDOFF_FILE AGENCY_ROTATE_INTEGRATION_CREDENTIALS
+  bench --site "$AGENCY_SITE" console <<'PY'
+import json
+import os
+import stat
+
+import frappe
+
+user = os.environ["AGENCY_INTEGRATION_USER"].strip()
+rotate_requested = os.environ.get("AGENCY_ROTATE_INTEGRATION_CREDENTIALS", "0") == "1"
+handoff_path = (os.environ.get("AGENCY_CREDENTIAL_HANDOFF_FILE") or "").strip()
+
+if not frappe.db.exists("User", user):
+    raise RuntimeError(
+        f"the integration account {user} does not exist yet; the credential stage runs after "
+        "the account stage"
+    )
+
+existing_key = frappe.db.get_value("User", user, "api_key")
+
+
+def write_handoff(pair):
+    if not handoff_path:
+        raise RuntimeError(
+            "generating the integration credential requires AGENCY_CREDENTIAL_HANDOFF_FILE: an "
+            "absolute path outside the repository and the Bench, in an existing directory, where "
+            "the pair is delivered to the operator with mode 0600"
+        )
+    descriptor = os.open(
+        handoff_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600
+    )
+    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps({"api_key": pair["api_key"], "api_secret": pair["api_secret"]}))
+    os.chmod(handoff_path, 0o600)
+    information = os.stat(handoff_path)
+    if stat.S_IMODE(information.st_mode) != 0o600:
+        raise RuntimeError(
+            f"the credential handoff file {handoff_path} has mode "
+            f"{oct(stat.S_IMODE(information.st_mode))}; it must be 0600"
+        )
+    print(
+        f"PASS integration credential handoff written to {handoff_path} "
+        f"(mode 0600, owner uid {information.st_uid})"
+    )
+
+
+if existing_key and not rotate_requested:
+    note = "already configured: the account holds an API key, and no rotation was performed"
+    if handoff_path:
+        if os.path.exists(handoff_path):
+            note += (
+                "; the handoff file is still present - store the credential in the platform's "
+                "secret store and remove the file"
+            )
+        else:
+            note += (
+                "; the secret cannot be read back by provisioning, so the credential requires "
+                "rotation only if the handed-off copy was lost (AGENCY_ROTATE_INTEGRATION_CREDENTIALS=1)"
+            )
+    else:
+        note += (
+            "; the secret cannot be read back by provisioning, so it requires rotation only if "
+            "the handed-off copy was lost (AGENCY_ROTATE_INTEGRATION_CREDENTIALS=1)"
+        )
+    print(f"PASS integration credential for {user} is {note}")
+else:
+    # A credential is only ever generated when it can be delivered: calling the pinned
+    # generate_keys without a handoff target would rotate a secret nobody has, so the handoff
+    # path is required before the generation, not after it.
+    if not handoff_path:
+        raise RuntimeError(
+            "generating the integration credential requires AGENCY_CREDENTIAL_HANDOFF_FILE: an "
+            "absolute path outside the repository and the Bench, in an existing directory, where "
+            "the pair is delivered to the operator with mode 0600"
+        )
+    action = "rotated" if existing_key else "generated"
+    generate = frappe.get_attr("frappe.core.doctype.user.user.generate_keys")
+    pair = generate(user)
+    frappe.db.commit()
+    persisted_key = frappe.db.get_value("User", user, "api_key")
+    if not persisted_key or persisted_key != pair["api_key"]:
+        raise RuntimeError(
+            "the Site did not persist the integration account's API key after generation; the "
+            "credential was not delivered"
+        )
+    write_handoff(pair)
+    print(
+        f"PASS integration credential {action} for {user} through the pinned Frappe API; the "
+        "API key is persisted on the account, the secret exists only in the handoff file, and "
+        "neither was printed"
+    )
+PY
+}
+
+# The Site-side integration-account allowlist the claim endpoint authorizes against. The account
+# is provisioned by the activation stage above (or adopted by the operator with the same
+# permission contract); this step registers exactly that one account and verifies the write took.
 configure_integration_allowlist() {
   if [[ -z "${AGENCY_INTEGRATION_USER:-}" ]]; then
-    printf 'The Site-side integration-account allowlist was not configured. Create the dedicated integration account on the Site (with CRM Deal read and Customer write permission), then rerun with AGENCY_INTEGRATION_USER set to its username.\n' >&2
+    printf 'STAGE 8 the Site-side integration-account allowlist is pending: the dedicated integration account must exist first. Run the integration-account stage (set AGENCY_INTEGRATION_USER and AGENCY_INTEGRATION_USER_FIRST_NAME), then rerun to register it.\n' >&2
     return 3
   fi
   export AGENCY_INTEGRATION_USER
@@ -381,9 +827,17 @@ import frappe
 user = os.environ["AGENCY_INTEGRATION_USER"]
 if not frappe.db.exists("User", user):
     raise RuntimeError(
-        f"the integration account {user} does not exist on this Site. Create it with its own "
-        "credentials and grant it CRM Deal read and Customer write permission by hand first; "
-        "provisioning never creates or modifies user accounts."
+        f"the integration account {user} does not exist on this Site. Create it through the "
+        "activation stage (AGENCY_INTEGRATION_USER and AGENCY_INTEGRATION_USER_FIRST_NAME) or "
+        "adopt an existing one with AGENCY_ADOPT_INTEGRATION_USER=1, both of which grant exactly "
+        "the required permissions, then rerun to register it."
+    )
+user_row = frappe.db.get_value("User", user, ("enabled", "user_type"), as_dict=True)
+if not user_row or int(user_row.enabled or 0) != 1 or user_row.user_type != "System User":
+    raise RuntimeError(
+        f"the integration account {user} is not an enabled System User; the allowlist "
+        "registers an enabled Desk account, and activation never changes an existing account's "
+        "state to make it one"
     )
 PY
   bench --site "$AGENCY_SITE" set-config finance_platform_staging_integration_users \
@@ -418,6 +872,63 @@ PY
 }
 
 SITE_CONFIG="$BENCH_PATH/sites/$AGENCY_SITE/site_config.json"
+
+# The one activation stage sequence both paths share: an existing Site and a freshly provisioned
+# one run exactly the same stages in the same order, so a rerun resumes without duplicating a
+# Company, a user, a role or a credential. Stage 1 (Bench and Site provisioned) is established by
+# the path that reaches this runner.
+run_agency_activation_stages() {
+  # Stage 2+3: ERPNext initial setup completed and the Agency Company verified.
+  if [[ -n "${AGENCY_ERPNext_COMPANY:-}" ]]; then
+    complete_agency_setup
+    printf 'STAGE 2 ERPNext initial setup completed. STAGE 3 Agency Company verified.\n'
+  else
+    printf 'STAGE 2+3 ERPNext initial setup and the Agency Company are pending: set AGENCY_ERPNext_COMPANY with the approved Company configuration and rerun.\n' >&2
+  fi
+
+  # Stages 4+5: ERPNext's native Customer-creation gate closed first, then the CRM integration
+  # enabled and verified - in that order, through the one shared implementation.
+  if [[ "${AGENCY_APPLY_CRM_SETTINGS:-0}" == "1" ]]; then
+    configure_crm_settings
+    printf 'STAGE 4 native CRM Customer-creation gate closed and persisted. STAGE 5 ERPNext CRM integration enabled and verified.\n'
+  else
+    printf 'STAGE 4+5 the native CRM gate and the CRM integration settings are pending: set AGENCY_APPLY_CRM_SETTINGS=1 (with AGENCY_ERPNext_COMPANY) after ERPNext setup to apply and verify them.\n' >&2
+    return 3
+  fi
+
+  # Stage 6: the dedicated integration account, created or adopted and permission-checked.
+  if [[ -n "${AGENCY_INTEGRATION_USER:-}" ]]; then
+    configure_integration_user
+    printf 'STAGE 6 dedicated integration account created/adopted and permission-checked.\n'
+  else
+    printf 'STAGE 6 the dedicated integration account is pending: set AGENCY_INTEGRATION_USER and AGENCY_INTEGRATION_USER_FIRST_NAME and rerun.\n' >&2
+  fi
+
+  # Stage 7: the account's API credentials, generated once and handed off through the restricted
+  # file, never rotated silently on a rerun.
+  if [[ -n "${AGENCY_INTEGRATION_USER:-}" ]]; then
+    configure_integration_credentials
+    printf 'STAGE 7 integration API credentials generated or already configured, handed off through the restricted file.\n'
+  else
+    printf 'STAGE 7 integration API credentials are pending: the integration account must exist first.\n' >&2
+  fi
+
+  # Stage 8: the Site-side integration-account allowlist, registered and verified through the
+  # supported set-config path.
+  if [[ -n "${AGENCY_INTEGRATION_USER:-}" ]]; then
+    configure_integration_allowlist
+    printf 'STAGE 8 Site-side integration-account allowlist configured and verified.\n'
+  else
+    printf 'STAGE 8 the Site-side integration-account allowlist is pending: the integration account must exist first.\n' >&2
+  fi
+
+  # Stages 9+10 run where the platform itself is configured, not on the provisioning host: the
+  # operator stores the handed-off credential in the platform's secret store, sets the Agency
+  # connection settings, and runs the authenticated read-only verification command.
+  printf 'STAGE 9 OPERATOR ACTION REQUIRED: configure the Finance Operations Platform Agency connection (FINPLAT_AGENCY_FRAPPE__BASE_URL, FINPLAT_AGENCY_FRAPPE__INTEGRATION_USER, FINPLAT_AGENCY_FRAPPE__COMPANY, and the credential pair through the platform secret store - never in a committed file).\n'
+  printf 'STAGE 10 OPERATOR ACTION REQUIRED: run deploy/agency-site/agency_connection_check.py against the running Site to verify the authenticated, read-only connection.\n'
+}
+
 if [[ -e "$SITE_CONFIG" ]]; then
   printf 'Agency Site already exists. No app installation or migration will be attempted on this path.\n'
   APP_LIST="$(bench --site "$AGENCY_SITE" list-apps)"
@@ -427,19 +938,7 @@ if [[ -e "$SITE_CONFIG" ]]; then
       exit 2
     fi
   done
-  if [[ "${AGENCY_APPLY_CRM_SETTINGS:-0}" == "1" ]]; then
-    configure_crm_settings
-    printf 'CRM settings applied to the existing Agency Site by explicit request.\n'
-  else
-    printf 'Apps are present, but CRM settings are not yet confirmed. Set AGENCY_APPLY_CRM_SETTINGS=1 and AGENCY_ERPNext_COMPANY after completing ERPNext setup.\n' >&2
-    exit 3
-  fi
-  if [[ -n "${AGENCY_INTEGRATION_USER:-}" ]]; then
-    configure_integration_allowlist
-    printf 'Site-side integration-account allowlist applied to the existing Agency Site by explicit request.\n'
-  else
-    printf 'The integration-account allowlist remains pending: create the integration account, then rerun with AGENCY_INTEGRATION_USER set.\n' >&2
-  fi
+  run_agency_activation_stages
   exit 0
 fi
 
@@ -493,6 +992,7 @@ importlib.import_module(f"{app}.customer_origin")
 importlib.import_module(f"{app}.company_update")
 importlib.import_module(f"{app}.agency_reads")
 importlib.import_module(f"{app}.api")
+importlib.import_module(f"{app}.connection_facts")
 if frappe.get_attr(f"{app}.__version__") != expected_version:
     raise RuntimeError(
         f"the installed {app} is {frappe.get_attr(f'{app}.__version__')}, not the locked "
@@ -517,22 +1017,9 @@ print(f"PASS {app} {expected_version} installed with the origin-claim endpoint p
 PY
 
 # ERPNext's setup wizard must create the real Agency Company before CRM integration is enabled.
-# The script never invents or creates a Company. CRM settings remain pending until explicit opt-in.
-if [[ "${AGENCY_APPLY_CRM_SETTINGS:-0}" == "1" ]]; then
-  configure_crm_settings
-  printf 'CRM integration settings applied to the new Agency Site by explicit request.\n'
-else
-  printf 'Agency Site and apps were provisioned. CRM integration settings remain pending until ERPNext setup creates the Company and AGENCY_APPLY_CRM_SETTINGS=1 is explicitly set.\n'
-fi
+# The script never invents or creates a Company. The activation stages below run in the fixed
+# safe order through the same runner the existing-Site path uses, and CRM settings remain pending
+# until explicit opt-in.
+run_agency_activation_stages
 
-# The Site-side integration-account allowlist can only be configured once the account exists: a
-# brand-new Site has no integration account yet, so this step is expected to be completed on the
-# follow-up run (the existing-Site path above) after the operator creates the account.
-if [[ -n "${AGENCY_INTEGRATION_USER:-}" ]]; then
-  configure_integration_allowlist
-  printf 'Site-side integration-account allowlist applied to the new Agency Site by explicit request.\n'
-else
-  printf 'The integration-account allowlist remains pending: create the integration account with its CRM Deal read and Customer write permissions, then rerun with AGENCY_INTEGRATION_USER set to configure the Site-side allowlist.\n'
-fi
-
-printf 'Agency Bench and Site provisioning commands completed. Run validate.sh against this Site before accepting it.\n'
+printf 'Agency Bench and Site provisioning commands completed. Run validate.sh against this Site before accepting it, and complete the operator stages the runner reports as pending.\n'
