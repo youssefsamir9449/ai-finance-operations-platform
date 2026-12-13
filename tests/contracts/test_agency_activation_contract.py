@@ -1787,14 +1787,55 @@ def stat_mode(path: Path) -> int:
     return stat.S_IMODE(path.stat().st_mode)
 
 
-def test_a_rerun_with_an_existing_key_never_rotates_silently(tmp_path: Path) -> None:
+def test_an_existing_api_key_without_a_handoff_remains_pending_and_is_never_rotated(
+    tmp_path: Path,
+) -> None:
+    site = FakeCredentialsFrappe(existing_key="the-existing-api-key")
+    handoff = tmp_path / "missing-handoff.json"
+    output, error = run_credentials_program(site, handoff=str(handoff))
+    assert isinstance(error, SystemExit) and error.code == 3
+    assert "PENDING integration credential" in output
+    assert "no validated handoff pair" in output
+    assert site.generated_for == []
+    assert not handoff.exists()
+
+
+def test_an_existing_api_key_with_a_matching_handoff_is_verified_without_rotation(
+    tmp_path: Path,
+) -> None:
     site = FakeCredentialsFrappe(existing_key="the-existing-api-key")
     handoff = tmp_path / "agency-integration-credential.json"
+    handoff.write_text(
+        json.dumps({"api_key": "the-existing-api-key", "api_secret": "the-existing-api-secret"}),
+        encoding="utf-8",
+    )
+    handoff.chmod(0o600)
     output, error = run_credentials_program(site, handoff=str(handoff))
     assert error is None, error
-    assert site.generated_for == []
-    assert "already configured" in output
+    assert "PASS integration credential handoff" in output
     assert "no rotation was performed" in output
+    assert site.generated_for == []
+    assert stat_mode(handoff) == 0o600
+    assert "the-existing-api-secret" not in output
+    assert "the-existing-api-key" not in output
+
+
+def test_an_existing_api_key_with_a_stale_handoff_is_refused_without_rotation(
+    tmp_path: Path,
+) -> None:
+    site = FakeCredentialsFrappe(existing_key="the-existing-api-key")
+    handoff = tmp_path / "agency-integration-credential.json"
+    handoff.write_text(
+        json.dumps({"api_key": "old-api-key", "api_secret": "old-api-secret"}),
+        encoding="utf-8",
+    )
+    handoff.chmod(0o600)
+    output, error = run_credentials_program(site, handoff=str(handoff))
+    assert error is not None
+    assert "different API key" in str(error) and "stale" in str(error)
+    assert site.generated_for == []
+    assert "old-api-key" not in output + str(error)
+    assert "old-api-secret" not in output + str(error)
 
 
 def test_rotation_happens_only_on_the_explicit_request(tmp_path: Path) -> None:
@@ -1828,13 +1869,17 @@ def test_a_generation_the_site_did_not_persist_is_never_reported_as_delivered(tm
     assert stat_mode(handoff) == 0o600
 
 
-def test_a_lingering_handoff_file_is_reported_as_an_operator_action(tmp_path: Path) -> None:
+def test_a_malformed_existing_handoff_is_refused_not_reported_as_delivered(
+    tmp_path: Path,
+) -> None:
     site = FakeCredentialsFrappe(existing_key="the-existing-api-key")
     handoff = tmp_path / "agency-integration-credential.json"
     handoff.write_text("{}", encoding="utf-8")
+    handoff.chmod(0o600)
     output, error = run_credentials_program(site, handoff=str(handoff))
-    assert error is None, error
-    assert "still present" in output
+    assert error is not None
+    assert "complete pair" in str(error)
+    assert "PASS" not in output
 
 
 # -- the handoff file is safe before any secret byte is written -----------------------
@@ -1889,6 +1934,67 @@ def test_a_non_regular_handoff_file_is_refused_without_writing(tmp_path: Path) -
     assert error is not None
     assert "not a restricted regular file" in str(error)
     assert site.generated_for == []
+
+
+@pytest.mark.parametrize("mode", [0o644, 0o666])
+def test_existing_key_handoff_reader_refuses_broader_modes(
+    tmp_path: Path, mode: int
+) -> None:
+    site = FakeCredentialsFrappe(existing_key="the-existing-api-key")
+    handoff = tmp_path / "unsafe-mode.json"
+    handoff.write_text(
+        json.dumps({"api_key": "the-existing-api-key", "api_secret": "the-existing-api-secret"}),
+        encoding="utf-8",
+    )
+    handoff.chmod(mode)
+    output, error = run_credentials_program(site, handoff=str(handoff))
+    assert error is not None
+    assert "exact mode 0600" in str(error)
+    assert site.generated_for == []
+    assert "the-existing-api-secret" not in output + str(error)
+
+
+@pytest.mark.parametrize("kind", ["symlink", "broken-symlink", "fifo", "directory"])
+def test_existing_key_handoff_reader_refuses_unsafe_file_types(
+    tmp_path: Path, kind: str
+) -> None:
+    site = FakeCredentialsFrappe(existing_key="the-existing-api-key")
+    target = tmp_path / "target.json"
+    target.write_text(
+        json.dumps({"api_key": "the-existing-api-key", "api_secret": "the-existing-api-secret"}),
+        encoding="utf-8",
+    )
+    target.chmod(0o600)
+    handoff = tmp_path / "existing.json"
+    if kind == "symlink":
+        handoff.symlink_to(target)
+    elif kind == "broken-symlink":
+        handoff.symlink_to(tmp_path / "missing.json")
+    elif kind == "fifo":
+        os.mkfifo(handoff)
+    else:
+        handoff.mkdir()
+    output, error = run_credentials_program(site, handoff=str(handoff))
+    assert error is not None
+    assert site.generated_for == []
+    assert "the-existing-api-secret" not in output + str(error)
+
+
+def test_existing_key_handoff_reader_refuses_a_different_owner_when_testable(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    site = FakeCredentialsFrappe(existing_key="the-existing-api-key")
+    handoff = tmp_path / "wrong-owner.json"
+    handoff.write_text(
+        json.dumps({"api_key": "the-existing-api-key", "api_secret": "the-existing-api-secret"}),
+        encoding="utf-8",
+    )
+    handoff.chmod(0o600)
+    monkeypatch.setattr(os, "getuid", lambda: os.stat(handoff).st_uid + 1)
+    output, error = run_credentials_program(site, handoff=str(handoff))
+    assert error is not None
+    assert "must be owned by the provisioning uid" in str(error)
+    assert "the-existing-api-secret" not in output + str(error)
 
 
 def test_rotation_with_an_already_safe_handoff_file_rewrites_it_in_place(tmp_path: Path) -> None:
