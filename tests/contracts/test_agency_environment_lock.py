@@ -790,6 +790,15 @@ def test_the_lock_sha256_is_the_real_content_digest_of_the_extension(tmp_path: P
     (staged / ".git" / "config").write_text("[core]\n", encoding="utf-8")
     assert extension_digest.extension_content_digest(staged) == text(entry["sha256"])
 
+    # Importing the app - which this suite and a bench editable install both do - writes
+    # bytecode caches beside the source; they are not content and must not change the digest.
+    cached = tmp_path / "cached"
+    shutil.copytree(EXTENSION_SOURCE, cached)
+    cache_dir = cached / "finance_platform_staging" / "__pycache__"
+    cache_dir.mkdir(exist_ok=True)
+    (cache_dir / "hooks.cpython-314.pyc").write_bytes(b"not content")
+    assert extension_digest.extension_content_digest(cached) == text(entry["sha256"])
+
 
 def test_the_extension_declares_no_required_apps_hook_but_the_agency_lock_orders_it() -> None:
     """The same package serves the ERPNext-less Frappe 15 staging Site, so its hooks declare no

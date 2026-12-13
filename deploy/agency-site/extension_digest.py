@@ -7,9 +7,12 @@ copy before it is installed and validate the installed copy afterwards:
     sha256( for each regular file sorted by posix relative path:
             relative_path utf-8 + b"\\0" + sha256(file bytes).hexdigest() + b"\\n" )
 
-A `.git` directory is excluded when present (a staged copy is a git repository), and no
-other file is special-cased. The digest ignores timestamps, ownership and permissions,
-which are not stable across copies, and changes only when the app's content changes.
+A `.git` directory is excluded when present (a staged copy is a git repository), and so are
+`__pycache__` directories and `*.pyc`/`*.pyo` files: importing the app - which the test suite
+and a bench editable install both do - writes bytecode caches beside the source, and those
+caches are not content. Nothing else is special-cased. The digest ignores timestamps,
+ownership and permissions, which are not stable across copies, and changes only when the
+app's content changes.
 
 Usage:
     python3 extension_digest.py <app-directory>
@@ -30,8 +33,13 @@ def extension_content_digest(app_directory: Path) -> str:
         raise NotADirectoryError(f"{app_directory} is not a directory")
     digest = hashlib.sha256()
     for path in sorted(p for p in app_directory.rglob("*") if p.is_file()):
+        relative_parts = path.relative_to(app_directory).parts
         relative = path.relative_to(app_directory).as_posix()
         if relative == ".git" or relative.startswith(".git/"):
+            continue
+        if "__pycache__" in relative_parts:
+            continue
+        if path.name.endswith((".pyc", ".pyo")):
             continue
         file_hash = hashlib.sha256(path.read_bytes()).hexdigest()
         digest.update(relative.encode("utf-8"))

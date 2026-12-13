@@ -13,7 +13,7 @@ The machine-readable source of truth is [apps.lock.json](apps.lock.json). The cu
 | Frappe | 16.65.0 | `version-16` | `314dec450f578db4f4cd1987b152563648b32010` |
 | ERPNext | 16.63.0 | `version-16` | `316a03a7b660b672b40f23c75c920128a924669e` |
 | Frappe CRM | 16.8.0 | `v16.8.0` | `b625726a5a02a1610c8e4d79ddc907a5a7220638` |
-| finance_platform_staging | 0.4.0 | in-repository package at `deploy/site-extension` | sha256 `ad49ac92584a89c34e434f47c7601b65896a4d60e9de4552b77989e962d585a6` |
+| finance_platform_staging | 0.4.0 | in-repository package at `deploy/site-extension` | sha256 `a7a7192b28383648677fbbbcab54ca471ecc0ea37943b4615b4b14292d1b7eea` |
 
 Frappe 16.65.0 satisfies the declared dependency ranges of ERPNext 16.63.0 and CRM 16.8.0.
 The shared Bench must use Python 3.14 because the pinned Frappe source requires
