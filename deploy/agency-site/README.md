@@ -371,8 +371,11 @@ pretending. The stages:
 **The final status and the exit codes.** Provisioning success (the Bench and Site exist), Site
 activation (every Site-side stage verified) and an authenticated platform connection (the
 connection check's `CONNECTED` answer) are three different states, and the script's exit code
-never conflates them. The runner records each stage as `passed`, `pending` or `refused`, refuses
-to continue past a refused or pending mandatory stage, prints one machine-readable final line
+never conflates them. The runner records each stage as `passed`, `passed_with_unverified_configuration`,
+`pending` or `refused`. A partially verified manual Setup is reported distinctly and stops
+before CRM, integration-user, credential or allowlist activation; it is never promoted to
+`passed`. The runner refuses to continue past a pending, partial or refused mandatory stage,
+prints one machine-readable final line
 (`ACTIVATION bench_site=... erpnext_setup_company=... crm_gate_integration=...
 integration_user=... credentials=... allowlist=... platform_connection=pending-operator-action
 authenticated_connection=pending-operator-action`) and a final
@@ -449,21 +452,28 @@ any difference from the explicit configuration:
 - **Fiscal Year**: exactly one enabled fiscal year holds the exact configured start date *and*
   end date - a fiscal year that merely covers the start date is not the configured accounting
   period, a disabled one does not count, and an ambiguous set of matches is reconciled by hand;
-- **Chart of accounts**: the Company carries the selected template on its `chart_of_accounts`
-  field (the record the wizard itself stores) *and* the Site holds the root Accounts that
-  template generates (the standard chart's Asset, Liability, Equity, Income and Expense roots) -
-  a template name without the generated structure proves nothing. Verification only ever reads:
-  an existing chart is never overwritten to make a verification pass;
-- **Timezone and language**: the persisted `System Settings` hold the requested `time_zone`, and
-  the requested language by its code (the wizard stores the code the Language doctype resolves
-  the name to) - `frappe.is_setup_complete()` says the wizard ran, never which values it left.
+- **Chart of accounts**: the Company stores the selected template on `chart_of_accounts`, and
+  the persisted Account tree is compared against the exact selected template reconstructed by the
+  pinned ERPNext `get_chart()` resolver and the same group/duplicate-name helpers used by
+  `create_charts()`. The deterministic comparison covers every expected and unexpected Account,
+  parent hierarchy, root and report types, account type/category, group-versus-ledger flag,
+  account number, tax rate and currency. Standard, numbered and non-Standard templates are
+  resolved independently; there is no generic root set. The comparison is read-only: it never
+  regenerates or modifies an existing chart;
+- **Country, currency, timezone and language**: explicit values are validated before invoking the
+  wizard. Country and Currency must be persisted records; timezone must be in the pinned Frappe
+  Setup Wizard's timezone list; language must resolve by exact name to an enabled Language record
+  with a non-empty code. The wizard's fallback to `en` is refused for an unknown language. The
+  persisted `System Settings` language code and timezone are read back and compared exactly;
+  `frappe.is_setup_complete()` says the wizard ran, never which values it left.
 
-A Site completed by hand (`/app/setup-wizard`) is verified the same way for every value that was
-supplied, and honestly for the rest: with only `AGENCY_ERPNext_COMPANY` set, the stage verifies
-the Company exists, an enabled fiscal year exists and the chart's root accounts exist, and its
-PASS answer names the configured values that could **not** be independently established (no
-expected value was supplied for them) instead of claiming a complete verification that was never
-made. Supply the full `AGENCY_*` set to verify the complete wizard configuration.
+A manually completed Site (`/app/setup-wizard`) may be inspected with partial expected values.
+The report names every unknown Company value, Chart template, Fiscal Year date, timezone and
+language, and returns the distinct state
+`passed_with_unverified_configuration`. It **does not run downstream stages**, does not emit
+`SITE_ACTIVATION_COMPLETE`, and the activation runner returns exit **4**. Supplying only
+`AGENCY_ERPNext_COMPANY` is therefore an inspection result, not a successful activation. Full
+activation requires every expected accounting-critical value and its persisted read-back.
 
 The stage is deliberately fail-closed about partial states:
 
@@ -517,12 +527,18 @@ when none exists yet for the DocType/role/permlevel combination and returns with
 requested permission type when one does, so the stage upserts: `add_permission` creates the
 missing record and `update_permission_property` sets the missing permission type on an existing
 one - which is how a partial record from a previous run (Customer read without write) is repaired
-in place instead of failing or duplicating. After the writes the stage re-reads the persisted
-Custom DocPerm records and refuses unless every required grant is present, no permission type
-beyond the contract is set (the framework's own record defaults included - the record keeps
-exactly the required flags), there is exactly one record per DocType, and the role holds no
-record on any other DocType. The effective permissions are then verified through
-`frappe.has_permission` for the account itself, after the permission cache is cleared:
+in place instead of failing or duplicating. After the writes the stage reads the pinned `Custom DocPerm` metadata and derives every
+permission Check field from that metadata. It queries **all** records for the integration role
+without filtering out permission levels or `if_owner` rows, and refuses incomplete query facts,
+malformed flags, duplicate records, nonzero permission levels, owner-specific records, extra
+DocTypes or any flag outside the contract. It verifies all supported flags, not a hard-coded
+subset: `select`, `read`, `write`, `create`, `delete`, `submit`, `cancel`, `amend`,
+`mask`, `report`, `export`, `import`, `share`, `print` and `email`. The required
+contract is exact: Customer read/write; CRM Deal read; Company read; ERPNext CRM Settings read;
+CRM Settings read. No other permissions, levels, owner grants or DocTypes are allowed for the
+integration role. Other standard-role permission records are not rewritten or removed. After the
+persisted-record check, effective `frappe.has_permission()` checks run as the actual integration
+user after permission caches are invalidated:
 
 | DocType | Permission | why the workflow needs it |
 |---|---|---|
@@ -557,9 +573,11 @@ The credential is generated through the pinned Frappe's supported API,
 the pair exactly once. Because that API generates a **new secret on every call**, activation calls
 it only when the account has no API key yet, or when the operator explicitly requests rotation
 (`AGENCY_ROTATE_INTEGRATION_CREDENTIALS=1`); a rerun that finds a key present never rotates it
-silently, and says so in plain text: the credential is reported as *generated*, *rotated* or
-*already configured*, and a lost handed-off secret is reported as *requires rotation* rather than
-being silently regenerated.
+silently. It reports a successful handoff only when a bounded, mode-`0600`, owner-verified,
+regular file has a complete pair whose API Key equals the key currently persisted on the User.
+A missing handoff is `pending` (exit 3 from the credential program), while malformed, stale or
+unsafe handoffs are refused. An existing API Key alone never proves that the matching secret was
+delivered, and no rotation occurs unless the operator explicitly requests it.
 
 The handoff file is the one delivery channel for the secret:
 
@@ -572,18 +590,24 @@ The handoff file is the one delivery channel for the secret:
   pre-existing file with broader permissions, a symbolic link, a FIFO or a directory is refused
   without being truncated or overwritten, so the operator's evidence survives the refusal, and no
   credential is generated for a target that would refuse the write;
-- after the write, the final mode is verified again on the same opened descriptor.
+- after the write, the final mode is verified again on the same opened descriptor;
+- when an existing key is reused, the read path opens the handoff once with no-follow/nonblocking
+  flags, validates the opened descriptor with `fstat`, checks owner/type/mode and a 16 KiB
+  bounded read, and parses the same descriptor. Symlinks, directories, FIFOs, malformed or
+  oversized files, duplicate JSON keys and incomplete pairs are refused;
 - it holds exactly `{"api_key": ..., "api_secret": ...}`;
 - the pair is never printed, never echoed, never written anywhere else: the API key is readable
   from the User record, the secret only from this file;
 - the printed handoff line carries only the path, the mode and the owner uid.
 
-After generation, write the pair to the platform's OpenBao record named by
-`FINPLAT_AGENCY_FRAPPE__SECRET_PATH` (the record holds the `api_key` and `api_secret` fields, and
-the deployed platform resolves it through its own OpenBao connection), and into the repository
-secret `FINPLAT_AGENCY_INTEGRATION_TOKEN` used by the self-hosted acceptance job, then **remove
-the handoff file**. A rerun that finds the file still lingering says so: it is an operator
-action, not something activation silently deletes.
+After generation, the operator must transfer the pair to the platform's OpenBao record named by
+`FINPLAT_AGENCY_FRAPPE__SECRET_PATH` (the record holds `api_key` and `api_secret`) and, where
+the separate self-hosted acceptance workflow is authorized, its dedicated repository secret.
+Then **remove the handoff file**. The Site cannot prove that OpenBao has stored the pair, and
+provisioning never labels a handoff as OpenBao storage. The platform proves storage availability
+only by resolving the configured path; it proves authentication only through the read-only
+connection check. Those are separate states. A rerun that finds the file still present validates it
+against the persisted API Key again; it is not silently deleted.
 
 **Rotation procedure**: set `AGENCY_CREDENTIAL_HANDOFF_FILE` (a fresh path, or the already-safe
 `0600` file, which is rewritten in place) and `AGENCY_ROTATE_INTEGRATION_CREDENTIALS=1`, rerun
@@ -615,12 +639,17 @@ and `Administrator`, `Guest`, `frappe` and deployment principals are never regis
 The Finance Operations Platform's Agency connection is its own explicit configuration, separate
 from every customer ERPNext connection: `FINPLAT_AGENCY_FRAPPE__BASE_URL`,
 `FINPLAT_AGENCY_FRAPPE__INTEGRATION_USER`, `FINPLAT_AGENCY_FRAPPE__COMPANY`, and the credential
-resolved from exactly one authoritative source - the OpenBao path named by
-`FINPLAT_AGENCY_FRAPPE__SECRET_PATH` (read through the platform's own OpenBao connection,
-`FINPLAT_OPENBAO__*`, the same design every customer binding uses) or a complete direct
-`FINPLAT_AGENCY_FRAPPE__API_KEY`/`FINPLAT_AGENCY_FRAPPE__API_SECRET` pair. Naming both a secret
-path and a direct pair is refused rather than resolved by precedence. The deployed worker, the
-readiness probe and the connection CLI all resolve through the same code path. There is no global
+resolved from exactly one authoritative source - by default the OpenBao path named by
+`FINPLAT_AGENCY_FRAPPE__SECRET_PATH` (read through the platform's own `FINPLAT_OPENBAO__*`
+connection, the same design every customer binding uses). A complete direct
+`FINPLAT_AGENCY_FRAPPE__API_KEY`/`FINPLAT_AGENCY_FRAPPE__API_SECRET` pair is accepted in
+Staging/Production only when the operator explicitly sets
+`FINPLAT_AGENCY_FRAPPE__ALLOW_DIRECT_CREDENTIALS=true`; local and CI may use a complete direct
+pair. A partial or empty pair, conflicting sources, absent deployed source, or missing OpenBao
+connection for a secret path is refused/degraded. The designated `INTEGRATION_USER` is required
+in Staging/Production and is independently compared with the Site's authenticated identity. The
+deployed worker cannot start without resolving the Agency pair for the customer/Agency credential
+separation guard. The readiness probe and connection CLI use the same resolver. There is no global
 customer credential and no path from customer bindings into the Agency connection: a customer
 binding that names the Agency Site (including through an explicitly written default port) is
 refused at resolution time, and a customer whose secret holds the Agency's own key is refused
@@ -639,9 +668,11 @@ python3.14 deploy/agency-site/agency_connection_check.py
 ```
 
 The CLI's credential sources are mutually exclusive: `AGENCY_CREDENTIAL_HANDOFF_FILE` (the
-activation handoff, mode `0600`, refused when broader), the OpenBao secret path, or a complete
-direct pair. Naming more than one is refused with the list of named sources, a partial direct
-pair is refused, and a secret path without the OpenBao connection is refused. Configuration
+activation handoff, opened once with no-follow/nonblocking flags and validated through the opened
+descriptor as a regular file, expected owner and exact mode `0600`, with bounded JSON parsing),
+the OpenBao secret path, or a complete direct pair. Naming more than one is refused with the list
+of named sources, a partial direct pair is refused, and a secret path without the OpenBao
+connection is refused. Configuration
 refusals exit 2. A loopback acceptance topology adds
 `--allow-loopback-http` (plain HTTP against `localhost`, `127.0.0.1` or `::1` only; every other
 host must answer HTTPS). `--describe` reports the connection's configuration state without
