@@ -57,7 +57,7 @@ allowlist; unknown targets and protected identities (`Administrator`, `Guest`, a
 refused.
 
 Every administrative read and mutation method requires an authenticated Desk user through the
-framework's own `frappe.permissions.is_system_user()` - present in both the Frappe 15 and the Frappe 16
+framework's own `frappe.permissions.is_system_user()` - present in both the Frappe 15 and Frappe 16
 sources this app declares - and then requires the Site-side deployment authority, so the configured
 principal is an enabled Desk/System User by construction. It does not need the generic `System Manager` role because the extension's narrowly scoped write
 path is guarded by the independent deployment-principal and integration-target lists. The
