@@ -734,9 +734,116 @@ def test_an_incorrect_chart_of_accounts_structure_is_refused() -> None:
         accounts=broken_roots,
     )
     assert error is not None
-    assert "chart of accounts was not generated from the configured template" in str(error)
-    assert "Equity" in str(error) and "Expense" in str(error)
+    assert "persisted Account tree does not match the exact ERPNext template" in str(error)
+    assert "missing accounts" in str(error)
     assert all(op[0] != "setup_complete" for op in site.ops)
+
+
+@pytest.mark.parametrize("chart", ["Standard", "Standard with Numbers", "Egyptian Chart"])
+def test_the_complete_persisted_chart_matches_the_actual_selected_template(chart: str) -> None:
+    site, error, output = run_wizard(
+        setup_complete=True,
+        companies={COMPANY: company_row(chart_of_accounts=chart)},
+        accounts=chart_accounts_for(chart),
+    )
+    assert error is None, error
+    assert "complete wizard configuration" in output
+    assert site.account_query_fields == [
+        "name",
+        "account_name",
+        "parent_account",
+        "root_type",
+        "report_type",
+        "account_type",
+        "account_category",
+        "is_group",
+        "account_number",
+        "tax_rate",
+        "account_currency",
+    ]
+    # The comparison only reads Company, Fiscal Year, System Settings, Language and Account.
+    assert all(op[0] not in {"insert", "save", "commit", "delete"} for op in site.ops)
+
+
+@pytest.mark.parametrize(
+    ("mutation", "expected_fact"),
+    [
+        ("missing", "missing accounts"),
+        ("unexpected", "unexpected accounts"),
+        ("parent", "hierarchy or attributes"),
+        ("root_type", "hierarchy or attributes"),
+        ("account_type", "hierarchy or attributes"),
+        ("group", "hierarchy or attributes"),
+        ("account_number", "missing accounts"),
+    ],
+)
+def test_a_material_account_tree_difference_is_refused(mutation: str, expected_fact: str) -> None:
+    chart = "Standard with Numbers" if mutation == "account_number" else "Standard"
+    rows = chart_accounts_for(chart)
+    target = next(index for index, row in enumerate(rows) if row["account_name"] in {"Cash", "Current Assets"})
+    if mutation == "missing":
+        rows.pop(target)
+    elif mutation == "unexpected":
+        rows.append(
+            {
+                **rows[target],
+                "name": "Unexpected Account - ASL",
+                "account_name": "Unexpected Account",
+                "parent_account": None,
+                "account_number": None,
+            }
+        )
+    elif mutation == "parent":
+        cash = next(row for row in rows if row["account_name"] == "Cash")
+        other_group = next(row for row in rows if row["account_name"] == "Expenses")
+        cash["parent_account"] = other_group["name"]
+    elif mutation == "root_type":
+        root = next(row for row in rows if row["parent_account"] is None)
+        root["root_type"] = "Expense"
+    elif mutation == "account_type":
+        cash = next(row for row in rows if row["account_name"] == "Cash")
+        cash["account_type"] = "Bank"
+    elif mutation == "group":
+        group = next(row for row in rows if row["account_name"] == "Current Assets")
+        group["is_group"] = 0
+    elif mutation == "account_number":
+        cash = next(row for row in rows if row["account_name"] == "Cash")
+        cash["account_number"] = "1199"
+
+    site, error, _output = run_wizard(
+        setup_complete=True,
+        companies={COMPANY: company_row(chart_of_accounts=chart)},
+        accounts=rows,
+    )
+    assert error is not None
+    assert expected_fact in str(error)
+    assert all(op[0] not in {"insert", "save", "commit", "delete"} for op in site.ops)
+
+
+def test_an_unresolvable_persisted_chart_name_is_not_treated_as_standard() -> None:
+    site, error, _output = run_wizard(
+        setup_complete=True,
+        companies={COMPANY: company_row(chart_of_accounts="Unknown Chart")},
+        accounts=chart_accounts_for("Standard"),
+    )
+    assert error is not None
+    assert "cannot be resolved by the pinned ERPNext chart resolver" in str(error)
+    assert all(op[0] not in {"insert", "save", "commit", "delete"} for op in site.ops)
+
+
+@pytest.mark.parametrize("field", ["account_category", "tax_rate", "account_currency", "report_type"])
+def test_accounting_relevant_template_attributes_are_compared(field: str) -> None:
+    rows = chart_accounts_for("Standard")
+    cash = next(row for row in rows if row["account_name"] == "Cash")
+    cash[field] = "wrong"  # type: ignore[literal-required]
+    _site, error, _output = run_wizard(
+        setup_complete=True,
+        companies={COMPANY: company_row()},
+        accounts=rows,
+    )
+    assert error is not None
+    assert "hierarchy or attributes" in str(error)
+    assert field in str(error)
 
 
 def test_a_company_with_a_different_chart_template_is_a_conflict() -> None:
@@ -769,6 +876,78 @@ def test_an_incorrect_language_is_refused() -> None:
     assert error is not None
     assert "persisted system language" in str(error)
     assert "English" in str(error)
+
+
+@pytest.mark.parametrize(
+    ("language", "languages", "expected"),
+    [
+        ("Deutsch", {"Deutsch": {"language_code": "de", "enabled": 1}}, "de"),
+        ("English", {"English": {"language_code": "en", "enabled": 1}}, "en"),
+    ],
+)
+def test_enabled_language_name_resolves_to_its_exact_persisted_code(
+    language: str, languages: dict[str, dict[str, object]], expected: str
+) -> None:
+    environ = dict(WIZARD_INPUTS)
+    environ["AGENCY_LANGUAGE"] = language
+    site, error, _output = run_wizard(
+        setup_complete=False, companies={}, environ=environ, languages=languages
+    )
+    assert error is None, error
+    assert site.system_settings["language"] == expected
+    assert site.wizard_args is not None and site.wizard_args["language"] == language
+
+
+@pytest.mark.parametrize(
+    ("language", "languages"),
+    [
+        ("Klingon", {"English": {"language_code": "en", "enabled": 1}}),
+        ("Deutsch", {"Deutsch": {"language_code": "de", "enabled": 0}}),
+        ("", {"English": {"language_code": "en", "enabled": 1}}),
+        ("english", {"English": {"language_code": "en", "enabled": 1}}),
+    ],
+)
+def test_unknown_disabled_empty_or_case_mismatched_language_is_refused_before_wizard(
+    language: str, languages: dict[str, dict[str, object]]
+) -> None:
+    environ = dict(WIZARD_INPUTS)
+    environ["AGENCY_LANGUAGE"] = language
+    site, error, _output = run_wizard(
+        setup_complete=False, companies={}, environ=environ, languages=languages
+    )
+    assert error is not None
+    assert "not an enabled, code-mapped Language record" in str(error)
+    assert all(op[0] != "setup_complete" for op in site.ops)
+
+
+def test_language_whitespace_is_normalized_only_by_the_pinned_wizard_rule() -> None:
+    environ = dict(WIZARD_INPUTS)
+    environ["AGENCY_LANGUAGE"] = " English "
+    site, error, _output = run_wizard(
+        setup_complete=False, companies={}, environ=environ
+    )
+    assert error is None, error
+    assert site.wizard_args is not None and site.wizard_args["language"] == "English"
+    assert site.system_settings["language"] == "en"
+
+
+@pytest.mark.parametrize(
+    ("name", "value", "message"),
+    [
+        ("AGENCY_COMPANY_COUNTRY", "Atlantis", "not a persisted Country record"),
+        ("AGENCY_COMPANY_CURRENCY", "ZZZ", "not a persisted Currency record"),
+        ("AGENCY_TIMEZONE", "Mars/Olympus", "not in the pinned Frappe Setup Wizard options"),
+    ],
+)
+def test_unknown_explicit_wizard_reference_values_are_refused_before_wizard(
+    name: str, value: str, message: str
+) -> None:
+    environ = dict(WIZARD_INPUTS)
+    environ[name] = value
+    site, error, _output = run_wizard(setup_complete=False, companies={}, environ=environ)
+    assert error is not None
+    assert message in str(error)
+    assert all(op[0] != "setup_complete" for op in site.ops)
 
 
 def test_the_complete_wizard_configuration_passses_with_every_value_verified() -> None:
