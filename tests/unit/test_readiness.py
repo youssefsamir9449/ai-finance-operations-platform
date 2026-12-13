@@ -132,6 +132,98 @@ def test_no_probe_means_no_capability_claim():
     assert report.ready is True
 
 
+@pytest.mark.parametrize("environment", [Environment.STAGING, Environment.PRODUCTION])
+def test_missing_deployed_agency_credentials_are_reported_as_degraded(environment):
+    settings = Settings(
+        environment=environment,
+        agency_frappe={
+            "base_url": "https://agency.frappe.test",
+            "company": AGENCY,
+            "integration_user": "finplat-agency@example.test",
+        },  # type: ignore[arg-type]
+    )
+    from finance_platform.integrations.readiness import deployment_capabilities
+
+    capabilities = deployment_capabilities(settings)
+    missing = next(
+        check for check in capabilities.checks
+        if check.name == "agency_frappe:credentials"
+    )
+    assert missing.available is False
+    assert "explicit credential source" in missing.detail
+    report = deployment_readiness(settings, capabilities)
+    assert report.ready is False
+    assert "agency_frappe" in report.required_missing
+    assert report.as_dict()["status"] == "degraded"
+
+
+def test_deployed_agency_readiness_requires_a_configured_openbao_reader():
+    settings = Settings(
+        environment=Environment.STAGING,
+        agency_frappe={
+            "base_url": "https://agency.frappe.test",
+            "secret_path": "platform/agency-frappe",
+            "company": AGENCY,
+            "integration_user": "finplat-agency@example.test",
+        },  # type: ignore[arg-type]
+    )
+    from finance_platform.integrations.readiness import deployment_capabilities
+
+    capabilities = deployment_capabilities(settings)
+    check = next(item for item in capabilities.checks if item.name == "agency_frappe:credentials")
+    assert check.available is False
+    report = deployment_readiness(settings, capabilities)
+    assert report.ready is False
+    assert "agency_frappe" in report.required_missing
+    assert "openbao" in report.required_missing
+
+
+def test_a_deployed_openbao_read_failure_degrades_agency_readiness(monkeypatch):
+    from finance_platform.integrations.openbao.client import OpenBaoClient
+
+    def fail_read(self, path):
+        raise RuntimeError("OpenBao read unavailable")
+
+    monkeypatch.setattr(OpenBaoClient, "read_kv", fail_read)
+    settings = Settings(
+        environment=Environment.STAGING,
+        agency_frappe={
+            "base_url": "https://agency.frappe.test",
+            "secret_path": "platform/agency-frappe",
+            "company": AGENCY,
+            "integration_user": "finplat-agency@example.test",
+        },  # type: ignore[arg-type]
+        openbao={"base_url": "https://bao.test", "token": "token"},
+    )
+    from finance_platform.integrations.readiness import deployment_capabilities
+
+    capabilities = deployment_capabilities(settings)
+    probe = next(item for item in capabilities.checks if item.name == "agency_frappe:probe")
+    assert probe.available is False
+    assert "RuntimeError" in probe.detail
+    report = deployment_readiness(settings, capabilities)
+    assert report.ready is False
+    assert report.as_dict()["status"] == "degraded"
+
+
+def test_deployed_agency_readiness_requires_explicit_direct_credential_policy():
+    settings = Settings(
+        environment=Environment.PRODUCTION,
+        agency_frappe={
+            "base_url": "https://agency.frappe.test",
+            "api_key": "agency-key",
+            "api_secret": "agency-secret",
+            "company": AGENCY,
+            "integration_user": "finplat-agency@example.test",
+        },  # type: ignore[arg-type]
+        openbao={"base_url": "https://bao.test", "token": "token"},
+    )
+    report = settings.readiness()
+    assert report.ready is False
+    assert report.states["agency_frappe"] == "invalid"
+    assert "agency_frappe" in report.required_missing
+
+
 # -- the agency credential's OpenBao path on the probe --------------------
 def test_the_agency_probe_resolves_the_agency_credential_from_openbao(monkeypatch) -> None:
     from finance_platform.integrations.openbao.client import OpenBaoClient, SecretRecord
