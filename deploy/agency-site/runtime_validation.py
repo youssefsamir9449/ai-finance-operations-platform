@@ -253,6 +253,9 @@ DEFAULT_ENVIRONMENT_LOCK = Path(__file__).resolve().with_name("environment.lock.
 # different deployment, and validating it with these checks would prove nothing.
 STANDALONE_DEPLOYMENT_MODEL = "standalone Bench-managed host runtime"
 ENDPOINT_SETTINGS = {"cache": "redis_cache", "queue": "redis_queue", "socketio": "redis_socketio"}
+# The cache runs with a bounded memory and evicts; bench writes this policy into redis_cache.conf, and a
+# cache that silently loses it would grow until the host runs out of memory.
+CACHE_EVICTION_POLICY = "allkeys-lru"
 
 
 @dataclass(frozen=True)
@@ -453,10 +456,19 @@ def load_redis_contract(path: str | Path | None = None) -> RedisContract:
         elif entry.get("rdb_save") not in (None, []):
             raise RuntimeValidationError(
                 f"Agency environment lock is contradictory: {name} disables RDB persistence but declares a save schedule")
-        eviction = entry.get("eviction_policy")
-        if eviction is not None and not isinstance(eviction, str):
-            raise RuntimeValidationError(
-                f"Agency environment lock is malformed: services.cache.processes.{name}.eviction_policy")
+        if name == "cache":
+            eviction = _lock_text(entry.get("eviction_policy"),
+                                  "services.cache.processes.cache.eviction_policy").strip()
+            if eviction != CACHE_EVICTION_POLICY:
+                raise RuntimeValidationError(
+                    "Agency environment lock is unsupported: services.cache.processes.cache.eviction_policy "
+                    f"must be {CACHE_EVICTION_POLICY}, found '{eviction}'")
+        else:
+            declared_policy = entry.get("eviction_policy")
+            if declared_policy is not None and not isinstance(declared_policy, str):
+                raise RuntimeValidationError(
+                    f"Agency environment lock is malformed: services.cache.processes.{name}.eviction_policy")
+            eviction = declared_policy
         processes.append(RedisProcess(
             name=name,
             config_path=_lock_config_path(entry.get("bench_config"), f"services.cache.processes.{name}.bench_config"),
@@ -595,7 +607,11 @@ def validate_redis(bench_path: str | Path, expected_version: str, *,
             _expect(config, "dir", str((bench / process.rdb_dir).resolve()), f"{process.name} RDB directory")
         else:
             _expect(config, "save", "", f"{process.name} RDB")
-        if process.eviction_policy is not None:
+        if process.eviction_policy is None:
+            if process.name == "cache":
+                raise RuntimeValidationError(
+                    "Redis cache contract declares no eviction policy; the running policy cannot be checked")
+        else:
             _expect(config, "maxmemory-policy", process.eviction_policy, f"{process.name} eviction policy")
     if not (bench / queue_process.rdb_dir).is_dir():
         raise RuntimeValidationError(f"Bench Redis persistence directory is missing: {queue_process.rdb_dir}")
@@ -658,8 +674,11 @@ def validate_redis(bench_path: str | Path, expected_version: str, *,
                         f"Redis {process.name} runtime RDB filename must be {process.rdb_filename}")
             elif live_save.split():
                 raise RuntimeValidationError(f"Redis {process.name} runtime must have RDB snapshots disabled")
-            if process.eviction_policy is not None and _get(live, "maxmemory-policy",
-                                                            process.name) != process.eviction_policy:
+            if process.eviction_policy is None:
+                if process.name == "cache":
+                    raise RuntimeValidationError(
+                        "Redis cache contract declares no eviction policy; the running policy cannot be checked")
+            elif _get(live, "maxmemory-policy", process.name) != process.eviction_policy:
                 raise RuntimeValidationError(
                     f"Redis {process.name} runtime eviction policy must be {process.eviction_policy}")
     finally:

@@ -449,6 +449,34 @@ def shared_config(lock: dict[str, object]) -> None:
     section(redis_section(lock), "queue")["bench_config"] = "config/redis_cache.conf"
 
 
+def missing_eviction_policy(lock: dict[str, object]) -> None:
+    del section(redis_section(lock), "cache")["eviction_policy"]
+
+
+def null_eviction_policy(lock: dict[str, object]) -> None:
+    section(redis_section(lock), "cache")["eviction_policy"] = None
+
+
+def empty_eviction_policy(lock: dict[str, object]) -> None:
+    section(redis_section(lock), "cache")["eviction_policy"] = ""
+
+
+def whitespace_eviction_policy(lock: dict[str, object]) -> None:
+    section(redis_section(lock), "cache")["eviction_policy"] = "   "
+
+
+def non_string_eviction_policy(lock: dict[str, object]) -> None:
+    section(redis_section(lock), "cache")["eviction_policy"] = 5
+
+
+def unsupported_eviction_policy(lock: dict[str, object]) -> None:
+    section(redis_section(lock), "cache")["eviction_policy"] = "noeviction"
+
+
+def upper_case_eviction_policy(lock: dict[str, object]) -> None:
+    section(redis_section(lock), "cache")["eviction_policy"] = "ALLKEYS-LRU"
+
+
 @pytest.mark.parametrize(("mutate", "match"), [
     (compose_model, "deployment.model must be"),
     (compose_manager, "managed_by must be bench"),
@@ -466,6 +494,13 @@ def shared_config(lock: dict[str, object]) -> None:
     (maxmemory_claimed_enforced, "informational field"),
     (config_outside_the_bench, "must be a config/<name>.conf path"),
     (shared_config, "must use different Bench configs"),
+    (missing_eviction_policy, "eviction_policy must be a non-empty string"),
+    (null_eviction_policy, "eviction_policy must be a non-empty string"),
+    (empty_eviction_policy, "eviction_policy must be a non-empty string"),
+    (whitespace_eviction_policy, "eviction_policy must be a non-empty string"),
+    (non_string_eviction_policy, "eviction_policy must be a non-empty string"),
+    (unsupported_eviction_policy, "eviction_policy must be allkeys-lru"),
+    (upper_case_eviction_policy, "eviction_policy must be allkeys-lru"),
 ])
 def test_the_parser_rejects_unsupported_or_contradictory_topologies(
     tmp_path: Path, mutate: Callable[[dict[str, object]], None], match: str
@@ -477,6 +512,21 @@ def test_the_parser_rejects_unsupported_or_contradictory_topologies(
     with pytest.raises(runtime.RuntimeValidationError, match=match):
         runtime.load_redis_contract(path)
 
+
+
+def test_the_cache_eviction_policy_is_required_and_parsed(tmp_path: Path) -> None:
+    contract = runtime.load_redis_contract(ENVIRONMENT_LOCK_PATH)
+    assert contract.process("cache").eviction_policy == "allkeys-lru"
+    # The queue keeps its own contract: no cache eviction requirement leaks onto it.
+    assert contract.process("queue").eviction_policy is None
+
+    # The old parser turned a missing policy into None and skipped both enforcement points.
+    lock = load_environment_lock()
+    del section(redis_section(lock), "cache")["eviction_policy"]
+    path = tmp_path / "no-policy.lock.json"
+    path.write_text(json.dumps(lock), encoding="utf-8")
+    with pytest.raises(runtime.RuntimeValidationError, match="eviction_policy must be a non-empty string"):
+        runtime.load_redis_contract(path)
 
 def test_the_validator_fails_closed_on_a_lock_it_cannot_read(tmp_path: Path) -> None:
     with pytest.raises(runtime.RuntimeValidationError, match="missing or unreadable"):

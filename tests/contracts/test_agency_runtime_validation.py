@@ -335,3 +335,27 @@ def test_maxmemory_is_informational_and_not_enforced(tmp_path: Path) -> None:
     # differs from the prose must not fail validation, and that is exactly what this asserts.
     check_redis(bench_fixture(tmp_path), changes={13000: {"maxmemory": "4096mb"}})
     check_redis(bench_fixture(tmp_path / "zero"), changes={13000: {"maxmemory": "0"}})
+
+
+def test_the_generated_cache_config_must_carry_the_eviction_policy(tmp_path: Path) -> None:
+    bench = bench_fixture(tmp_path)
+    file = bench / "config" / "redis_cache.conf"
+    file.write_text(file.read_text().replace("maxmemory-policy allkeys-lru\n", ""))
+    with pytest.raises(runtime.RuntimeValidationError, match="cache eviction policy configuration is incorrect"):
+        check_redis(bench)
+    other = bench_fixture(tmp_path / "other")
+    policy = other / "config" / "redis_cache.conf"
+    policy.write_text(policy.read_text().replace("allkeys-lru", "volatile-lru"))
+    with pytest.raises(runtime.RuntimeValidationError, match="cache eviction policy configuration is incorrect"):
+        check_redis(other)
+
+
+@pytest.mark.parametrize("policy", ["noeviction", "volatile-ttl", ""])
+def test_live_cache_eviction_policy_must_match_the_contract(tmp_path: Path, policy: str) -> None:
+    # PING succeeds on every instance in these doubles; the eviction policy alone is wrong.
+    with pytest.raises(runtime.RuntimeValidationError, match="runtime eviction policy must be allkeys-lru"):
+        check_redis(bench_fixture(tmp_path), changes={13000: {"maxmemory-policy": policy}})
+
+
+def test_queue_is_not_required_to_declare_a_cache_eviction_policy(tmp_path: Path) -> None:
+    check_redis(bench_fixture(tmp_path), changes={11000: {"maxmemory-policy": "noeviction"}})

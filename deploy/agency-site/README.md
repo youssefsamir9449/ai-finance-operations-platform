@@ -128,7 +128,9 @@ changes them fails validation instead of silently keeping a different persistenc
 Cache `maxmemory` is informational, not enforced. Bench derives it at `bench init` from
 `cache_maxmemory`, or 5% of host RAM with a 50 MB floor, so the value differs per host and cannot
 be a stable contract. The lock marks it `informational`, and the enforced cache property is the
-`allkeys-lru` eviction policy.
+`allkeys-lru` eviction policy. That policy is required: the lock must declare it, and a lock without
+it is rejected rather than validated with the check switched off. It is checked in
+`config/redis_cache.conf` and on the running cache through `CONFIG GET maxmemory-policy`.
 
 Bench's Procfile defines cache and queue processes. In development, `bench start` manages the
 Procfile processes; production deployments use the systemd units bench generates
