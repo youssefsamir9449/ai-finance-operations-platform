@@ -396,7 +396,7 @@ Environment secrets there:
 | FINPLAT_FRAPPE_VOUCHER | Optional | Existing submitted voucher for complete GL evidence. |
 | FINPLAT_FRAPPE_VOUCHER_TYPE | Optional | Voucher DocType; defaults to Sales Invoice. |
 
-The extension version is pinned to 0.3.0, not a dispatch override. Never put credentials in
+The extension version is pinned to 0.4.0, not a dispatch override. Never put credentials in
 FINPLAT_STAGING_USERS. The API credentials must authenticate an enabled Desk/System User in
 the Site-side finance_platform_staging_deployment_users list. FINPLAT_STAGING_USERS must
 exactly match finance_platform_staging_integration_users on the Site; the two lists must be
@@ -424,7 +424,7 @@ they are excluded from the strictly read-only suite and reported NOT RUN.
 These existing tests are mandatory and every skip is a failed acceptance result:
 
 - test_the_site_is_frappe_15_and_reports_the_installed_extension: Frappe major 15 and installed
-  extension 0.3.0.
+  extension 0.4.0.
 - test_installed_extension_exposes_exact_authorized_user_state: exact integration-user
   allowlist, role sets, full Company User Permission rows and isolation result.
 - test_live_mariadb_runtime_reports_the_facts_used_by_restore_state: MariaDB server version,
@@ -451,7 +451,7 @@ mutating pytest process receives:
     FINPLAT_STAGING_DISPOSABLE_SITE_CONFIRMED=1
 
 Both variables remain mandatory. Neither is bypassed, defaulted or inferred from hostname or
-authentication. The Site must be isolated and disposable, have extension 0.3.0 installed,
+authentication. The Site must be isolated and disposable, have extension 0.4.0 installed,
 maintain separate deployment-principal and integration-user allowlists, and use dedicated
 integration accounts safe for temporary role changes.
 

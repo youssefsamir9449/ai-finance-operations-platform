@@ -1,8 +1,10 @@
-# A Frappe 15 app package. The package version is derived from the app's
-# __version__, which is also the value exposed through hooks.py and Frappe get_versions().
+# A Frappe app package for Frappe >=15.0.0,<17.0.0: the existing Frappe 15 staging
+# deployment and the Frappe 16 Agency Site both install this one app. The package
+# version is derived from the app's __version__, which is also the value exposed
+# through hooks.py and Frappe get_versions().
 [project]
 name = "finance_platform_staging"
-description = "Staging-only operations the finance platform's deployment kit calls"
+description = "Controlled staging and Agency-site operations the finance platform's deployment kit calls"
 requires-python = ">=3.10"
 dynamic = ["version", "dependencies"]
 
@@ -17,3 +19,6 @@ build-backend = "setuptools.build_meta"
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["finance_platform_staging*"]
+
+[tool.bench.frappe-dependencies]
+frappe = ">=15.0.0,<17.0.0"

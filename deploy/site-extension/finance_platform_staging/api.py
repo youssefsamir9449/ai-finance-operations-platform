@@ -69,10 +69,18 @@ def _integration_allowlist():
 
 
 def _require_authority():
-    """Require a Frappe Desk user separately from the Site-side deployment allowlist."""
-    from frappe.permissions import validate_desk_user
+    """Require a Frappe Desk user separately from the Site-side deployment allowlist.
 
-    validate_desk_user()
+    `frappe.permissions.is_system_user` is the framework's own Desk-user test, and it is read
+    from the installed Frappe rather than assumed: it exists at both the Frappe 15 and the
+    Frappe 16 pins this app declares, unlike `validate_desk_user`, which exists in neither.
+    A System User is an enabled Desk account by definition - a disabled account cannot hold
+    the session this request already has - so no separate enabled check is made here.
+    """
+    from frappe.permissions import is_system_user
+
+    if not is_system_user():
+        _refuse("this method is available only to an authenticated Desk (System User) account")
     principal = _session_user()
     if not principal or principal == "Guest":
         _refuse("this method is not available to an unauthenticated caller")

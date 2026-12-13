@@ -51,7 +51,7 @@ class FakeSite:
     def __init__(
         self,
         *,
-        installed: str | None = "0.3.0",
+        installed: str | None = "0.4.0",
         frappe_version: str = "15.30.0",
         state: Mapping[str, Any] | None = None,
         fail_on: str | None = None,
@@ -423,7 +423,7 @@ def secrets(**values):
 def test_the_shipped_template_is_valid():
     loaded = config()
     assert loaded.extension.name == "finance_platform_staging"
-    assert loaded.extension.version == "0.3.0"
+    assert loaded.extension.version == "0.4.0"
     assert loaded.deployment_authority.secret_ref.startswith("openbao:")
 
 
@@ -746,7 +746,7 @@ def test_deploy_captures_the_previous_state_before_it_changes_anything(tmp_path)
     written = json.loads((tmp_path / "journal.json").read_text())
     assert written["snapshot"] == journal.snapshot
     assert written["snapshot_version"] == 2
-    assert written["extension_version"] == "0.3.0"
+    assert written["extension_version"] == "0.4.0"
 
 
 def test_a_step_is_journalled_before_it_is_sent_and_confirmed_after(tmp_path):
@@ -1311,8 +1311,12 @@ def test_mutating_extension_endpoints_are_post_only():
 def test_the_deployment_authority_requires_a_frappe_desk_user():
     source = (EXTENSION / "api.py").read_text(encoding="utf-8")
     authority = source.split("def _require_authority():", 1)[1].split("\ndef ", 1)[0]
-    assert "from frappe.permissions import validate_desk_user" in authority
-    assert authority.index("validate_desk_user()") < authority.index("_session_user()")
+    assert "from frappe.permissions import is_system_user" in authority
+    assert authority.index("is_system_user()") < authority.index("_session_user()")
+    # The old validate_desk_user import does not exist in either pinned Frappe source and must
+    # not come back: it would ImportError at call time on a real Site. (Its docstring mention,
+    # explaining exactly that, is not a use.)
+    assert "from frappe.permissions import validate_desk_user" not in (EXTENSION / "api.py").read_text(encoding="utf-8")
 
 
 def test_the_extension_separates_deployment_principals_from_target_accounts(monkeypatch):
@@ -1411,10 +1415,13 @@ def test_the_extension_is_a_complete_app_package():
     assert "app_description" in hooks
     assert "app_title" in hooks
     init = (EXTENSION / "__init__.py").read_text(encoding="utf-8")
-    assert '__version__ = "0.3.0"' in init
+    assert '__version__ = "0.4.0"' in init
     package = (root / "pyproject.toml").read_text(encoding="utf-8")
     assert 'dynamic = ["version", "dependencies"]' in package
     assert 'version = {attr = "finance_platform_staging.__version__"}' in package
+    # The declared Frappe range is the packaging contract both supported deployments install from,
+    # and bench validates it against the installed Frappe at get-app time.
+    assert 'frappe = ">=15.0.0,<17.0.0"' in package
 
 
 def test_frappe_15_get_versions_metadata_and_single_version_source(monkeypatch):
@@ -1430,7 +1437,7 @@ def test_frappe_15_get_versions_metadata_and_single_version_source(monkeypatch):
         assert hooks.app_name == "finance_platform_staging"
         assert hooks.app_title.strip()
         assert hooks.app_description.strip()
-        assert hooks.app_version == package.__version__ == "0.3.0"
+        assert hooks.app_version == package.__version__ == "0.4.0"
 
         # Frappe 15 get_versions() returns this exact mapping shape per installed app:
         # title, description, branch and package __version__.
@@ -1645,7 +1652,7 @@ def _load_site_extension_api(
     fake_frappe.get_doc = fake_get_doc
     fake_frappe.delete_doc = fake_delete_doc
     fake_permissions = types.ModuleType("frappe.permissions")
-    fake_permissions.validate_desk_user = lambda: None
+    fake_permissions.is_system_user = lambda user=None: True
     fake_frappe.permissions = fake_permissions
     monkeypatch.setitem(sys.modules, "frappe", fake_frappe)
     monkeypatch.setitem(sys.modules, "frappe.permissions", fake_permissions)
@@ -2181,7 +2188,7 @@ def test_extension_refuses_unrestorable_baseline_roles_before_any_mutation(monke
     fake_frappe.delete_doc = lambda *args, **kwargs: events.append(("permission.delete", args, kwargs))
 
     permissions_module = types.ModuleType("frappe.permissions")
-    permissions_module.validate_desk_user = lambda: None
+    permissions_module.is_system_user = lambda user=None: True
     fake_frappe.permissions = permissions_module
     monkeypatch.setitem(sys.modules, "frappe", fake_frappe)
     monkeypatch.setitem(sys.modules, "frappe.permissions", permissions_module)

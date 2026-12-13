@@ -31,7 +31,7 @@
   ],
   "extension": {
     "name": "finance_platform_staging",
-    "version": "0.3.0",
+    "version": "0.4.0",
     "methods": [
       "finance_platform_staging.api.version",
       "finance_platform_staging.api.user_roles",
