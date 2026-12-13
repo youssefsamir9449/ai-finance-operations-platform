@@ -108,14 +108,11 @@ def run_program(program: str, fake_frappe: types.ModuleType, environ: dict[str, 
 
 
 class FakeWizardFrappe:
-    """A scripted Frappe for the setup stage, carrying what the pinned wizard persists.
+    """A strict fake of the pinned Frappe and ERPNext setup reads.
 
-    The wizard's own stage functions are what create the persisted state the verification then
-    re-reads: erpnext@316a03a install_company creates the Fiscal Year with the exact requested
-    dates and the Company carrying the selected chart_of_accounts template, and
-    frappe@314dec4 update_system_settings persists the time zone and the language code into the
-    System Settings. The fake models those writes when the scripted wizard completes, and answers
-    the verification's re-reads from its persisted rows.
+    Queries return only the columns requested by the program. The chart resolver, group
+    classification and duplicate-name behavior mirror the pinned ERPNext helpers rather than
+    returning a pre-approved answer.
     """
 
     def __init__(
@@ -123,10 +120,10 @@ class FakeWizardFrappe:
         *,
         setup_complete: bool,
         companies: dict[str, dict[str, str]],
-        fiscal_years: list[dict[str, str]] | None = None,
-        accounts: list[dict[str, str]] | None = None,
+        fiscal_years: list[dict[str, object]] | None = None,
+        accounts: list[dict[str, object]] | None = None,
         system_settings: dict[str, str] | None = None,
-        languages: dict[str, str] | None = None,
+        languages: dict[str, dict[str, object]] | None = None,
     ) -> None:
         self.setup_complete = setup_complete
         self.companies = companies
@@ -138,15 +135,208 @@ class FakeWizardFrappe:
                 "is_disabled": 0,
             }
         ]
-        self.accounts = accounts if accounts is not None else standard_root_accounts()
+        self.accounts = accounts if accounts is not None else chart_accounts_for("Standard")
         self.system_settings = {"time_zone": "Africa/Cairo", "language": "en"}
         if system_settings:
             self.system_settings.update(system_settings)
-        self.languages = {"English": "en"}
+        self.languages = {
+            "English": {"language_code": "en", "enabled": 1},
+        }
         if languages:
             self.languages.update(languages)
+        self.countries = {"Egypt", "United Arab Emirates", "Germany"}
+        self.currencies = {"EGP", "AED", "EUR", "USD"}
         self.ops: list[tuple[object, ...]] = []
         self.wizard_args: dict[str, object] | None = None
+        self.account_query_fields: list[str] | None = None
+
+    @staticmethod
+    def chart_template(chart_name: str) -> dict[str, dict[str, object]] | None:
+        """Small template fixtures with deliberately different non-Standard trees."""
+        standard = {
+            "Application of Funds (Assets)": {
+                "Current Assets": {
+                    "Cash": {"account_type": "Cash", "account_category": "Cash and Cash Equivalents"},
+                },
+                "root_type": "Asset",
+            },
+            "Source of Funds (Liabilities)": {
+                "Accounts Payable": {
+                    "Creditors": {"account_type": "Payable", "account_category": "Trade Payables"},
+                },
+                "root_type": "Liability",
+            },
+            "Equity": {
+                "Capital Stock": {"account_type": "Equity", "account_category": "Share Capital"},
+                "root_type": "Equity",
+            },
+            "Income": {
+                "Sales": {"account_category": "Revenue from Operations"},
+                "root_type": "Income",
+            },
+            "Expenses": {
+                "Operating Expenses": {
+                    "Rent": {"account_category": "Operating Expenses"},
+                },
+                "root_type": "Expense",
+            },
+        }
+        numbered = {
+            "Assets": {
+                "Current Assets": {
+                    "Cash": {"account_type": "Cash", "account_number": "1100"},
+                    "account_number": "1000",
+                },
+                "root_type": "Asset",
+                "account_number": "1",
+            },
+            "Liabilities": {
+                "Payables": {
+                    "Creditors": {"account_type": "Payable", "account_number": "2101"},
+                    "account_number": "2100",
+                },
+                "root_type": "Liability",
+                "account_number": "2",
+            },
+            "Equity": {
+                "Capital": {"account_type": "Equity", "account_number": "3100"},
+                "root_type": "Equity",
+                "account_number": "3",
+            },
+            "Income": {
+                "Sales": {"account_number": "4100"},
+                "root_type": "Income",
+                "account_number": "4",
+            },
+            "Expenses": {
+                "Costs": {"Rent": {"account_number": "5101"}, "account_number": "5100"},
+                "root_type": "Expense",
+                "account_number": "5",
+            },
+        }
+        egypt = {
+            "Assets and Resources": {
+                "Current Assets": {
+                    "Cash and Banks": {"account_type": "Cash", "account_category": "Cash and Cash Equivalents"},
+                },
+                "root_type": "Asset",
+            },
+            "Liabilities and Obligations": {
+                "Short-term Liabilities": {
+                    "Suppliers": {"account_type": "Payable"},
+                },
+                "root_type": "Liability",
+            },
+            "Owners Equity": {
+                "Capital": {"account_type": "Equity"},
+                "root_type": "Equity",
+            },
+            "Revenue": {
+                "Operating Revenue": {"account_category": "Revenue from Operations"},
+                "root_type": "Income",
+            },
+            "Expenses": {
+                "Administrative": {"Office Rent": {}},
+                "root_type": "Expense",
+            },
+        }
+        return {
+            "Standard": standard,
+            "Standard with Numbers": numbered,
+            "Egyptian Chart": egypt,
+        }.get(chart_name)
+
+    @staticmethod
+    def chart_metadata_fields() -> list[str]:
+        return [
+            "account_name",
+            "account_number",
+            "account_type",
+            "account_category",
+            "root_type",
+            "is_group",
+            "tax_rate",
+            "account_currency",
+        ]
+
+    @classmethod
+    def identify_group(cls, child: dict[str, object]) -> int:
+        if child.get("is_group"):
+            return int(child["is_group"])
+        return int(bool(set(child) - set(cls.chart_metadata_fields())))
+
+    @staticmethod
+    def add_suffix_if_duplicate(
+        account_name: str, account_number: str, accounts: list[str]
+    ) -> tuple[str, str]:
+        normalized = (
+            f"{account_number} - {account_name.strip().lower()}"
+            if account_number
+            else account_name.strip().lower()
+        )
+        if normalized in accounts:
+            account_name = account_name + " " + str(accounts.count(normalized))
+        return account_name, normalized
+
+    @classmethod
+    def chart_accounts_for(
+        cls, chart: str, company: str = COMPANY, currency: str = "EGP"
+    ) -> list[dict[str, object]]:
+        template = cls.chart_template(chart)
+        if not template:
+            return []
+        metadata = set(cls.chart_metadata_fields())
+        used_template_names: list[str] = []
+        records: list[dict[str, object]] = []
+        link_by_key: dict[tuple[str | None, str], str] = {}
+
+        def walk(
+            children: dict[str, object],
+            parent_key: tuple[str | None, str] | None = None,
+            inherited_root: str | None = None,
+            root: bool = False,
+        ) -> None:
+            for template_name, raw_child in children.items():
+                if template_name in metadata:
+                    continue
+                child = raw_child
+                assert isinstance(child, dict)
+                root_type = str(child.get("root_type")) if root else inherited_root
+                assert root_type
+                number = str(child.get("account_number") or "").strip()
+                account_name, normalized = cls.add_suffix_if_duplicate(
+                    template_name, number, used_template_names
+                )
+                used_template_names.append(normalized)
+                key = (number or None, account_name.strip())
+                link_name = f"{account_name} - ASL"
+                parent_link = link_by_key.get(parent_key) if parent_key is not None else None
+                report_type = (
+                    "Balance Sheet"
+                    if root_type in ("Asset", "Liability", "Equity")
+                    else "Profit and Loss"
+                )
+                records.append(
+                    {
+                        "name": link_name,
+                        "account_name": account_name,
+                        "company": company,
+                        "parent_account": parent_link,
+                        "root_type": root_type,
+                        "report_type": report_type,
+                        "account_type": child.get("account_type"),
+                        "account_category": child.get("account_category"),
+                        "is_group": cls.identify_group(child),
+                        "account_number": number or None,
+                        "tax_rate": child.get("tax_rate"),
+                        "account_currency": currency,
+                    }
+                )
+                link_by_key[key] = link_name
+                walk(child, key, root_type)
+
+        walk(template, root=True)
+        return records
 
     def module(self) -> types.ModuleType:
         site = self
@@ -155,7 +345,7 @@ class FakeWizardFrappe:
             site.ops.append(("is_setup_complete",))
             return site.setup_complete
 
-        def _matches(row, filters):
+        def matches(row: dict[str, object], filters: dict[str, object] | None) -> bool:
             for key, expected in (filters or {}).items():
                 actual = row.get(key)
                 if isinstance(expected, tuple):
@@ -163,58 +353,72 @@ class FakeWizardFrappe:
                     if operator == "is" and operand == "not set":
                         if actual not in (None, ""):
                             return False
-                    else:  # pragma: no cover - the scripted filters stay explicit
+                    else:
                         return False
                 elif actual != expected:
                     return False
             return True
 
+        def projection(rows: list[dict[str, object]], fields: list[str] | None):
+            if fields is None:
+                return [dict(row) for row in rows]
+            return [{field: row[field] for field in fields if field in row} for row in rows]
+
         def get_all(doctype, fields=None, filters=None, limit=None, **kw):
-            site.ops.append(("get_all", doctype))
+            site.ops.append(("get_all", doctype, tuple(fields or ()), dict(filters or {})))
             if doctype == "Company":
                 rows = [{"name": name} for name in site.companies]
             elif doctype == "Fiscal Year":
-                rows = [{"name": row["name"]} for row in site.fiscal_years if _matches(row, filters)]
+                rows = [row for row in site.fiscal_years if matches(row, filters)]
             elif doctype == "Account":
-                rows = [{"root_type": row["root_type"]} for row in site.accounts if _matches(row, filters)]
+                site.account_query_fields = list(fields or [])
+                rows = [row for row in site.accounts if matches(row, filters)]
             else:
                 raise AssertionError(f"unexpected get_all: {doctype}")
-            return rows[: int(limit)] if limit is not None else rows
+            if limit is not None:
+                rows = rows[: int(limit)]
+            return projection(rows, fields)
 
         def get_value(doctype, name, field=None, as_dict=False):
             site.ops.append(("get_value", doctype, name, field))
             if doctype == "Company":
-                if name not in site.companies:
-                    return None
-                if as_dict:
-                    return dict(site.companies[name])
+                row = site.companies.get(name) if isinstance(name, str) else None
+            elif doctype == "Language":
+                row = None
+                if isinstance(name, dict):
+                    row = next(
+                        (
+                            value
+                            for value in site.languages.values()
+                            if all(value.get(key) == expected for key, expected in name.items())
+                        ),
+                        None,
+                    )
+                else:
+                    row = site.languages.get(str(name))
+            else:
+                raise AssertionError(f"unexpected get_value: {doctype}, {name}")
+            if row is None:
                 return None
-            if doctype == "Language":
-                # get_language_code: the Language doctype's name (its primary key) is the code
-                # the System Settings store, so a lookup by language_name returns that code
-                # (frappe@314dec4 setup_wizard.get_language_code).
-                if isinstance(name, dict) and set(name) == {"language_name"}:
-                    return site.languages.get(str(name["language_name"]))
-                return None
-            raise AssertionError(f"unexpected get_value: {doctype}, {name}")
+            if isinstance(field, (tuple, list)):
+                selected = {key: row[key] for key in field if key in row}
+                return selected if as_dict else tuple(selected.get(key) for key in field)
+            if as_dict:
+                return dict(row)
+            return row.get(field) if field else None
 
         def get_single_value(doctype, field):
             site.ops.append(("get_single_value", doctype, field))
-            assert doctype == "System Settings", f"unexpected get_single_value: {doctype}"
+            assert doctype == "System Settings"
             return site.system_settings.get(field)
 
         def get_attr(path):
             site.ops.append(("get_attr", path))
             if path == "frappe.desk.page.setup_wizard.setup_wizard.setup_complete":
-
                 def complete_wizard(args):
                     site.wizard_args = dict(args)
                     site.ops.append(("setup_complete", dict(args)))
-                    # The real wizard marks the installed apps' setup complete: the fake models
-                    # that too, so the post-verification sees the state the wizard left.
                     site.setup_complete = True
-                    # erpnext@316a03a install_company: the Fiscal Year with the exact dates and
-                    # the Company carrying the selected chart_of_accounts template.
                     site.fiscal_years = [
                         {
                             "name": f"FY {args.get('fy_start_date', '')[:4]}",
@@ -223,28 +427,39 @@ class FakeWizardFrappe:
                             "is_disabled": 0,
                         }
                     ]
+                    name = str(args.get("company_name"))
+                    currency = str(args.get("currency"))
                     site.companies = {
-                        str(args.get("company_name")): company_row(
+                        name: company_row(
                             abbr=str(args.get("company_abbr")),
-                            default_currency=str(args.get("currency")),
+                            default_currency=currency,
                             country=str(args.get("country")),
                             chart_of_accounts=str(args.get("chart_of_accounts")),
                         )
                     }
-                    # The Company's own controller generates the Account tree from the selected
-                    # template (erpnext@316a03a Company.on_update -> create_default_accounts).
-                    site.accounts = chart_accounts_for(str(args.get("chart_of_accounts")))
-                    # frappe@314dec4 update_system_settings: the time zone is stored as given,
-                    # the language is stored as its code.
+                    site.accounts = site.chart_accounts_for(
+                        str(args.get("chart_of_accounts")), name, currency
+                    )
+                    language_row = site.languages[str(args.get("language"))]
                     site.system_settings.update(
                         {
                             "time_zone": str(args.get("timezone")),
-                            "language": site.languages.get(str(args.get("language")), "en"),
+                            "language": str(language_row["language_code"]),
                         }
                     )
                     return {"status": "ok"}
-
                 return complete_wizard
+            if path == "frappe.utils.momentjs.get_all_timezones":
+                return lambda: ["Africa/Cairo", "Europe/Berlin", "UTC"]
+            chart_module = "erpnext.accounts.doctype.account.chart_of_accounts.chart_of_accounts."
+            if path == chart_module + "get_chart":
+                return lambda name: site.chart_template(name)
+            if path == chart_module + "identify_is_group":
+                return site.identify_group
+            if path == chart_module + "get_chart_metadata_fields":
+                return site.chart_metadata_fields
+            if path == chart_module + "add_suffix_if_duplicate":
+                return site.add_suffix_if_duplicate
             raise AssertionError(f"unexpected get_attr: {path}")
 
         module = types.ModuleType("frappe")
@@ -253,31 +468,26 @@ class FakeWizardFrappe:
         module.get_attr = get_attr
         module.db = types.SimpleNamespace(
             commit=lambda: site.ops.append(("commit",)),
+            exists=lambda doctype, name: (
+                name in site.countries if doctype == "Country"
+                else name in site.currencies if doctype == "Currency"
+                else False
+            ),
             get_value=get_value,
             get_single_value=get_single_value,
         )
         return module
 
 
-def standard_root_accounts(company: str = COMPANY) -> list[dict[str, str]]:
-    """The root Account rows erpnext's standard chart generates for a Company."""
-    return [
-        {"company": company, "parent_account": "", "is_group": 1, "root_type": root}
-        for root in ("Asset", "Liability", "Equity", "Income", "Expense")
-    ]
+def standard_root_accounts(company: str = COMPANY) -> list[dict[str, object]]:
+    """Compatibility helper for the complete pinned Standard fixture."""
+    return FakeWizardFrappe.chart_accounts_for("Standard", company)
 
 
-def chart_accounts_for(chart: str, company: str = COMPANY) -> list[dict[str, str]]:
-    """The root Account rows the pinned chart template produces for a Company."""
-    roots = (
-        ("Asset", "Liability", "Equity", "Income", "Expense")
-        if chart == "Standard"
-        else ("Asset", "Liability", "Income", "Expense")
-    )
-    return [
-        {"company": company, "parent_account": "", "is_group": 1, "root_type": root}
-        for root in roots
-    ]
+def chart_accounts_for(
+    chart: str, company: str = COMPANY, currency: str = "EGP"
+) -> list[dict[str, object]]:
+    return FakeWizardFrappe.chart_accounts_for(chart, company, currency)
 
 
 def run_wizard(
@@ -583,9 +793,10 @@ def test_a_manually_set_up_site_is_verified_only_for_what_can_be_established() -
         companies={COMPANY: company_row()},
         environ=environ,
     )
-    assert error is None, error
-    assert "PASS ERPNext initial setup is complete" in output
-    assert "Could NOT be independently verified" in output
+    assert isinstance(error, SystemExit) and error.code == 3
+    assert "PARTIAL ERPNext setup prerequisites exist" in output
+    assert "Could NOT be independently verified" not in output
+    assert "PARTIAL" in output and "PASS ERPNext initial setup is complete" not in output
     for name in ("chart of accounts", "fiscal year dates", "timezone", "language"):
         assert name in output
 
@@ -625,8 +836,8 @@ def test_a_partial_expected_configuration_verifies_only_the_supplied_values() ->
         companies={COMPANY: company_row()},
         environ=environ,
     )
-    assert error is None, error
-    assert "Could NOT be independently verified" in output
+    assert isinstance(error, SystemExit) and error.code == 3
+    assert "PARTIAL ERPNext setup prerequisites exist" in output
     assert "timezone" in output and "language" in output and "chart of accounts" in output
     assert "fiscal year dates" not in output
 
