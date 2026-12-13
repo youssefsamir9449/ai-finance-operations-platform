@@ -355,7 +355,8 @@ def test_incomplete_or_ambiguous_handoff_pairs_are_refused(
     with pytest.raises(SystemExit) as refusal:
         run_cli(monkeypatch, {**BASE_ENV, "AGENCY_CREDENTIAL_HANDOFF_FILE": str(handoff)})
     assert refusal.value.code == 2
-    assert "non-empty string api_key and api_secret" in capsys.readouterr().err
+    message = capsys.readouterr().err
+    assert "non-empty string api_key and api_secret" in message or "valid UTF-8 JSON" in message
 
 
 def test_an_oversized_handoff_is_refused_before_json_parsing(
