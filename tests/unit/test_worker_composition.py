@@ -42,6 +42,67 @@ def test_a_deployment_cannot_start_with_an_implicit_empty_registry(environment):
     assert "durable customer registry" in str(exc.value)
 
 
+@pytest.mark.parametrize("environment", [Environment.PRODUCTION, Environment.STAGING])
+def test_deployed_worker_refuses_to_skip_the_agency_credential_separation_check(environment):
+    deployed_settings = settings(
+        environment,
+        agency_frappe={
+            "base_url": "https://agency.example.test",
+            "company": "Agency Studio LLC",
+            "integration_user": "finplat-agency@example.test",
+        },
+    )
+    with pytest.raises(ConfigurationError) as exc:
+        build_activities(deployed_settings, registry=registry())
+    assert "explicit credential source" in str(exc.value)
+
+
+@pytest.mark.parametrize("environment", [Environment.PRODUCTION, Environment.STAGING])
+def test_deployed_worker_requires_the_designated_agency_integration_user(environment):
+    deployed_settings = settings(
+        environment,
+        agency_frappe={
+            "base_url": "https://agency.example.test",
+            "secret_path": "platform/agency-frappe",
+            "company": "Agency Studio LLC",
+        },
+    )
+    with pytest.raises(ConfigurationError) as exc:
+        build_activities(deployed_settings, registry=registry())
+    assert "integration_user" in str(exc.value)
+
+
+def test_deployed_worker_requires_explicit_direct_credential_policy(monkeypatch):
+    from finance_platform.integrations.openbao.client import OpenBaoClient, SecretRecord
+    from pydantic import SecretStr
+
+    monkeypatch.setattr(
+        OpenBaoClient,
+        "read_kv",
+        lambda self, path: SecretRecord(
+            path=path,
+            version=1,
+            values={
+                "api_key": SecretStr("customer-key"),
+                "api_secret": SecretStr("customer-secret"),
+            },
+        ),
+    )
+    disallowed = settings(
+        Environment.STAGING,
+        agency_frappe={
+            "base_url": "https://agency.example.test",
+            "api_key": "agency-key",
+            "api_secret": "agency-secret",
+            "company": "Agency Studio LLC",
+            "integration_user": "finplat-agency@example.test",
+        },
+    )
+    with pytest.raises(ConfigurationError) as exc:
+        build_activities(disallowed, registry=registry())
+    assert "direct Agency credentials are disabled" in str(exc.value)
+
+
 @pytest.mark.parametrize("environment", [Environment.LOCAL, Environment.CI])
 def test_local_and_ci_may_compose_an_in_memory_registry(environment):
     acts = build_activities(settings(environment))
