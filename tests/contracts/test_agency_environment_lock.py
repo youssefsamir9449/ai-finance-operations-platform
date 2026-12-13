@@ -1,6 +1,7 @@
 """Structural checks on the Agency Site environment lock.
 
-`apps.lock.json` pins three applications. Application commits alone do not make a Bench reproducible:
+`apps.lock.json` pins four applications (three git checkouts and one in-repository package).
+Application commits alone do not make a Bench reproducible:
 the interpreter, the Bench CLI, the database, the cache, Node, the package manager and the operating
 system decide what actually gets installed. `environment.lock.json` pins those, and these tests keep
 it honest: exact versions, digests where a digest exists, versions that satisfy the constraints the
@@ -15,6 +16,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -26,6 +28,7 @@ ROOT = Path(__file__).resolve().parents[2]
 AGENCY = ROOT / "deploy" / "agency-site"
 sys.path.insert(0, str(AGENCY))
 import runtime_validation as runtime  # noqa: E402  (the Agency validator lives beside the lock)
+import extension_digest  # noqa: E402  (the one digest implementation the lock references)
 APP_LOCK_PATH = AGENCY / "apps.lock.json"
 ENVIRONMENT_LOCK_PATH = AGENCY / "environment.lock.json"
 README_PATH = AGENCY / "README.md"
@@ -208,7 +211,13 @@ def test_the_javascript_lockfiles_belong_to_the_pinned_application_commits() -> 
     app_lock = load_app_lock()
     apps = app_lock["apps"]
     assert isinstance(apps, list)
-    pinned = {str(app["name"]): str(app["sha"]) for app in apps if isinstance(app, dict)}
+    # Only the git-checkout applications ship JavaScript lockfiles; the in-repository extension
+    # package has no frontend and is content-verified by sha256 instead.
+    pinned = {
+        str(app["name"]): str(app["sha"])
+        for app in apps
+        if isinstance(app, dict) and "repository" in app
+    }
     pinned["frappe"] = str(section(section(app_lock, "bench"), "frappe")["sha"])
 
     lockfiles = manager["lockfiles"]
@@ -594,6 +603,19 @@ def expected_application_values() -> list[str]:
     return values
 
 
+def expected_extension_values() -> list[str]:
+    """The locked extension's name, version, sha256 and Frappe contract, in lock order."""
+    apps = load_app_lock()
+    by_name = {text(item["name"]): item for item in records(apps["apps"])}
+    extension = mapping(by_name["finance_platform_staging"])
+    return [
+        text(extension["name"]),
+        text(extension["version"]),
+        text(extension["sha256"]),
+        text(extension["frappe_dependency"]),
+    ]
+
+
 def expected_environment_values() -> list[str]:
     """Interpreter, Bench, database, cache, Node and package manager, in provision.sh order."""
     env = load(ENVIRONMENT_LOCK_PATH)
@@ -633,14 +655,19 @@ def test_validate_script_extracts_every_lock_value_it_needs() -> None:
     result = run_extraction(body, APP_LOCK_PATH, ENVIRONMENT_LOCK_PATH)
     assert result.returncode == 0, result.stderr
 
-    apps = expected_application_values()
+    apps = load_app_lock()
+    frappe = mapping(mapping(apps["bench"])["frappe"])
+    by_name = {text(item["name"]): item for item in records(apps["apps"])}
+    extension_values = expected_extension_values()
     env_values = expected_environment_values()
     values = result.stdout.splitlines()
-    assert len(values) == 9
+    assert len(values) == 14
     assert values == [
-        apps[1],
-        apps[3],
-        apps[5],
+        text(frappe["sha"]),
+        text(frappe["version"]),
+        text(mapping(by_name["erpnext"])["sha"]),
+        text(mapping(by_name["crm"])["sha"]),
+        *extension_values,
         env_values[0],
         env_values[1],
         env_values[4],
@@ -649,7 +676,7 @@ def test_validate_script_extracts_every_lock_value_it_needs() -> None:
         env_values[3],
     ]
     # The Redis pin lives under services.cache in the lock; this is the value the runtime check compares.
-    assert values[8] == "8.6.10"
+    assert values[13] == "8.6.10"
 
 
 def test_provision_script_extracts_every_lock_value_it_needs() -> None:
@@ -659,11 +686,20 @@ def test_provision_script_extracts_every_lock_value_it_needs() -> None:
     assert result.returncode == 0, result.stderr
 
     apps = expected_application_values()
+    extension_values = expected_extension_values()
     env_values = expected_environment_values()
     values = result.stdout.splitlines()
-    assert len(values) == 12
-    assert values == [*apps, *env_values]
-    assert values[9] == "8.6.10"
+    assert len(values) == 15
+    assert values == [
+        *apps,
+        # The extension's name, version and sha256; provisioning verifies the staged artifact
+        # against the sha256 and the installed app against the version.
+        extension_values[0],
+        extension_values[1],
+        extension_values[2],
+        *env_values,
+    ]
+    assert values[12] == "8.6.10"
 
 
 def test_lock_extraction_fails_when_a_field_is_missing_or_mis_referenced(tmp_path: Path) -> None:
@@ -689,6 +725,79 @@ def test_lock_extraction_fails_when_a_field_is_missing_or_mis_referenced(tmp_pat
         misreferenced = run_extraction(stale, APP_LOCK_PATH, ENVIRONMENT_LOCK_PATH)
         assert misreferenced.returncode != 0, f"{name} still reads services.redis"
         assert "KeyError" in misreferenced.stderr, name
+
+
+# -- the locked Agency extension -----------------------------------------------
+EXTENSION_SOURCE = ROOT / "deploy" / "site-extension"
+
+
+def extension_lock_entry() -> dict[str, object]:
+    apps = load_app_lock()
+    by_name = {text(item["name"]): mapping(item) for item in records(apps["apps"])}
+    return mapping(by_name["finance_platform_staging"])
+
+
+def test_the_extension_lock_entry_pins_the_in_repository_app_package() -> None:
+    """The extension is a first-class locked app, not a directory anyone may copy loosely."""
+    entry = extension_lock_entry()
+    assert text(entry["name"]) == "finance_platform_staging"
+    assert EXACT_VERSION.fullmatch(text(entry["version"])), "the lock pins an exact version"
+    assert re.fullmatch(r"[0-9a-f]{64}", text(entry["sha256"])), "the lock pins a sha256 digest"
+    assert "deploy/site-extension" in text(entry["source"])
+    assert text(entry["python_requirement"]) == ">=3.10"
+    # The Frappe compatibility range is the packaging contract, and both supported deployments'
+    # Frappe versions must satisfy it: the Agency pin exactly, and the declared range generally.
+    contract = text(entry["frappe_dependency"])
+    assert contract == ">=15.0.0,<17.0.0"
+    frappe = mapping(mapping(mapping(load_app_lock())["bench"])["frappe"])
+    assert satisfies(text(frappe["version"]), contract), "the Agency Frappe pin must be in-contract"
+    package = (EXTENSION_SOURCE / "pyproject.toml").read_text(encoding="utf-8")
+    assert f'frappe = "{contract}"' in package, "pyproject must declare the same range"
+    assert f'name = "{text(entry["name"])}"' in package
+    # The extension's own version is the lock's version, read from the one authoritative place.
+    init = (EXTENSION_SOURCE / "finance_platform_staging" / "__init__.py").read_text(encoding="utf-8")
+    assert f'__version__ = "{text(entry["version"])}"' in init
+    # ERPNext and CRM are required on the Agency Site before the extension is installed there.
+    assert sorted(str(app) for app in entry["required_apps"]) == ["crm", "erpnext"]
+    assert "agency-site-only" in text(entry["scope"])
+
+
+def test_the_lock_sha256_is_the_real_content_digest_of_the_extension(tmp_path: Path) -> None:
+    """CI recomputes the digest from the committed source; a drifted lock fails the suite."""
+    entry = extension_lock_entry()
+    assert extension_digest.extension_content_digest(EXTENSION_SOURCE) == text(entry["sha256"])
+
+    # The digest tool itself must fail closed on a checkout that is not the locked artifact.
+    tampered_root = tmp_path / "site-extension"
+    shutil.copytree(EXTENSION_SOURCE, tampered_root)
+    (tampered_root / "finance_platform_staging" / "__init__.py").write_text(
+        '__version__ = "9.9.9"\n', encoding="utf-8"
+    )
+    assert extension_digest.extension_content_digest(tampered_root) != text(entry["sha256"])
+    tool = subprocess.run(
+        [sys.executable, str(AGENCY / "extension_digest.py"), str(tampered_root), "--verify", text(entry["sha256"])],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert tool.returncode == 2
+    assert "digest mismatch" in tool.stderr
+
+    # A .git directory in a staged copy does not change the content identity the lock pins.
+    staged = tmp_path / "staged"
+    shutil.copytree(EXTENSION_SOURCE, staged)
+    (staged / ".git").mkdir()
+    (staged / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+    assert extension_digest.extension_content_digest(staged) == text(entry["sha256"])
+
+
+def test_the_extension_declares_no_required_apps_hook_but_the_agency_lock_orders_it() -> None:
+    """The same package serves the ERPNext-less Frappe 15 staging Site, so its hooks declare no
+    required apps; the Agency lock and provisioning order carry the dependency instead."""
+    hooks = (EXTENSION_SOURCE / "finance_platform_staging" / "hooks.py").read_text(encoding="utf-8")
+    assert "required_apps" not in hooks
+    notes = mapping(mapping(load_app_lock())["agency_site_extension"])
+    assert "install_order_note" in notes and "no_silent_upgrade" in notes
 
 
 def test_agency_provisioning_is_lock_driven_and_keeps_customer_sites_separate() -> None:
@@ -721,8 +830,23 @@ def test_agency_provisioning_is_lock_driven_and_keeps_customer_sites_separate() 
         "innodb_snapshot_isolation",
         "AGENCY_APPLY_CRM_SETTINGS",
         '\"${AGENCY_APPLY_CRM_SETTINGS:-0}\" != \"1\"',
+        # The locked extension is a staged, checksum-verified Bench app installed after CRM.
+        'EXTENSION_DIGEST_TOOL=',
+        "extension_digest.py",
+        'bench get-app --skip-assets',
+        "stage_extension_app",
+        "verify_extension_app",
+        'bench --site "$AGENCY_SITE" install-app "$EXTENSION_NAME"',
     ):
         assert required in script, f"provisioning must include {required!r}"
+
+    # The locked extension is installed only after ERPNext and CRM, and one migration runs after
+    # all three apps are on the Site.
+    erpnext_install = script.index('bench --site "$AGENCY_SITE" install-app erpnext')
+    crm_install = script.index('bench --site "$AGENCY_SITE" install-app crm')
+    extension_install = script.index('bench --site "$AGENCY_SITE" install-app "$EXTENSION_NAME"')
+    migrate = script.index('bench --site "$AGENCY_SITE" migrate')
+    assert erpnext_install < crm_install < extension_install < migrate
 
     # Existing Sites are validated, never silently migrated or overwritten on a rerun.
     existing_site_branch = script.split('if [[ -e "$SITE_CONFIG" ]]; then', 1)[1].split(
@@ -731,8 +855,14 @@ def test_agency_provisioning_is_lock_driven_and_keeps_customer_sites_separate() 
     assert "list-apps" in existing_site_branch
     assert "migrate" not in existing_site_branch
     assert "install-app" not in existing_site_branch
+    # An existing Site missing the locked extension is refused, not silently given it.
+    assert 'frappe erpnext crm "$EXTENSION_NAME"' in existing_site_branch
     assert "drop-database" not in script
-    assert "rm -rf" not in script
+    # The only rm -rf calls remove the script's own disposable staging directory: once when the
+    # staged copy fails its digest verification, once after the successful get-app clone.
+    assert script.count("rm -rf") == 2
+    assert 'rm -rf "$EXTENSION_STAGE_ROOT"' in script
+    assert 'rm -rf "$staged_root"' in script
     assert "git reset --hard" not in script
     assert "git submodule" not in script
     assert "apps/crm" in script
@@ -758,8 +888,25 @@ def test_agency_real_site_validator_checks_crm_runtime_and_http_route() -> None:
         "platform_crm_contact",
         "platform_operation_key",
         # The staging extension's origin claim is a provisioning prerequisite: the Site must carry
-        # it, and the validator must check for it without calling it.
-        "finance_platform_staging.customer_origin.claim_origin",
+        # it, and the validator must check for it without calling it. The method name is reached
+        # through the lock-provided app name, so the f-string path is the check.
+        "customer_origin.claim_origin",
+        # The extension is verified as an installed runtime dependency, not a mere import:
+        # Bench registration, exact locked version in the module and the distribution, the
+        # running Frappe satisfying both the lock and the declared compatibility range, InnoDB
+        # storage and the request-transaction prerequisites of the row lock.
+        "sites/apps.txt",
+        "importlib.metadata",
+        "AGENCY_EXTENSION_NAME",
+        "AGENCY_EXTENSION_VERSION",
+        "AGENCY_EXTENSION_SHA256",
+        "AGENCY_EXTENSION_FRAPPE_DEPENDENCY",
+        "AGENCY_EXPECTED_FRAPPE_VERSION",
+        "extension_digest.py",
+        "information_schema.tables",
+        "tabCustomer",
+        "@@session.autocommit",
+        "In_transaction",
         "curl",
         "HTTP_STATUS",
         "REPO_ROOT",
@@ -772,6 +919,11 @@ def test_agency_real_site_validator_checks_crm_runtime_and_http_route() -> None:
         "@@innodb_snapshot_isolation",
     ):
         assert required in validator, f"real-Site validator must check {required!r}"
+
+    # The validator is read-only about the endpoint: its presence is proven, and the claim that a
+    # race was run is explicitly reserved for the self-hosted live test.
+    assert "claim(" not in validator
+    assert "not a concurrency claim" in validator or "NOT a concurrency claim" in validator
 
 
 def test_provisioning_enforces_platform_and_live_redis_before_site_creation() -> None:
