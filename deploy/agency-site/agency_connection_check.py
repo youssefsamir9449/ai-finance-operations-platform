@@ -91,39 +91,99 @@ def _expected_versions() -> dict[str, str]:
 
 
 def _handoff_pair() -> tuple[str, str] | None:
-    """The handoff file's credential pair, or None when no handoff file is named.
+    """Read one safely opened, bounded handoff file, or None when none is named.
 
-    The file is the provisioning step's restricted operator handoff: it must exist and it must be
-    mode 0600. A file with broader permissions is refused rather than read, because reading it
-    would make the check the place a leaked secret got used.
+    Validation and content reads use the same descriptor. Path-based is_file/stat/read_text
+    checks are deliberately avoided: they follow symlinks and leave a replacement race between
+    validation and use.
     """
     path = os.environ.get("AGENCY_CREDENTIAL_HANDOFF_FILE", "").strip()
     if not path:
         return None
-    file = Path(path)
-    if not file.is_file():
-        _refuse(
-            f"the credential handoff file {path} named by AGENCY_CREDENTIAL_HANDOFF_FILE "
-            "does not exist; rerun the activation step that generates it"
-        )
-    mode = stat.S_IMODE(file.stat().st_mode)
-    if mode != 0o600:
-        _refuse(
-            f"the credential handoff file {path} has mode {oct(mode)}; it must be 0600"
-        )
+
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
     try:
-        pair = json.loads(file.read_text(encoding="utf-8"))
-    except ValueError as exc:
-        _refuse(f"the credential handoff file {path} is not valid JSON: {exc}")
+        descriptor = os.open(path, flags)
+    except OSError as exc:
+        reason = (
+            "is a symbolic link"
+            if exc.errno == getattr(os, "ELOOP", 40)
+            else "does not exist"
+            if exc.errno == getattr(os, "ENOENT", 2)
+            else "could not be opened safely"
+        )
+        _refuse(
+            f"the credential handoff file {path} {reason}; use the original restricted "
+            "0600 regular file from the activation step"
+        )
+
+    try:
+        information = os.fstat(descriptor)
+        if not stat.S_ISREG(information.st_mode):
+            _refuse(
+                f"the credential handoff file {path} is not a regular file; "
+                "symbolic links, FIFOs and directories are refused"
+            )
+        mode = stat.S_IMODE(information.st_mode)
+        if mode != 0o600:
+            _refuse(
+                f"the credential handoff file {path} has mode {oct(mode)}; it must be 0600"
+            )
+        if information.st_uid != os.getuid():
+            _refuse(
+                f"the credential handoff file {path} is owned by uid {information.st_uid}, "
+                f"not the current operator uid {os.getuid()}"
+            )
+
+        maximum_bytes = 16 * 1024
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(descriptor, min(4096, maximum_bytes + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > maximum_bytes:
+                _refuse(
+                    f"the credential handoff file {path} exceeds the {maximum_bytes}-byte limit"
+                )
+    except OSError:
+        _refuse(f"the credential handoff file {path} could not be read safely")
+    finally:
+        os.close(descriptor)
+
+    def unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        result: dict[str, object] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate JSON field")
+            result[key] = value
+        return result
+
+    try:
+        payload = b"".join(chunks).decode("utf-8")
+        pair = json.loads(payload, object_pairs_hook=unique_object)
+    except (UnicodeDecodeError, ValueError, TypeError):
+        _refuse(f"the credential handoff file {path} does not contain valid UTF-8 JSON")
     if (
         not isinstance(pair, dict)
-        or not str(pair.get("api_key") or "").strip()
-        or not str(pair.get("api_secret") or "").strip()
+        or set(pair) != {"api_key", "api_secret"}
+        or not isinstance(pair.get("api_key"), str)
+        or not isinstance(pair.get("api_secret"), str)
+        or not pair["api_key"].strip()
+        or not pair["api_secret"].strip()
     ):
         _refuse(
-            f"the credential handoff file {path} does not hold both an api_key and an api_secret"
+            f"the credential handoff file {path} must contain non-empty string api_key "
+            "and api_secret fields only"
         )
-    return str(pair["api_key"]), str(pair["api_secret"])
+    return pair["api_key"], pair["api_secret"]
 
 
 def _openbao_reader() -> Any:
