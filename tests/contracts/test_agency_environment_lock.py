@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -26,6 +28,14 @@ README_PATH = AGENCY / "README.md"
 EXACT_VERSION = re.compile(r"\d+\.\d+\.\d+")
 SHA1 = re.compile(r"[0-9a-f]{40}")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+# The scripts turn the two lock files into a flat list of values with an inline python program.
+# Reading that program out and running it is what proves the script resolves the real lock schema;
+# grepping the script text for a key path proves nothing about the extraction it performs.
+LOCK_EXTRACTION = re.compile(
+    r"mapfile -t LOCK_VALUES < <\(python3\.14 - \"\$APP_LOCK\" \"\$ENV_LOCK\" <<'PY'\n"
+    r"(?P<body>.*?)\nPY\n\)",
+    re.DOTALL,
+)
 
 
 def load(path: Path) -> dict[str, object]:
@@ -251,6 +261,130 @@ def test_the_readme_documents_the_environment_lock_and_how_to_verify_it() -> Non
     assert "Debian system packages" in readme
 
 
+def mapping(value: object) -> dict[str, object]:
+    assert isinstance(value, dict)
+    return value
+
+
+def text(value: object) -> str:
+    assert isinstance(value, str)
+    return value
+
+
+def records(value: object) -> list[dict[str, object]]:
+    assert isinstance(value, list)
+    return [mapping(item) for item in value]
+
+
+def expected_application_values() -> list[str]:
+    """Frappe, ERPNext and CRM ref and sha, in the order provision.sh prints them."""
+    apps = load_app_lock()
+    frappe = mapping(mapping(apps["bench"])["frappe"])
+    by_name = {text(item["name"]): item for item in records(apps["apps"])}
+    values = [text(frappe["ref"]), text(frappe["sha"])]
+    for name in ("erpnext", "crm"):
+        values.append(text(by_name[name]["ref"]))
+        values.append(text(by_name[name]["sha"]))
+    return values
+
+
+def expected_environment_values() -> list[str]:
+    """Interpreter, Bench, database, cache, Node and package manager, in provision.sh order."""
+    env = load(ENVIRONMENT_LOCK_PATH)
+    bench_runtime = mapping(env["bench_runtime"])
+    services = mapping(env["services"])
+    return [
+        text(mapping(bench_runtime["python"])["version"]),
+        text(mapping(bench_runtime["bench_cli"])["version"]),
+        text(mapping(services["database"])["version"]),
+        text(mapping(services["cache"])["version"]),
+        text(mapping(env["node"])["version"]),
+        text(mapping(env["javascript_package_manager"])["version"]),
+    ]
+
+
+def extraction_block(script: str) -> str:
+    match = LOCK_EXTRACTION.search(script)
+    assert match is not None, "the script must read its lock values with an inline python program"
+    return match.group("body")
+
+
+def run_extraction(
+    body: str, app_lock: Path, environment_lock: Path
+) -> "subprocess.CompletedProcess[str]":
+    return subprocess.run(
+        [sys.executable, "-", str(app_lock), str(environment_lock)],
+        input=body,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+
+def test_validate_script_extracts_every_lock_value_it_needs() -> None:
+    """The validator resolves the committed lock schema, in the order its positional reads expect."""
+    body = extraction_block((AGENCY / "validate.sh").read_text(encoding="utf-8"))
+    result = run_extraction(body, APP_LOCK_PATH, ENVIRONMENT_LOCK_PATH)
+    assert result.returncode == 0, result.stderr
+
+    apps = expected_application_values()
+    env_values = expected_environment_values()
+    values = result.stdout.splitlines()
+    assert len(values) == 9
+    assert values == [
+        apps[1],
+        apps[3],
+        apps[5],
+        env_values[0],
+        env_values[1],
+        env_values[4],
+        env_values[5],
+        env_values[2],
+        env_values[3],
+    ]
+    # The Redis pin lives under services.cache in the lock; this is the value the runtime check compares.
+    assert values[8] == "8.6.10"
+
+
+def test_provision_script_extracts_every_lock_value_it_needs() -> None:
+    """Provisioning resolves the same lock schema, in the order its positional reads expect."""
+    body = extraction_block((AGENCY / "provision.sh").read_text(encoding="utf-8"))
+    result = run_extraction(body, APP_LOCK_PATH, ENVIRONMENT_LOCK_PATH)
+    assert result.returncode == 0, result.stderr
+
+    apps = expected_application_values()
+    env_values = expected_environment_values()
+    values = result.stdout.splitlines()
+    assert len(values) == 12
+    assert values == [*apps, *env_values]
+    assert values[9] == "8.6.10"
+
+
+def test_lock_extraction_fails_when_a_field_is_missing_or_mis_referenced(tmp_path: Path) -> None:
+    """A missing or wrong lock path must fail loudly instead of yielding a short value list."""
+    env = load(ENVIRONMENT_LOCK_PATH)
+    services = dict(mapping(env["services"]))
+    cache = dict(mapping(services["cache"]))
+    cache.pop("version")
+    services["cache"] = cache
+    env["services"] = services
+    incomplete_lock = tmp_path / "environment.lock.json"
+    incomplete_lock.write_text(json.dumps(env), encoding="utf-8")
+
+    for name in ("validate.sh", "provision.sh"):
+        body = extraction_block((AGENCY / name).read_text(encoding="utf-8"))
+
+        missing = run_extraction(body, APP_LOCK_PATH, incomplete_lock)
+        assert missing.returncode != 0, f"{name} accepted a lock without the cache version"
+        assert "KeyError" in missing.stderr, name
+
+        stale = body.replace('["services"]["cache"]', '["services"]["redis"]')
+        assert stale != body, f"{name} must read the cache version from the lock"
+        misreferenced = run_extraction(stale, APP_LOCK_PATH, ENVIRONMENT_LOCK_PATH)
+        assert misreferenced.returncode != 0, f"{name} still reads services.redis"
+        assert "KeyError" in misreferenced.stderr, name
+
+
 def test_agency_provisioning_is_lock_driven_and_keeps_customer_sites_separate() -> None:
     app_lock = load_app_lock()
     customer_sites = app_lock["customer_sites"]
@@ -334,6 +468,9 @@ def test_provisioning_enforces_platform_and_live_redis_before_site_creation() ->
     assert script.index(redis) < script.index(site_create)
     assert 'print(env["services"]["cache"]["version"])' in script
     assert 'env["services"]["redis"]["version"]' not in script
+    validator = (AGENCY / "validate.sh").read_text(encoding="utf-8")
+    assert 'print(env["services"]["cache"]["version"])' in validator
+    assert 'env["services"]["redis"]["version"]' not in validator
 
 
 def test_new_site_crm_settings_remain_pending_without_explicit_opt_in() -> None:

@@ -57,7 +57,7 @@ print(env["bench_runtime"]["bench_cli"]["version"])
 print(env["node"]["version"])
 print(env["javascript_package_manager"]["version"])
 print(env["services"]["database"]["version"])
-print(env["services"]["redis"]["version"])
+print(env["services"]["cache"]["version"])
 PY
 )
 if [[ "${#LOCK_VALUES[@]}" -ne 9 ]]; then
