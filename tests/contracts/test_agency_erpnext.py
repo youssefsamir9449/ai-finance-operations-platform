@@ -124,6 +124,28 @@ def test_a_customer_needs_exactly_one_legal_crm_identity():
     assert site.requests == []
 
 
+def test_a_customer_found_by_identity_that_carries_the_other_identity_is_refused():
+    """An existing record with both identity kinds is not adopted while its conflict stays on it."""
+    site = site_with_doctypes()
+    site.rows[CUSTOMER].append(
+        {
+            "name": "CUST-MIXED",
+            "customer_name": "Acme Trading LLC",
+            "customer_type": "Company",
+            "platform_crm_organization": "CRM-ORG-0001",
+            "platform_crm_contact": "CONTACT-0001",
+        }
+    )
+    with pytest.raises(AgencyRequestRefused) as refused:
+        agency(site).ensure_customer("Acme Trading LLC", crm_organization="CRM-ORG-0001")
+    assert "one legal CRM record" in str(refused.value)
+    # Nothing was written and neither field was cleared.
+    assert site.writes() == []
+    row = site.rows[CUSTOMER][0]
+    assert row["platform_crm_organization"] == "CRM-ORG-0001"
+    assert row["platform_crm_contact"] == "CONTACT-0001"
+
+
 def test_a_customer_type_is_derived_from_the_legal_identity_not_chosen():
     """An Organization identity creates a Company Customer and a Contact identity an Individual."""
     site = site_with_doctypes()

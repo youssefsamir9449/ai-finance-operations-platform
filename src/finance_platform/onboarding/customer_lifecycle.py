@@ -59,6 +59,7 @@ from finance_platform.domain.integration_mappings import (
     MappingError,
 )
 from finance_platform.integrations.erpnext.agency import (
+    CUSTOMER_CONTACT_FIELD,
     CUSTOMER_ORGANIZATION_FIELD,
     AgencyErpNext,
 )
@@ -167,8 +168,11 @@ class CustomerLifecycle:
         # 2. Resolve or create the Customer by the legal identity, verifying what is adopted.
         customer = self._resolve_customer(named, identity, deal_name)
 
-        # 3. Customer-side links, verified before the Deal is touched.
+        # 3. Customer-side links, verified before the Deal is touched. The origin is claimed
+        #    atomically first, so a request that loses it to a Deal of another legal party has
+        #    written nothing yet; only then is a legacy Customer's identity field completed.
         origin = self._record_origin(customer, deal_name, identity)
+        self._complete_identity(customer, identity)
 
         # 4. The Deal's link to the Customer, verified.
         self._crm.link_customer(deal_name, customer)
@@ -292,19 +296,32 @@ class CustomerLifecycle:
 
         The Customer's own record is read first, so a reference to a Customer that does not exist
         fails as a missing record instead of being read as a link. Its Customer type must match the
-        identity's kind. Then the identity: the matching identity field on the record when it carries
-        one, else the Deal it records as its origin when that Deal belongs to the same legal party,
-        else the registry binding the platform itself wrote. A matching display name is not one of
-        the proofs, and neither is a bare non-empty `crm_deal` string: the originating Deal is read
-        from the CRM, it must belong to the same legal party, and its own `erpnext_customer`
-        back-reference must either be missing (repairable, once everything else is verified) or
-        name this same Customer.
+        identity's kind. A Customer is then exactly one kind of legal party, which is checked
+        before anything else about the identity is trusted: the identity field of the other kind
+        must be empty, so a record carrying both a CRM Organization and a CRM Contact - or the
+        wrong one for its type - is refused rather than repaired by erasing a field. The matching
+        identity field, when the record carries one, must hold exactly the identity that was
+        asked for; the alternatives for a record without it are the Deal it records as its origin,
+        when that Deal belongs to the same legal party, and the registry binding the platform
+        itself wrote. A matching display name is not one of the proofs, and neither is a bare
+        non-empty `crm_deal` string: the originating Deal is read from the CRM, it must belong to
+        the same legal party, and its own `erpnext_customer` back-reference must either be missing
+        (repairable, once everything else is verified) or name this same Customer.
         """
         view = self._agency.read_customer_identity(customer)
         if view.customer_type != identity.customer_type:
             raise CustomerLinkConflict(
                 f"customer {customer} is a {view.customer_type or 'blank'} Customer, not the "
                 f"{identity.customer_type} this legal identity requires"
+            )
+        opposite = view.crm_contact if identity.kind == "company" else view.crm_organization
+        if opposite:
+            raise CustomerLinkConflict(
+                f"customer {customer} carries "
+                f"{CUSTOMER_CONTACT_FIELD if identity.kind == 'company' else CUSTOMER_ORGANIZATION_FIELD} "
+                f"{opposite!r} while being verified as a {identity.customer_type} of "
+                f"{identity.value!r}; a Customer is one kind of legal party, and the conflicting "
+                "field is refused rather than erased"
             )
         recorded = (
             view.crm_organization if identity.kind == "company" else view.crm_contact
@@ -404,11 +421,8 @@ class CustomerLifecycle:
             candidate = found.pop()
             self._verify_customer(candidate, identity, registry_confirmed=bool(named))
             # A Customer created before the identity field existed is adopted through its
-            # originating Deal; the identity field is completed only after that proof.
-            if identity.kind == "company":
-                self._agency.link_customer_organization(candidate, identity.organization)
-            else:
-                self._agency.link_customer_contact(candidate, identity.contact)
+            # originating Deal or the registry binding; the identity field is completed only after
+            # the origin is settled, in `_complete_identity`.
             return candidate
         record = (
             self._agency.ensure_customer(identity.display, crm_organization=identity.organization)
@@ -420,37 +434,58 @@ class CustomerLifecycle:
         self._verify_customer(record.name, identity, registry_confirmed=True)
         return record.name
 
-    def _record_origin(self, customer: str, deal: str, identity: _LegalIdentity) -> str:
-        """The Deal the Customer records as its origin, writing it only when it records none.
+    def _complete_identity(self, customer: str, identity: _LegalIdentity) -> None:
+        """Complete a legacy Customer's missing identity reference, once, after its origin is settled.
 
-        A Customer that already records this Deal is done. One that records another Deal of the
-        same legal party keeps the original origin, because that is what the field means; the
-        recorded Deal is read from the CRM to prove it belongs to the same legal party, and the
-        answer is never assumed. A missing back-reference on that originating Deal is repaired only
-        after this proof; a conflicting one is a refusal, because overwriting it would attach the
-        Deal to a Customer it does not name.
+        A Customer adopted through its originating Deal or the registry binding may predate the
+        identity fields; this writes the reference its verified identity requires. It is called
+        after `_record_origin`, so a request that loses the origin race to a Deal of another legal
+        party has already been refused and never reaches this write. The link methods write only an
+        empty field and refuse a conflicting value, so a concurrent request of the same identity
+        converges on the same value and nothing is overwritten.
+        """
+        if identity.kind == "company":
+            self._agency.link_customer_organization(customer, identity.organization)
+        else:
+            self._agency.link_customer_contact(customer, identity.contact)
+
+    def _record_origin(self, customer: str, deal: str, identity: _LegalIdentity) -> str:
+        """The Customer's immutable originating Deal, established through one atomic claim.
+
+        The assignment is a single Site-side conditional operation, not a pre-read followed by a
+        PUT: two concurrent provisioning requests for one legal identity would otherwise both read
+        an empty `crm_deal` and each overwrite the other's origin. The claim answers with the
+        persisted origin - this request's Deal, the Deal a concurrent request committed first, or
+        the origin an earlier run established on a repeat - and it never replaces an origin that
+        exists.
+
+        A claim that returns this request's Deal is done. A claim that returns another Deal is a
+        concurrent winner of the same legal Customer, not a conflict: the winning Deal is read from
+        the CRM and must belong to the same legal party - the same Organization, or a Deal of no
+        Organization whose single primary Contact is the expected one - and the winner is kept. A
+        Deal of another legal party is refused without further writes. The winning origin's own
+        `erpnext_customer` back-reference is repaired when it is genuinely missing, after the
+        identity is proven; a reference naming a different Customer is a refusal, because
+        overwriting it would attach the Deal to a Customer it does not name.
         """
         if not self._agency.customer_deal_link_supported():
             return deal
-        recorded = self._agency.customer_deal_link(customer)
-        if not recorded:
-            self._agency.link_customer_to_deal(customer, deal)
-            return deal
-        if recorded == deal:
-            return recorded
-        origin = self._crm.get_deal(recorded)
+        claim = self._agency.claim_customer_origin(customer, deal)
+        if claim.origin == deal:
+            return claim.origin
+        origin = self._crm.get_deal(claim.origin)
         self._require_same_legal_customer(customer, origin, identity)
         if not origin.erpnext_customer:
             # The originating Deal's back-reference is missing and the relationship is proven, so
             # the reference is completed rather than left half-linked.
-            self._crm.link_customer(recorded, customer)
+            self._crm.link_customer(claim.origin, customer)
         elif origin.erpnext_customer != customer:
             raise CustomerLinkConflict(
-                f"customer {customer} records Deal {recorded!r} as its origin, but that Deal names "
+                f"customer {customer} records Deal {claim.origin!r} as its origin, but that Deal names "
                 f"ERPNext Customer {origin.erpnext_customer!r}; the reciprocal references disagree "
                 "and neither is overwritten"
             )
-        return recorded
+        return claim.origin
 
     def _remember(
         self, record: CustomerRecord, identity: _LegalIdentity, origin: str, customer: str

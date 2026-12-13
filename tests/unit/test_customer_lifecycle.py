@@ -62,6 +62,7 @@ from finance_platform.security.authorization import AgencyAuthorizer, AgencyCont
 from finance_platform.storage.sql_registry import SqlClientRegistry
 from tests.frappe_fake import (
     COMPLETE_READ_PATH,
+    CUSTOMER_ORIGIN_CLAIM_PATH,
     FakeFrappeSite,
     frappe_metadata_missing_field_response,
 )
@@ -1218,6 +1219,190 @@ def test_a_company_origin_deal_of_another_organization_is_refused(tmp_path):
     assert recorded.crm_deal == ""
 
 
+# -- 13c: one Customer, one identity kind --------------------------------
+def test_a_company_customer_that_also_carries_a_crm_contact_is_refused(tmp_path):
+    """`platform_crm_organization` matches, `platform_crm_contact` is populated: refuse, erase nothing."""
+    fake = site()
+    deal_row(fake)[ERP_NEXT_CUSTOMER_FIELD] = "CUST-MIXED"
+    fake.rows[CUSTOMER].append(
+        {
+            "name": "CUST-MIXED",
+            "customer_name": CUSTOMER_NAME,
+            "customer_type": "Company",
+            "crm_deal": "",
+            CUSTOMER_ORGANIZATION_FIELD: ORGANIZATION,
+            CUSTOMER_CONTACT_FIELD: OTHER_CONTACT,
+        }
+    )
+    registry = registry_with_customer(tmp_path)
+
+    with pytest.raises(CustomerLinkConflict) as refused:
+        provision(fake, registry)
+
+    assert "one kind of legal party" in str(refused.value)
+    assert CUSTOMER_CONTACT_FIELD in str(refused.value)
+    # Neither field was cleared and no conflicting relationship was rewritten.
+    assert customer_writes(fake) == []
+    row = customer_rows(fake)[0]
+    assert row[CUSTOMER_ORGANIZATION_FIELD] == ORGANIZATION
+    assert row[CUSTOMER_CONTACT_FIELD] == OTHER_CONTACT
+    assert row["crm_deal"] == ""
+    recorded = registry.get(CUSTOMER_ID).agency
+    assert recorded.erpnext_customer == ""
+    assert recorded.crm_deal == ""
+
+
+def test_an_individual_customer_that_also_carries_a_crm_organization_is_refused(tmp_path):
+    fake = individual_site()
+    deal_row(fake, PERSON_DEAL)[ERP_NEXT_CUSTOMER_FIELD] = "CUST-MIXED"
+    fake.rows[CUSTOMER].append(
+        {
+            "name": "CUST-MIXED",
+            "customer_name": "Nadia Person",
+            "customer_type": "Individual",
+            "crm_deal": "",
+            CUSTOMER_CONTACT_FIELD: CONTACT,
+            CUSTOMER_ORGANIZATION_FIELD: ORGANIZATION,
+        }
+    )
+    registry = registry_with_customer(tmp_path)
+
+    with pytest.raises(CustomerLinkConflict) as refused:
+        provision_individual(fake, registry)
+
+    assert "one kind of legal party" in str(refused.value)
+    assert CUSTOMER_ORGANIZATION_FIELD in str(refused.value)
+    assert customer_writes(fake) == []
+    row = customer_rows(fake)[0]
+    assert row[CUSTOMER_CONTACT_FIELD] == CONTACT
+    assert row[CUSTOMER_ORGANIZATION_FIELD] == ORGANIZATION
+    recorded = registry.get(CUSTOMER_ID).agency
+    assert recorded.erpnext_customer == ""
+    assert recorded.crm_deal == ""
+
+
+def test_the_opposite_identity_field_is_refused_even_with_a_confirming_registry_binding(tmp_path):
+    """A registry binding the platform wrote does not rescue a Customer that claims two kinds."""
+    fake = site()
+    deal_row(fake)[ERP_NEXT_CUSTOMER_FIELD] = "CUST-MIXED"
+    fake.rows[CUSTOMER].append(
+        {
+            "name": "CUST-MIXED",
+            "customer_name": CUSTOMER_NAME,
+            "customer_type": "Company",
+            "crm_deal": "",
+            CUSTOMER_ORGANIZATION_FIELD: ORGANIZATION,
+            CUSTOMER_CONTACT_FIELD: OTHER_CONTACT,
+        }
+    )
+    registry = registry_with_customer(tmp_path)
+    current = registry.get(CUSTOMER_ID)
+    registry.add(
+        replace(
+            current,
+            agency=AgencyReferences(
+                crm_organization=ORGANIZATION, erpnext_customer="CUST-MIXED"
+            ),
+        )
+    )
+
+    with pytest.raises(CustomerLinkConflict) as refused:
+        provision(fake, registry)
+
+    assert "one kind of legal party" in str(refused.value)
+    assert customer_writes(fake) == []
+    row = customer_rows(fake)[0]
+    assert row[CUSTOMER_ORGANIZATION_FIELD] == ORGANIZATION
+    assert row[CUSTOMER_CONTACT_FIELD] == OTHER_CONTACT
+
+
+def test_a_company_customer_that_carries_only_a_contact_identity_is_refused(tmp_path):
+    """Customer type and identity field disagree: the record is not repaired into a Company."""
+    fake = site()
+    deal_row(fake)[ERP_NEXT_CUSTOMER_FIELD] = "CUST-TYPED-ONLY"
+    fake.rows[CUSTOMER].append(
+        {
+            "name": "CUST-TYPED-ONLY",
+            "customer_name": CUSTOMER_NAME,
+            "customer_type": "Company",
+            "crm_deal": "",
+            CUSTOMER_ORGANIZATION_FIELD: "",
+            CUSTOMER_CONTACT_FIELD: CONTACT,
+        }
+    )
+    registry = registry_with_customer(tmp_path)
+
+    with pytest.raises(CustomerLinkConflict) as refused:
+        provision(fake, registry)
+
+    assert "one kind of legal party" in str(refused.value)
+    assert customer_writes(fake) == []
+    row = customer_rows(fake)[0]
+    assert row[CUSTOMER_CONTACT_FIELD] == CONTACT
+    assert row[CUSTOMER_ORGANIZATION_FIELD] == ""
+
+
+def test_a_customer_with_no_identity_kind_at_all_still_needs_its_proof(tmp_path):
+    """The one-kind rule does not loosen the no-proof refusal: an unidentifiable Customer stays unadopted.
+
+    This is the legacy half of the matrix: a Customer whose identity fields are both empty is
+    adopted only through the full proof chain - Customer type, its originating Deal's existence and
+    legal identity, that Deal's reciprocal reference, the opposite field being empty - and here the
+    proof does not exist, so nothing is written.
+    """
+    fake = site()
+    deal_row(fake)[ERP_NEXT_CUSTOMER_FIELD] = "CUST-BARE"
+    fake.rows[CUSTOMER].append(
+        {
+            "name": "CUST-BARE",
+            "customer_name": CUSTOMER_NAME,
+            "customer_type": "Company",
+            "crm_deal": "",
+            CUSTOMER_ORGANIZATION_FIELD: "",
+            CUSTOMER_CONTACT_FIELD: "",
+        }
+    )
+    registry = registry_with_customer(tmp_path)
+
+    with pytest.raises(CustomerLinkConflict) as refused:
+        provision(fake, registry)
+
+    assert "reconcile it by hand" in str(refused.value)
+    assert customer_writes(fake) == []
+    recorded = registry.get(CUSTOMER_ID).agency
+    assert recorded.erpnext_customer == ""
+
+
+def test_a_legacy_customer_is_completed_only_after_its_full_proof(tmp_path):
+    """The legacy adoption that remains: no identity field, an origin that proves the party.
+
+    The proof chain runs in order - Customer type, the originating Deal's existence, the Deal's
+    actual legal identity, its reciprocal reference, the opposite field empty - and only then is the
+    missing identity reference completed on the Customer record.
+    """
+    fake = site()
+    fake.rows[CUSTOMER].append(
+        {
+            "name": "CUST-LEGACY",
+            "customer_name": CUSTOMER_NAME,
+            "customer_type": "Company",
+            "crm_deal": DEAL,
+            CUSTOMER_ORGANIZATION_FIELD: "",
+            CUSTOMER_CONTACT_FIELD: "",
+        }
+    )
+    registry = registry_with_customer(tmp_path)
+
+    returned = provision(fake, registry)
+
+    assert returned.agency.erpnext_customer == "CUST-LEGACY"
+    row = customer_rows(fake)[0]
+    # The identity reference was completed; the opposite field stayed empty.
+    assert row[CUSTOMER_ORGANIZATION_FIELD] == ORGANIZATION
+    assert row[CUSTOMER_CONTACT_FIELD] == ""
+    assert deal_row(fake)[ERP_NEXT_CUSTOMER_FIELD] == "CUST-LEGACY"
+
+
 def test_the_registry_refuses_an_individual_deal_for_a_recorded_company(tmp_path):
     fake = individual_site()
     registry = registry_with_customer(tmp_path)
@@ -1595,3 +1780,577 @@ def test_the_open_native_path_adopts_a_customer_by_display_name_alone(tmp_path):
     deal_row(fake, OTHER_DEAL)[ERP_NEXT_CUSTOMER_FIELD] = ""
     with pytest.raises(NativeCreateRefused):
         upstream_check_customer_for_deal(fake, OTHER_DEAL, sync_enabled=False)
+
+
+# -- 17: concurrent origin assignment, against the fake-Site row lock -----------
+# These are contract tests against the Site double in tests/frappe_fake.py: the claim handler
+# serialises under one lock the way the documented endpoint does inside one row-locked
+# transaction. They are deterministic evidence about the platform's request sequence and its
+# adoption rules; they are NOT proof of live MariaDB row-lock or unique-index behaviour, which
+# remains part of the disposable Bench acceptance run.
+
+
+class _RacyCustomerUpdateSite(FakeFrappeSite):
+    """Holds every plain `Customer.crm_deal` PUT until all racing writers have arrived.
+
+    A plain PUT is the non-atomic write the claim replaced. The barrier reproduces, deterministically,
+    the window in which two check-then-write requests have both read an empty field and are both
+    about to write it: whichever PUT lands second overwrites the first request's origin. The origin
+    claim sends no such PUT, so under the fixed implementation the barrier never opens.
+    """
+
+    def __init__(self, barrier: threading.Barrier) -> None:
+        super().__init__()
+        self._barrier = barrier
+        self.racy_puts: list[tuple[str, dict[str, Any]]] = []
+
+    def _update(self, doctype: str, name: str, payload: dict[str, Any]) -> Any:
+        if doctype == CUSTOMER and "crm_deal" in payload:
+            self.racy_puts.append((name, dict(payload)))
+            self._barrier.wait(timeout=10)
+        return super()._update(doctype, name, payload)
+
+
+def _origin_claim_posts(fake: FakeFrappeSite) -> list[Any]:
+    return [
+        payload
+        for method, path, _params, payload in fake.requests
+        if method == "POST" and path == CUSTOMER_ORIGIN_CLAIM_PATH
+    ]
+
+
+def _run_threads(*targets: Any) -> tuple[list[Any], list[BaseException]]:
+    """Run the given callables in real threads and collect results and failures in order."""
+    results: list[Any] = []
+    failures: list[BaseException] = []
+
+    def run(target: Any) -> None:
+        try:
+            results.append(target())
+        except BaseException as exc:  # noqa: BLE001 - the test reports what escaped
+            failures.append(exc)
+
+    threads = [threading.Thread(target=run, args=(target,)) for target in targets]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+    assert not any(thread.is_alive() for thread in threads), "a concurrent attempt did not finish"
+    return results, failures
+
+
+def test_two_concurrent_company_deals_for_one_organization_keep_one_origin(tmp_path):
+    """Two Deals of one Organization provision concurrently: one origin, two links, no overwrite."""
+    fake = _RacyCustomerUpdateSite(threading.Barrier(2))
+    _populate(fake)
+    fake.rows[CUSTOMER] = [
+        {
+            "name": "CUST-ORG",
+            "customer_name": CUSTOMER_NAME,
+            "customer_type": "Company",
+            "crm_deal": "",
+            CUSTOMER_ORGANIZATION_FIELD: ORGANIZATION,
+        }
+    ]
+    registry = registry_with_customer(tmp_path)
+
+    results, failures = _run_threads(
+        lambda: provision(fake, registry),
+        lambda: provision(fake, registry, deal=OTHER_DEAL),
+    )
+
+    assert not failures, failures
+    assert len(customer_rows(fake)) == 1
+    row = customer_rows(fake)[0]
+    # Exactly one Deal became the origin, it is one of the two, and it survived both requests.
+    winner = str(row["crm_deal"])
+    assert winner in {DEAL, OTHER_DEAL}
+    # The fixed implementation never sends a plain crm_deal PUT: the race window is closed.
+    assert fake.racy_puts == []
+    # Both Deals link to the same Customer, and both results name the same origin.
+    assert deal_row(fake, DEAL)[ERP_NEXT_CUSTOMER_FIELD] == "CUST-ORG"
+    assert deal_row(fake, OTHER_DEAL)[ERP_NEXT_CUSTOMER_FIELD] == "CUST-ORG"
+    origins = {result.agency.crm_deal for result in results}
+    assert origins == {winner}
+    assert {result.agency.erpnext_customer for result in results} == {"CUST-ORG"}
+    # Neither request overwrote the other's legal identity.
+    assert row[CUSTOMER_ORGANIZATION_FIELD] == ORGANIZATION
+    assert row.get(CUSTOMER_CONTACT_FIELD) in (None, "")
+    # The registry recorded the winning origin.
+    assert registry.get(CUSTOMER_ID).agency.crm_deal == winner
+
+
+def test_two_concurrent_individual_deals_for_one_contact_keep_one_origin(tmp_path):
+    """Two Deals of one Contact provision concurrently: one Individual Customer, one origin."""
+    fake = _RacyCustomerUpdateSite(threading.Barrier(2))
+    _populate(fake)
+    fake.rows[CRM_CONTACT] = [
+        {"name": CONTACT, "first_name": "Nadia", "last_name": "Person"}
+    ]
+    fake.rows[CRM_DEAL].append(
+        {
+            "name": PERSON_DEAL,
+            "organization": "",
+            "status": "New",
+            "contacts": [{"contact": CONTACT, "full_name": "Nadia Person", "is_primary": 1}],
+        }
+    )
+    fake.rows[CRM_DEAL].append(
+        {
+            "name": OTHER_PERSON_DEAL,
+            "organization": "",
+            "status": "New",
+            "contacts": [{"contact": CONTACT, "full_name": "Nadia Person", "is_primary": 1}],
+        }
+    )
+    fake.rows[CUSTOMER] = [
+        {
+            "name": "CUST-IND",
+            "customer_name": "Nadia Person",
+            "customer_type": "Individual",
+            "crm_deal": "",
+            CUSTOMER_CONTACT_FIELD: CONTACT,
+        }
+    ]
+    registry = registry_with_customer(tmp_path)
+
+    results, failures = _run_threads(
+        lambda: provision_individual(fake, registry, deal=PERSON_DEAL),
+        lambda: provision_individual(fake, registry, deal=OTHER_PERSON_DEAL),
+    )
+
+    assert not failures, failures
+    assert len(customer_rows(fake)) == 1
+    row = customer_rows(fake)[0]
+    winner = str(row["crm_deal"])
+    assert winner in {PERSON_DEAL, OTHER_PERSON_DEAL}
+    assert fake.racy_puts == []
+    assert person_deal_row(fake, PERSON_DEAL)[ERP_NEXT_CUSTOMER_FIELD] == "CUST-IND"
+    assert person_deal_row(fake, OTHER_PERSON_DEAL)[ERP_NEXT_CUSTOMER_FIELD] == "CUST-IND"
+    assert {result.agency.crm_deal for result in results} == {winner}
+    assert {result.agency.erpnext_customer for result in results} == {"CUST-IND"}
+    assert row[CUSTOMER_CONTACT_FIELD] == CONTACT
+    assert row.get(CUSTOMER_ORGANIZATION_FIELD) in (None, "")
+    assert registry.get(CUSTOMER_ID).agency.crm_deal == winner
+
+
+def test_two_concurrent_claims_of_one_empty_origin_establish_it_once(tmp_path):
+    """Two attempts to establish the same origin on an empty Customer: one write, two answers."""
+    fake = _RacyCustomerUpdateSite(threading.Barrier(2))
+    _populate(fake)
+    fake.rows[CUSTOMER] = [
+        {
+            "name": "CUST-SAME",
+            "customer_name": CUSTOMER_NAME,
+            "customer_type": "Company",
+            "crm_deal": "",
+            CUSTOMER_ORGANIZATION_FIELD: ORGANIZATION,
+        }
+    ]
+    registry = registry_with_customer(tmp_path)
+
+    results, failures = _run_threads(
+        lambda: provision(fake, registry),
+        lambda: provision(fake, registry),
+    )
+
+    assert not failures, failures
+    assert len(customer_rows(fake)) == 1
+    assert customer_rows(fake)[0]["crm_deal"] == DEAL
+    assert fake.racy_puts == []
+    # Both attempts claimed through the Site-side operation, and the origin did not change.
+    assert len(_origin_claim_posts(fake)) == 2
+    assert {result.agency.crm_deal for result in results} == {DEAL}
+    assert {result.agency.erpnext_customer for result in results} == {"CUST-SAME"}
+    assert registry.get(CUSTOMER_ID).agency.crm_deal == DEAL
+
+
+def test_two_concurrent_organizations_never_share_a_customer(tmp_path):
+    """Two Organizations provisioning at once get two Customers; no origin or identity is shared."""
+    fake = _UniqueIdentitySite(threading.Barrier(2))
+    fake.rows[CRM_DEAL] = [
+        {"name": DEAL, "organization": ORGANIZATION, "status": "New"},
+        {"name": OTHER_DEAL, "organization": OTHER_ORGANIZATION, "status": "New"},
+    ]
+    fake.rows[CUSTOMER] = []
+    fake.rows[CRM_SETTINGS] = [
+        {
+            "name": CRM_SETTINGS,
+            "enabled": 1,
+            "create_customer_on_status_change": 0,
+            "is_erpnext_in_different_site": 0,
+        }
+    ]
+    fake.rows[ERPNEXT_CRM_SYNC_SETTINGS] = [
+        {"name": ERPNEXT_CRM_SYNC_SETTINGS, ERPNEXT_CRM_SYNC_FIELD: 0}
+    ]
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    registry_a = registry_with_customer(tmp_path / "a", customer_id="cust-a")
+    registry_b = registry_with_customer(tmp_path / "b", customer_id="cust-b")
+
+    results, failures = _run_threads(
+        lambda: provision(
+            fake,
+            registry_a,
+            customer_id="cust-a",
+        ),
+        lambda: provision(
+            fake,
+            registry_b,
+            customer_id="cust-b",
+            organization=OTHER_ORGANIZATION,
+            deal=OTHER_DEAL,
+        ),
+    )
+
+    assert not failures, failures
+    rows = customer_rows(fake)
+    assert len(rows) == 2
+    # One Customer per Organization, never one shared record and never a swapped origin.
+    by_organization = {str(row[CUSTOMER_ORGANIZATION_FIELD]): row for row in rows}
+    assert set(by_organization) == {ORGANIZATION, OTHER_ORGANIZATION}
+    assert by_organization[ORGANIZATION]["crm_deal"] == DEAL
+    assert by_organization[OTHER_ORGANIZATION]["crm_deal"] == OTHER_DEAL
+    assert results[0].agency.erpnext_customer != results[1].agency.erpnext_customer
+    for row in rows:
+        assert row.get(CUSTOMER_CONTACT_FIELD) in (None, "")
+
+
+def test_two_concurrent_contacts_never_share_an_individual_customer(tmp_path):
+    """Two Contacts provisioning at once get two Individual Customers, each with its own origin."""
+    fake = _UniqueIdentitySite(threading.Barrier(2))
+    fake.rows[CRM_CONTACT] = [
+        {"name": CONTACT, "first_name": "Nadia", "last_name": "Person"},
+        {"name": OTHER_CONTACT, "first_name": "Someone", "last_name": "Else"},
+    ]
+    fake.rows[CRM_DEAL] = [
+        {
+            "name": PERSON_DEAL,
+            "organization": "",
+            "status": "New",
+            "contacts": [{"contact": CONTACT, "full_name": "Nadia Person", "is_primary": 1}],
+        },
+        {
+            "name": OTHER_PERSON_DEAL,
+            "organization": "",
+            "status": "New",
+            "contacts": [{"contact": OTHER_CONTACT, "full_name": "Someone Else", "is_primary": 1}],
+        },
+    ]
+    fake.rows[CUSTOMER] = []
+    fake.rows[CRM_SETTINGS] = [
+        {
+            "name": CRM_SETTINGS,
+            "enabled": 1,
+            "create_customer_on_status_change": 0,
+            "is_erpnext_in_different_site": 0,
+        }
+    ]
+    fake.rows[ERPNEXT_CRM_SYNC_SETTINGS] = [
+        {"name": ERPNEXT_CRM_SYNC_SETTINGS, ERPNEXT_CRM_SYNC_FIELD: 0}
+    ]
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    registry_a = registry_with_customer(tmp_path / "a", customer_id="cust-a")
+    registry_b = registry_with_customer(tmp_path / "b", customer_id="cust-b")
+
+    results, failures = _run_threads(
+        lambda: provision_individual(fake, registry_a, customer_id="cust-a", deal=PERSON_DEAL),
+        lambda: provision_individual(
+            fake, registry_b, customer_id="cust-b", deal=OTHER_PERSON_DEAL
+        ),
+    )
+
+    assert not failures, failures
+    rows = customer_rows(fake)
+    assert len(rows) == 2
+    by_contact = {str(row[CUSTOMER_CONTACT_FIELD]): row for row in rows}
+    assert set(by_contact) == {CONTACT, OTHER_CONTACT}
+    assert by_contact[CONTACT]["crm_deal"] == PERSON_DEAL
+    assert by_contact[OTHER_CONTACT]["crm_deal"] == OTHER_PERSON_DEAL
+    assert results[0].agency.erpnext_customer != results[1].agency.erpnext_customer
+    for row in rows:
+        assert row.get(CUSTOMER_ORGANIZATION_FIELD) in (None, "")
+
+
+def test_a_concurrent_origin_claim_of_another_legal_identity_is_refused(tmp_path):
+    """A claim that loses to a Deal of another legal party refuses, and writes nothing of its own.
+
+    This is the deliberate stress setup: two platform registry bindings name one ERPNext Customer
+    for two different Organizations - inconsistent data the platform itself never creates - and two
+    requests provision two Deals of those Organizations at once. The origin claim must decide, and
+    the losing request must refuse before it has written the Customer's identity or linked its Deal.
+    """
+    fake = _RacyCustomerUpdateSite(threading.Barrier(2))
+    _populate(fake)
+    deal_row(fake, OTHER_DEAL)["organization"] = OTHER_ORGANIZATION
+    fake.rows[CUSTOMER] = [
+        {
+            "name": "CUST-SHARED",
+            "customer_name": CUSTOMER_NAME,
+            "customer_type": "Company",
+            "crm_deal": "",
+            CUSTOMER_ORGANIZATION_FIELD: "",
+        }
+    ]
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    registry_a = registry_with_customer(tmp_path / "a", customer_id="cust-a")
+    registry_a.add(
+        replace(
+            registry_a.get("cust-a"),
+            agency=AgencyReferences(crm_organization=ORGANIZATION, erpnext_customer="CUST-SHARED"),
+        )
+    )
+    registry_b = registry_with_customer(tmp_path / "b", customer_id="cust-b")
+    registry_b.add(
+        replace(
+            registry_b.get("cust-b"),
+            agency=AgencyReferences(
+                crm_organization=OTHER_ORGANIZATION, erpnext_customer="CUST-SHARED"
+            ),
+        )
+    )
+
+    results, failures = _run_threads(
+        lambda: provision(fake, registry_a, customer_id="cust-a"),
+        lambda: provision(
+            fake,
+            registry_b,
+            customer_id="cust-b",
+            organization=OTHER_ORGANIZATION,
+            deal=OTHER_DEAL,
+            customer_name="Another LLC",
+        ),
+    )
+
+    # Exactly one request won the origin and completed; the other refused on the identity check.
+    assert len(results) == 1, failures
+    assert len(failures) == 1
+    assert isinstance(failures[0], CustomerLinkConflict)
+    winner = results[0]
+    row = customer_rows(fake)[0]
+    winning_org = winner.agency.crm_organization
+    winning_deal = winner.agency.crm_deal
+    assert winning_org in {ORGANIZATION, OTHER_ORGANIZATION}
+    # The persisted origin is the winner's Deal and the identity matches it; nothing else was written.
+    assert row["crm_deal"] == winning_deal
+    assert row[CUSTOMER_ORGANIZATION_FIELD] == winning_org
+    assert row.get(CUSTOMER_CONTACT_FIELD) in (None, "")
+    # Both Deals belong to different Organizations, so exactly one is linked to the Customer.
+    linked = [
+        name
+        for name in (DEAL, OTHER_DEAL)
+        if str(deal_row(fake, name).get(ERP_NEXT_CUSTOMER_FIELD) or "") == "CUST-SHARED"
+    ]
+    assert linked == [winning_deal]
+    # The fixed implementation never sent a plain crm_deal PUT.
+    assert fake.racy_puts == []
+
+
+def test_a_timeout_after_the_claim_applied_reconciles_by_reading_without_a_second_claim(tmp_path):
+    """The claim was applied and lost its answer: reconciliation reads, it does not re-send."""
+    fake = _RacyCustomerUpdateSite(threading.Barrier(2))
+    _populate(fake)
+    fake.rows[CUSTOMER] = [
+        {
+            "name": "CUST-TIMEOUT",
+            "customer_name": CUSTOMER_NAME,
+            "customer_type": "Company",
+            "crm_deal": "",
+            CUSTOMER_ORGANIZATION_FIELD: ORGANIZATION,
+        }
+    ]
+    registry = registry_with_customer(tmp_path)
+
+    def apply_then_timeout(request: Any) -> Any:
+        payload = json.loads(request.content)
+        for row in fake.rows[CUSTOMER]:
+            if str(row.get("name")) == payload["customer"]:
+                row["crm_deal"] = payload["deal"]
+        raise httpx.TimeoutException("timed out after applying", request=request)
+
+    fake.overrides[CUSTOMER_ORIGIN_CLAIM_PATH] = apply_then_timeout
+
+    returned = provision(fake, registry)
+
+    # The claim POST happened exactly once: the timeout was reconciled by a read, not repeated.
+    assert len(_origin_claim_posts(fake)) == 1
+    assert returned.agency.crm_deal == DEAL
+    assert customer_rows(fake)[0]["crm_deal"] == DEAL
+    assert deal_row(fake)[ERP_NEXT_CUSTOMER_FIELD] == "CUST-TIMEOUT"
+    assert registry.get(CUSTOMER_ID).agency.crm_deal == DEAL
+
+
+def test_a_timeout_that_lost_the_write_repeats_the_claim_once_and_only_conditionally(tmp_path):
+    """The claim did not apply and lost its answer: one conditional re-claim, then success."""
+    fake = _RacyCustomerUpdateSite(threading.Barrier(2))
+    _populate(fake)
+    fake.rows[CUSTOMER] = [
+        {
+            "name": "CUST-TIMEOUT",
+            "customer_name": CUSTOMER_NAME,
+            "customer_type": "Company",
+            "crm_deal": "",
+            CUSTOMER_ORGANIZATION_FIELD: ORGANIZATION,
+        }
+    ]
+    registry = registry_with_customer(tmp_path)
+    attempts: list[int] = []
+
+    def timeout_then_answer_as_the_site(request: Any) -> Any:
+        attempts.append(1)
+        if len(attempts) > 1:
+            # The second attempt answers as the endpoint would: the field is still empty, so
+            # this claim applies it under the endpoint's own lock semantics.
+            payload = json.loads(request.content)
+            with fake._claim_lock:
+                row = next(
+                    row
+                    for row in fake.rows[CUSTOMER]
+                    if str(row.get("name")) == payload["customer"]
+                )
+                held = str(row.get("crm_deal") or "")
+                if held:
+                    return httpx.Response(
+                        200,
+                        json={
+                            "message": {
+                                "claimed": False,
+                                "crm_deal": held,
+                                "customer": payload["customer"],
+                            }
+                        },
+                    )
+                row["crm_deal"] = payload["deal"]
+                return httpx.Response(
+                    200,
+                    json={
+                        "message": {
+                            "claimed": True,
+                            "crm_deal": payload["deal"],
+                            "customer": payload["customer"],
+                        }
+                    },
+                )
+        raise httpx.TimeoutException("timed out before applying", request=request)
+
+    fake.overrides[CUSTOMER_ORIGIN_CLAIM_PATH] = timeout_then_answer_as_the_site
+
+    returned = provision(fake, registry)
+
+    # Two claim POSTs in total: the timed-out attempt, then the one conditional re-claim.
+    assert len(attempts) == 2
+    assert len(_origin_claim_posts(fake)) == 2
+    assert returned.agency.crm_deal == DEAL
+    assert customer_rows(fake)[0]["crm_deal"] == DEAL
+    assert deal_row(fake)[ERP_NEXT_CUSTOMER_FIELD] == "CUST-TIMEOUT"
+    assert registry.get(CUSTOMER_ID).agency.crm_deal == DEAL
+
+
+def test_a_failure_after_the_origin_was_established_replays_without_replacing_it(tmp_path):
+    """A Deal-link failure after the claim leaves the origin intact and safely replayable."""
+    fake = _RacyCustomerUpdateSite(threading.Barrier(2))
+    _populate(fake)
+    # A pre-existing Customer whose Deal link is about to fail, after the origin is claimed.
+    fake.rows[CUSTOMER] = [
+        {
+            "name": "CUST-DEAL-FAIL",
+            "customer_name": CUSTOMER_NAME,
+            "customer_type": "Company",
+            "crm_deal": "",
+            CUSTOMER_ORGANIZATION_FIELD: ORGANIZATION,
+        }
+    ]
+    registry = registry_with_customer(tmp_path)
+    deal_path = f"/api/resource/{CRM_DEAL}/{DEAL}"
+
+    def refuse_only_the_deal_write(request: Any) -> Any:
+        if request.method == "PUT":
+            return httpx.Response(500, json={"exc_type": "ServerError", "exception": "boom"})
+        # Reads of the Deal answer from the fake's rows, as the resource route would.
+        name = request.url.path.rstrip("/").split("/")[-1]
+        row = next(row for row in fake.rows[CRM_DEAL] if row["name"] == name)
+        return httpx.Response(200, json={"data": row})
+
+    fake.overrides[deal_path] = refuse_only_the_deal_write
+
+    with pytest.raises(Exception):
+        provision(fake, registry)
+
+    # The origin was established before the failed Deal link, and the registry recorded no binding.
+    assert customer_rows(fake)[0]["crm_deal"] == DEAL
+    assert registry.get(CUSTOMER_ID).agency.erpnext_customer == ""
+    assert registry.get(CUSTOMER_ID).agency.crm_deal == ""
+    claims_after_failure = len(_origin_claim_posts(fake))
+    assert claims_after_failure == 1
+    # The Deal was never linked by the failed attempt.
+    assert deal_row(fake).get(ERP_NEXT_CUSTOMER_FIELD) in (None, "")
+
+    del fake.overrides[deal_path]
+    replayed = provision(fake, registry)
+
+    # The replay claimed through the Site-side operation; the origin it returned is the one already
+    # persisted, and nothing replaced it.
+    assert len(_origin_claim_posts(fake)) == claims_after_failure + 1
+    assert replayed.agency.crm_deal == DEAL
+    assert customer_rows(fake)[0]["crm_deal"] == DEAL
+    assert len(customer_rows(fake)) == 1
+    assert deal_row(fake)[ERP_NEXT_CUSTOMER_FIELD] == replayed.agency.erpnext_customer
+
+
+def test_a_site_without_the_origin_endpoint_refuses_the_assignment_without_a_put_fallback(tmp_path):
+    """No staging extension, no fallback: the origin is never written by a read-then-PUT."""
+    fake = _RacyCustomerUpdateSite(threading.Barrier(2))
+    _populate(fake)
+    fake.customer_origin_claim_status = 404
+    registry = registry_with_customer(tmp_path)
+
+    with pytest.raises(AgencyRequestRefused) as refused:
+        provision(fake, registry)
+
+    assert "customer-origin endpoint" in str(refused.value)
+    # No plain crm_deal PUT was ever attempted, so the race window was never opened.
+    assert fake.racy_puts == []
+    # The Customer it created records no origin and the Deal is not linked...
+    [row] = customer_rows(fake)
+    assert row.get("crm_deal") in (None, "")
+    assert deal_row(fake).get(ERP_NEXT_CUSTOMER_FIELD) in (None, "")
+    # ...and the registry recorded no binding for a relationship the Site does not hold.
+    assert registry.get(CUSTOMER_ID).agency.erpnext_customer == ""
+    assert registry.get(CUSTOMER_ID).agency.crm_deal == ""
+
+
+def test_a_site_refusal_of_the_origin_claim_is_a_refused_provisioning(tmp_path):
+    fake = _RacyCustomerUpdateSite(threading.Barrier(2))
+    _populate(fake)
+    fake.customer_origin_claim_status = 403
+    registry = registry_with_customer(tmp_path)
+
+    with pytest.raises(AgencyRequestRefused) as refused:
+        provision(fake, registry)
+
+    assert "refused the origin claim" in str(refused.value)
+    assert fake.racy_puts == []
+    [row] = customer_rows(fake)
+    assert row.get("crm_deal") in (None, "")
+    assert deal_row(fake).get(ERP_NEXT_CUSTOMER_FIELD) in (None, "")
+    assert registry.get(CUSTOMER_ID).agency.erpnext_customer == ""
+
+
+def test_a_claim_for_a_customer_that_does_not_exist_is_a_missing_record(tmp_path):
+    fake = _RacyCustomerUpdateSite(threading.Barrier(2))
+    _populate(fake)
+    bound = agency(fake)
+
+    with pytest.raises(NotFoundError):
+        bound.claim_customer_origin("CUST-404", DEAL)
+
+    # Only the claim itself was sent; no resource route was written.
+    resource_writes = [
+        (method, path)
+        for method, path, _params, _payload in fake.requests
+        if method in {"POST", "PUT"} and path.startswith("/api/resource/")
+    ]
+    assert resource_writes == []

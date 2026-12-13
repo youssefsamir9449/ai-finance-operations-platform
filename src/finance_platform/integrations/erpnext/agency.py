@@ -61,6 +61,7 @@ from finance_platform.integrations.base import (
     MalformedResponse,
     NotFoundError,
     PermanentError,
+    TransientError,
     json_body,
 )
 from finance_platform.integrations.erpnext.completeness import (
@@ -162,6 +163,15 @@ CONDITIONAL_UPDATE_PATH = f"/api/method/{CONDITIONAL_UPDATE_METHOD}"
 #: The only complete-read operation. It is a named POST endpoint, not a general RPC facility.
 AGENCY_COMPLETE_READ_METHOD = "finance_platform_staging.agency_reads.complete_read"
 AGENCY_COMPLETE_READ_PATH = f"/api/method/{AGENCY_COMPLETE_READ_METHOD}"
+
+#: The origin claim: the one RPC that establishes a Customer's originating Deal. A pre-read
+#: followed by a PUT is not atomic - two provisioning requests for one legal identity can both read
+#: an empty `crm_deal` and each overwrite the other's origin - so the assignment happens in one
+#: Site-side transaction that locks the row, writes the field only when it is empty, and answers
+#: with the persisted value. Like the conditional update it is a named exception to "no RPC",
+#: written out in full and matched exactly, not a general escape hatch.
+CUSTOMER_ORIGIN_CLAIM_METHOD = "finance_platform_staging.customer_origin.claim_origin"
+CUSTOMER_ORIGIN_CLAIM_PATH = f"/api/method/{CUSTOMER_ORIGIN_CLAIM_METHOD}"
 
 #: The fields the Site-side conditional update may change on a Company-scoped document. Anything else
 #: is refused on this side and again on the Site, because a field list that lives in one place only is
@@ -514,6 +524,104 @@ class _AgencySiteClient(FrappeClient):
             },
         )
 
+    def _customer_origin_claim_request(
+        self, method: str, path: str, *, json: Any | None, **kw: Any
+    ) -> dict[str, Any]:
+        """The origin claim: one Site-side conditional assignment of a Customer's originating Deal.
+
+        Everything about the call is decided here, before it is built: the route is this exact path
+        and a POST, the request is exactly a customer name and a Deal name, and the write authority
+        is this transport's own. The endpoint changes no other field, no other DocType and nothing
+        at all when the Customer already records an origin.
+
+        The answer is the Site's report of the persisted record and is not taken on trust: it must
+        name the Customer that was asked for, carry a non-empty origin, and say whether this
+        request's Deal was the one written. A Site without the endpoint refuses the request (404
+        without a `DoesNotExistError` document refusal), which is reported as the operational
+        constraint it is - the origin is never assigned through a fallback read-then-PUT.
+        """
+        if str(method).upper() != "POST":
+            raise AgencyRequestRefused("origin claim", "the Site-side origin claim is a POST")
+        if not isinstance(json, Mapping):
+            raise AgencyRequestRefused(
+                "origin claim",
+                "the Site-side origin claim takes exactly a customer name and a deal name",
+            )
+        claim_json = cast("Mapping[str, Any]", json)
+        if set(claim_json) != {"customer", "deal"}:
+            raise AgencyRequestRefused(
+                "origin claim",
+                "the Site-side origin claim takes exactly a customer name and a deal name",
+            )
+        customer = str(claim_json.get("customer") or "")
+        deal = str(claim_json.get("deal") or "")
+        if not customer or not deal:
+            raise AgencyRequestRefused(
+                "origin claim", "the origin claim names the Customer and the Deal it came from"
+            )
+        self._authorize(self.WRITE_OPERATION)
+        payload = {"customer": customer, "deal": deal}
+        try:
+            response = super().request("POST", path, json=payload, **kw)
+        except NotFoundError as exc:
+            if getattr(exc, "code", None) == "DoesNotExistError":
+                # The Customer named in the claim does not exist; that is a missing record, not a
+                # missing endpoint, and it propagates as the not-found it is.
+                raise
+            raise AgencyRequestRefused(
+                "origin claim",
+                "the Site has no customer-origin endpoint "
+                f"({CUSTOMER_ORIGIN_CLAIM_METHOD}), so a Customer's originating Deal cannot be "
+                "established atomically here: a read followed by a PUT would let two requests "
+                "overwrite each other's origin. The Customer was not changed: deploy the staging "
+                "extension before provisioning a customer",
+            ) from exc
+        except ForbiddenError as exc:
+            raise AgencyRequestRefused(
+                "origin claim", f"the Site refused the origin claim: {exc}"
+            ) from exc
+        body = json_body(response, service=self.service, operation="origin claim")
+        message = cast("Mapping[str, Any]", body).get("message") if isinstance(body, Mapping) else None
+        if not isinstance(message, Mapping):
+            raise AgencyRequestRefused(
+                "origin claim",
+                "the Site's answer does not carry a result object, so nothing can be confirmed",
+            )
+        message = cast("Mapping[str, Any]", message)
+        answered = str(message.get("customer") or "")
+        if answered != customer:
+            raise AgencyRequestRefused(
+                "origin claim",
+                f"the Site answered for Customer {answered or 'none'!r}, not {customer!r}; the "
+                "claim is not the one this transport sent",
+            )
+        origin = message.get("crm_deal")
+        if not isinstance(origin, str) or not origin:
+            raise AgencyRequestRefused(
+                "origin claim",
+                f"the Site reported no persisted originating Deal on customer {customer}, so "
+                "nothing was established",
+            )
+        claimed = message.get("claimed")
+        if not isinstance(claimed, bool):
+            raise AgencyRequestRefused(
+                "origin claim",
+                f"the Site did not report whether the claim wrote customer {customer}'s origin",
+            )
+        if claimed and origin != deal:
+            raise AgencyRequestRefused(
+                "origin claim",
+                f"the Site claims to have written deal {origin!r} while this request asked for "
+                f"{deal!r}; the answer is not the claim that was sent",
+            )
+        return {"customer": customer, "crm_deal": origin, "claimed": claimed}
+
+    def claim_customer_origin(self, customer: str, deal: str) -> dict[str, Any]:
+        """Ask the Site to establish the originating Deal on one Customer, once."""
+        return self._customer_origin_claim_request(
+            "POST", CUSTOMER_ORIGIN_CLAIM_PATH, json={"customer": customer, "deal": deal}
+        )
+
     def _scoped_filters(self, filters: Sequence[Any] | None, operation: str) -> list[Any]:
         """The caller's filters plus the agency Company, never a caller's Company.
 
@@ -632,6 +740,8 @@ class _AgencySiteClient(FrappeClient):
             return self._conditional_update_request(method, path, json=json, **kw)
         if str(path) == AGENCY_COMPLETE_READ_PATH:
             return self._complete_read_request(method, path, json=json, **kw)
+        if str(path) == CUSTOMER_ORIGIN_CLAIM_PATH:
+            return self._customer_origin_claim_request(method, path, json=json, **kw)
         route = self._route(method, path)
         doctype = route.doctype
         operation = f"{route.operation} {doctype}"
@@ -809,6 +919,9 @@ class AgencySiteTransport:
     ) -> dict[str, Any]:
         return self.__site.conditional_company_update(doctype, name, values)
 
+    def claim_customer_origin(self, customer: str, deal: str) -> dict[str, Any]:
+        return self.__site.claim_customer_origin(customer, deal)
+
     def complete_documents(
         self,
         doctype: str,
@@ -881,6 +994,21 @@ class CustomerIdentityView:
     crm_organization: str = ""
     crm_contact: str = ""
     crm_deal: str = ""
+
+
+@dataclass(frozen=True)
+class CustomerOriginClaim:
+    """What one atomic origin claim established, read from the Site's persisted record.
+
+    `origin` is the Deal the Customer's locked row held when the Site's transaction ended - this
+    request's Deal when `claimed` is True, or the Deal a concurrent request committed first.
+    `claimed` is False for a concurrent winner and for a repeat of an origin already established,
+    because in both cases this request wrote nothing.
+    """
+
+    customer: str
+    origin: str
+    claimed: bool
 
 
 def _text(value: object, label: str, operation: str) -> str:
@@ -1212,7 +1340,9 @@ class AgencyErpNext:
 
         The verification every adoption goes through: the Customer must exist as a record (a missing
         one is a not-found refusal), its Customer type must be the kind its identity claims, and the
-        matching identity field must carry exactly the identity that was asked for. A name match
+        matching identity field must carry exactly the identity that was asked for. A Customer is
+        one kind of legal party, so a record whose identity field of the other kind is populated is
+        refused rather than adopted with its conflicting field still on it. A name match
         proves nothing and is not consulted.
         """
         view = self.read_customer_identity(customer)
@@ -1222,6 +1352,19 @@ class AgencyErpNext:
                 f"customer {customer} is a {view.customer_type or 'blank'} Customer, not the "
                 f"{expected_type} this CRM identity requires; refusing to adopt or create it as "
                 "another kind of legal party",
+            )
+        opposite_field = (
+            CUSTOMER_CONTACT_FIELD
+            if identity_field == CUSTOMER_ORGANIZATION_FIELD
+            else CUSTOMER_ORGANIZATION_FIELD
+        )
+        opposite = view.crm_contact if identity_field == CUSTOMER_ORGANIZATION_FIELD else view.crm_organization
+        if opposite:
+            raise AgencyRequestRefused(
+                "ensure_customer",
+                f"customer {customer} carries {opposite_field} {opposite!r} next to "
+                f"{identity_field} {identity!r}; a Customer is identified by exactly one legal "
+                "CRM record, and the conflicting field is not erased",
             )
         recorded = (
             view.crm_organization
@@ -1493,45 +1636,57 @@ class AgencyErpNext:
         document = self._transport.get_document(CUSTOMER, name)
         return str(document.get(CUSTOMER_DEAL_FIELD) or "")
 
-    def link_customer_to_deal(self, customer: str, deal: str) -> str:
-        """Record the originating Deal on a Customer the platform created, once.
+    def claim_customer_origin(self, customer: str, deal: str) -> CustomerOriginClaim:
+        """Establish the originating Deal on a Customer once, atomically, or adopt the winner.
 
-        Upstream sets this field when it creates the Customer. The platform creates the Customer
-        instead, so the field is empty and the provenance would be lost. This writes it, and only it:
-        the read first, the conflict check, the single-field update and the read-back are all here
-        because a silently overwritten link is a customer attached to the wrong deal.
+        The origin is immutable once assigned, so this is not a pre-read followed by a PUT - two
+        concurrent provisioning requests for one legal identity would both read an empty field and
+        each overwrite the other's origin. It is one Site-side transaction that locks the Customer
+        row, writes the field only when it is empty, and answers with the persisted value: this
+        request's Deal when it established the origin, the Deal a concurrent request committed
+        first when it lost the race, or the origin an earlier run already established on a repeat.
+        The caller verifies the returned origin independently; this method decides nothing about
+        identity.
 
-        A Customer that already records a Deal is not rewritten. Whether that Deal is the same one,
-        another Deal of the same organization, or a conflict is the caller's decision, so this method
-        refuses rather than choosing.
+        A Site without the staging extension's endpoint is refused: the origin is never assigned
+        through a fallback that could lose a race. A timeout is the one outcome whose answer was
+        lost rather than decided, and it is reconciled before anything is repeated: the persisted
+        field is read, and a claim that is still empty is claimed once more - a conditional
+        operation that cannot double-assign, which is the only reason a repeat is safe. A timeout
+        on that attempt propagates, and so does every definitive refusal.
         """
-        customer_name = _text(customer, "customer", "link_customer_to_deal")
-        deal_name = _text(deal, "deal", "link_customer_to_deal")
+        name = _text(customer, "customer", "claim_customer_origin")
+        deal_name = _text(deal, "deal", "claim_customer_origin")
         if not self.customer_deal_link_supported():
             raise AgencyRequestRefused(
-                "link_customer_to_deal",
-                f"this Site's {CUSTOMER} has no {CUSTOMER_DEAL_FIELD} field, so the originating Deal "
-                "cannot be recorded; see docs/integrations/frappe-crm.md",
+                "claim_customer_origin",
+                f"this Site's {CUSTOMER} has no {CUSTOMER_DEAL_FIELD} field, so the originating "
+                "Deal cannot be recorded; see docs/integrations/frappe-crm.md",
             )
-        current = self.customer_deal_link(customer_name)
-        if current:
-            if current != deal_name:
-                raise AgencyRequestRefused(
-                    "link_customer_to_deal",
-                    f"customer {customer_name} already records Deal {current!r}; refusing to replace "
-                    f"it with {deal_name!r}",
+        try:
+            result = self._claim_origin_once(name, deal_name)
+        except TransientError:
+            # The claim's outcome is unknown: it may have been applied and lost only its answer.
+            # Reconciliation reads the persisted field before anything is repeated.
+            persisted = self.customer_deal_link(name)
+            if persisted:
+                return CustomerOriginClaim(
+                    customer=name,
+                    origin=persisted,
+                    claimed=persisted == deal_name,
                 )
-            return customer_name
-        self._authorize(AGENCY_WRITE_OPERATION)
-        self._transport.update_document(CUSTOMER, customer_name, {CUSTOMER_DEAL_FIELD: deal_name})
-        verified = self.customer_deal_link(customer_name)
-        if verified != deal_name:
-            raise AgencyRequestRefused(
-                "link_customer_to_deal",
-                f"the Site did not keep the Deal link on customer {customer_name}: it reports "
-                f"{verified!r} after the write",
-            )
-        return customer_name
+            # The field is still empty, so the timeout lost the write, not just the answer. One
+            # more claim is safe because the operation itself refuses to overwrite; a second
+            # timeout propagates instead of being repeated blindly.
+            result = self._claim_origin_once(name, deal_name)
+        return CustomerOriginClaim(
+            customer=name,
+            origin=str(result["crm_deal"]),
+            claimed=bool(result["claimed"]),
+        )
+
+    def _claim_origin_once(self, customer: str, deal: str) -> dict[str, Any]:
+        return self._transport.claim_customer_origin(customer, deal)
 
     def ensure_project(
         self, project_name: str, *, naming_series: str, company: str = ""
@@ -1935,8 +2090,11 @@ __all__ = [
     "CUSTOMER",
     "CUSTOMER_CONTACT_FIELD",
     "CUSTOMER_DEAL_FIELD",
+    "CUSTOMER_ORIGIN_CLAIM_METHOD",
+    "CUSTOMER_ORIGIN_CLAIM_PATH",
     "CUSTOMER_ORGANIZATION_FIELD",
     "CustomerIdentityView",
+    "CustomerOriginClaim",
     "ERPNEXT_CRM_SYNC_FIELD",
     "ERPNEXT_CRM_SYNC_SETTINGS",
     "PAYMENT_ENTRY",
