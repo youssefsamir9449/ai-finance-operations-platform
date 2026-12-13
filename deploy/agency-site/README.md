@@ -13,7 +13,7 @@ The machine-readable source of truth is [apps.lock.json](apps.lock.json). The cu
 | Frappe | 16.65.0 | `version-16` | `314dec450f578db4f4cd1987b152563648b32010` |
 | ERPNext | 16.63.0 | `version-16` | `316a03a7b660b672b40f23c75c920128a924669e` |
 | Frappe CRM | 16.8.0 | `v16.8.0` | `b625726a5a02a1610c8e4d79ddc907a5a7220638` |
-| finance_platform_staging | 0.5.0 | in-repository package at `deploy/site-extension` | sha256 `5d6c340249c321487d0183e4de1c025cc9fe4528db9e41a33b36a7388dd5e4f5` |
+| finance_platform_staging | 0.6.0 | in-repository package at `deploy/site-extension` | sha256 `723e3e8aab98465ad61b4b07559f629909ba70cbdfa9967a5289fa4084578f82` |
 
 Frappe 16.65.0 satisfies the declared dependency ranges of ERPNext 16.63.0 and CRM 16.8.0.
 The shared Bench must use Python 3.14 because the pinned Frappe source requires
@@ -36,7 +36,7 @@ declared Frappe range is `>=15.0.0,<17.0.0` - a range the pinned Frappe 16.65.0 
 Because the app's source lives inside this repository, the lock pins it by content rather than by a
 remote commit:
 
-- **Version**: `0.5.0`, from the one authoritative `__version__` in
+- **Version**: `0.6.0`, from the one authoritative `__version__` in
   `deploy/site-extension/finance_platform_staging/__init__.py`.
 - **Artifact identity**: a sha256 content digest over every file under `deploy/site-extension`
   (excluding `.git`), computed by the one implementation,
@@ -86,7 +86,8 @@ reinstalled.
   (`importlib.metadata`),
 - the running Frappe is exactly the Agency pin and satisfies the declared `>=15.0.0,<17.0.0`
   contract,
-- its modules import and `claim_origin` exists and is callable,
+- its modules import, and both `claim_origin` and the read-only `connection_facts` endpoint
+  exist and are callable (checked without being called),
 - `Customer.crm_deal` exists as a custom field, `tabCustomer` uses InnoDB, and the live MariaDB
   session reports autocommit disabled inside an active transaction - the state the row lock needs.
 
@@ -346,13 +347,100 @@ explicitly sets `AGENCY_RESUME_BENCH=1` after reviewing its state and starting i
 Redis services; mismatched app commits remain refused. Existing Sites are only inspected unless
 the explicit `AGENCY_APPLY_CRM_SETTINGS=1` settings update is requested.
 
-### ERPNext Company and CRM settings
+## Site activation: the complete runbook
 
-A new ERPNext Site does not have a Company until its setup wizard is completed. The script does not
-invent a Company name or create business master data. The first pass provisions the Bench, Site and
-apps successfully while leaving CRM integration settings pending; it does not return an error merely
-because ERPNext's setup wizard has not created a Company yet. Start the Bench, complete ERPNext's
-setup wizard, and then apply the approved CRM integration settings:
+`provision.sh` is the one activation interface: it provisions the Bench and Site, and it then runs
+one fixed stage sequence - the same sequence for a fresh Site and for an existing one, so a rerun
+resumes without duplicating a Company, a user, a role or a credential. Every stage prints a
+`STAGE n` line; a stage that is not yet applicable prints what it is pending on instead of
+pretending. The stages:
+
+| Stage | What it establishes | Who runs it |
+|---|---|---|
+| 1. Bench and Site provisioned | locked apps installed, Site created, Redis validated | automated (`provision.sh`) |
+| 2. ERPNext initial setup completed | the framework's own setup wizard completed | automated when the operator provides the Company configuration |
+| 3. Agency Company verified | the explicit Company exists with the approved values | automated |
+| 4. Native CRM creation gate closed | ERPNext's `CRM Settings.enable_frappe_crm_data_synchronization` written to zero, committed, re-read | automated (`AGENCY_APPLY_CRM_SETTINGS=1`) |
+| 5. ERPNext CRM integration enabled and verified | `ERPNext CRM Settings` persisted and re-read exactly | automated (same opt-in) |
+| 6. Integration user created/adopted and permission-checked | the dedicated account, its role and its DocType permissions | automated (`AGENCY_INTEGRATION_USER`) |
+| 7. API credentials generated and handed off | the account's key/secret through the pinned Frappe API, into a 0600 handoff file | automated; the handoff is an operator action |
+| 8. Site-side integration allowlist configured | `finance_platform_staging_integration_users` written and re-read | automated |
+| 9. Platform Agency connection configured | `FINPLAT_AGENCY_FRAPPE__*` settings and the credential in the platform secret store | operator-required |
+| 10. Authenticated connection verified | the read-only verification command answers `CONNECTED` | verified by the platform |
+
+The same opt-in step for stages 4 and 5 runs in two phases, in a fixed order. **Phase A closes
+ERPNext's native Customer-creation gate first**: it reads ERPNext's own `CRM Settings`, refuses a
+Site whose DocType or `enable_frappe_crm_data_synchronization` field is missing, clears the gate,
+saves and commits it on its own, re-reads the persisted value from the database and aborts unless
+it is exactly zero. **Phase B enables the CRM integration only after that confirmation**: it
+validates the Agency Company, saves `ERPNext CRM Settings` with `enabled=1`,
+`create_customer_on_status_change=0` and `is_erpnext_in_different_site=0`, commits, re-reads every
+persisted field and aborts on any mismatch. The order is the control: on an existing Site whose
+gate was enabled, committing the CRM integration before the gate would leave an interval in which
+a Sales Order hook could create a native Customer - the duplicate this deployment exists to
+prevent - so the gate is closed, committed and verified first, and a Site that refuses, drops or
+loses the gate write never has its CRM integration enabled at all.
+
+That gate is the control that actually closes the CRM's native Sales Order and Quotation
+Customer-creation paths at the pinned revisions: every native create funnels into
+`erpnext.crm.frappe_crm_api.create_customer`, whose `validate_frappe_crm_sync()` throws while the
+gate is clear, whereas `create_customer_on_status_change=0` gates only the Deal status-change hook.
+The gate's pinned default is already clear; it is written explicitly so the recorded state is
+deliberate, and the run refuses to continue if a Site cannot hold it. The operational cost is
+intentional and documented: a Sales Order for a Deal the platform never provisioned is refused by
+the Site instead of silently creating a Customer, so the operator picks an existing Customer or the
+platform provisions one first. The step is idempotent: rerunning it on a correctly configured Site
+writes the same values in the same order and changes nothing.
+
+### Stage 2+3: ERPNext's setup wizard and the Agency Company
+
+A new ERPNext Site has no Company and reports its setup as incomplete. The supported ERPNext 16
+setup path, traced from the pinned sources, is the framework's own setup wizard completion -
+`frappe.desk.page.setup_wizard.setup_wizard.setup_complete`, the same function the browser wizard
+submits to, with ERPNext's stages registered through its `setup_wizard_stages` hook. The
+completion marker the framework itself trusts is `frappe.is_setup_complete()`. Activation runs the
+wizard completion with **explicit operator input only** - the Company name, abbreviation, country,
+currency, chart of accounts, fiscal year start and end, timezone and language - and refuses with
+the exact list of missing variables when any is absent. Nothing is defaulted or invented:
+
+```bash
+export AGENCY_BENCH_PATH=/srv/frappe/agency-bench
+export AGENCY_SITE=agency.example.test
+export AGENCY_ERPNext_COMPANY='the-exact-existing-company-name'
+export AGENCY_COMPANY_ABBR='TAE'
+export AGENCY_COMPANY_COUNTRY='Egypt'
+export AGENCY_COMPANY_CURRENCY='EGP'
+export AGENCY_CHART_OF_ACCOUNTS='Standard'
+export AGENCY_FY_START_DATE=2026-01-01
+export AGENCY_FY_END_DATE=2026-12-31
+export AGENCY_TIMEZONE=Africa/Cairo
+export AGENCY_LANGUAGE=English
+bash deploy/agency-site/provision.sh
+```
+
+Alternatively the wizard can be completed by hand through the desk (`/app/setup-wizard`) and the
+rerun verifies the result: setting `AGENCY_ERPNext_COMPANY` alone verifies that the setup is
+complete, the Company exists, its abbreviation, currency and country match the explicit
+configuration when those are provided, and an enabled fiscal year covers the configured start
+date.
+
+The stage is deliberately fail-closed about partial states:
+
+- setup incomplete and no Company: the wizard completion runs with the explicit inputs;
+- setup incomplete while a Company already exists: **refused** - the wizard's company stage does
+  not check for an existing Company and could create a second one, so the operator completes the
+  wizard by hand or reconciles the Site first;
+- more than one Company: **refused** - activation never chooses between them;
+- setup complete but the Company conflicts with the explicit configuration: **refused without
+  overwriting** - an existing Company's accounting settings are never rewritten by activation;
+- the wizard ran but the post-verification fails (Company, values, fiscal year, setup marker):
+  **refused** - activation is never reported as successful on an unverified Site.
+
+No ERPNext table is written directly: the wizard's own stage functions create the Company, the
+fiscal year and the fixtures through the document lifecycle, and the post-verification reads the
+persisted records from the Site database.
+
+### Stage 4+5: applying the approved CRM integration
 
 ```bash
 export AGENCY_ERPNext_COMPANY='the-exact-existing-company-name'
@@ -360,69 +448,153 @@ export AGENCY_APPLY_CRM_SETTINGS=1
 bash deploy/agency-site/provision.sh
 ```
 
-This saves the upstream singleton `ERPNext CRM Settings` through Frappe's normal document lifecycle
-and verifies the selected Company exists first. It sets `enabled=1`,
-`create_customer_on_status_change=0`, and `is_erpnext_in_different_site=0`. It does not modify
-CRM hooks or implement Customer Lifecycle logic. On an existing Site, the settings write requires
-the explicit `AGENCY_APPLY_CRM_SETTINGS=1` opt-in. No database is dropped, overwritten, or
-recreated.
+This saves the upstream singleton `ERPNext CRM Settings` through Frappe's normal document
+lifecycle and verifies the selected Company exists first. It sets `enabled=1`,
+`create_customer_on_status_change=0`, and `is_erpnext_in_different_site=0` with `erpnext_company`
+set to the Agency Company. It does not modify CRM hooks or implement Customer Lifecycle logic. On
+an existing Site, the settings write requires the explicit `AGENCY_APPLY_CRM_SETTINGS=1` opt-in.
+No database is dropped, overwritten, or recreated.
 
-The same opt-in step runs in two phases, in a fixed order. **Phase A closes ERPNext's native
-Customer-creation gate first**: it reads ERPNext's own `CRM Settings`, refuses a Site whose DocType
-or `enable_frappe_crm_data_synchronization` field is missing, clears the gate, saves and commits it
-on its own, re-reads the persisted value from the database and aborts unless it is exactly zero.
-**Phase B enables the CRM integration only after that confirmation**: it validates the Agency Company,
-saves `ERPNext CRM Settings` with `enabled=1`, `create_customer_on_status_change=0` and
-`is_erpnext_in_different_site=0`, commits, re-reads every persisted field and aborts on any
-mismatch. The order is the control: on an existing Site whose gate was enabled, committing the CRM
-integration before the gate would leave an interval in which a Sales Order hook could create a
-native Customer - the duplicate this deployment exists to prevent - so the gate is closed, committed
-and verified first, and a Site that refuses, drops or loses the gate write never has its CRM
-integration enabled at all.
-
-That gate is the control that
-actually closes the CRM's native Sales Order and Quotation Customer-creation paths at the pinned
-revisions: every native create funnels into `erpnext.crm.frappe_crm_api.create_customer`, whose
-`validate_frappe_crm_sync()` throws while the gate is clear, whereas
-`create_customer_on_status_change=0` gates only the Deal status-change hook. The gate's pinned
-default is already clear; it is written explicitly so the recorded state is deliberate, and the
-run refuses to continue if a Site cannot hold it. The operational cost is intentional and
-documented: a Sales Order for a Deal the platform never provisioned is refused by the Site
-instead of silently creating a Customer, so the operator picks an existing Customer or the
-platform provisions one first. The step is idempotent: rerunning it on a correctly configured
-Site writes the same values in the same order and changes nothing.
-
-### The dedicated integration account
+### Stage 6: the dedicated integration account
 
 The origin-claim endpoint is callable only by the Site's configured integration accounts, so the
 Agency Site needs a designated integration account before the platform can provision customers on
-it. The account is an operator-created record with its own credentials; provisioning and
-validation never create or modify user accounts:
-
-1. Create the account on the Site (an enabled Desk/System User) with its own credentials, and
-   generate its API key/secret (the user's own API settings, or `bench --site <site> console` and
-   `frappe.generate_keys(...)`). The secret goes only to the platform's secret store and to the
-   repository secret `FINPLAT_AGENCY_INTEGRATION_TOKEN` used by the self-hosted acceptance job -
-   never into the repository, a workflow log, or evidence.
-2. Grant it the permissions the claim checks: **Customer write** and **CRM Deal read** (a role set
-   that carries both, or role permissions on those DocTypes). The endpoint checks them through
-   the framework's own permission machinery and refuses the claim when they are missing.
-3. Register it in the Site-side allowlist by rerunning provisioning with the account's username:
+it. Activation creates it - an enabled Frappe Desk/System User with its own credential - through
+the supported document APIs:
 
 ```bash
-export AGENCY_BENCH_PATH=/srv/frappe/agency-bench
-export AGENCY_SITE=agency.example.test
+export AGENCY_INTEGRATION_USER=finplat-agency@example.test
+export AGENCY_INTEGRATION_USER_FIRST_NAME='Finance Platform'
+bash deploy/agency-site/provision.sh
+```
+
+The account holds one dedicated custom role, **Agency Platform Integration**, whose DocType
+permissions are added through the framework's own `frappe.permissions.add_permission` (a Custom
+DocPerm for that role alone - no upstream standard role is altered):
+
+| DocType | Permission | why the workflow needs it |
+|---|---|---|
+| Customer | read, write | the origin claim's write-permission check against the locked Customer, and the platform's adoption reads |
+| CRM Deal | read | the claim verifies the named Deal exists and is readable by the caller |
+| Company | read | the platform's connection verification confirms the configured Agency Company exists |
+| ERPNext CRM Settings | read | the connection verification confirms the persisted CRM integration settings |
+| CRM Settings | read | the connection verification confirms ERPNext's native Customer-creation gate stays closed |
+
+Nothing broader is granted, and the account is refused - never "repaired" - when it would need
+privileged access: `Administrator`, `Guest` and `frappe` are protected identities, a Site
+deployment principal (`finance_platform_staging_deployment_users`) is refused so deployment
+authority and integration accounts stay disjoint, and an account holding `System Manager` is
+reported as a conflict instead of being adopted.
+
+An existing account is never silently taken over. Adoption requires the explicit
+`AGENCY_ADOPT_INTEGRATION_USER=1`, only ever adds the integration role, preserves every unrelated
+role the account already holds (they are reported), and preserves its User Permissions. The stage
+verifies the persisted state through the framework's own `frappe.has_permission`, as the account
+itself experiences it.
+
+### Stage 7: API credentials and the restricted handoff
+
+```bash
+export AGENCY_INTEGRATION_USER=finplat-agency@example.test
+export AGENCY_CREDENTIAL_HANDOFF_FILE=/root/agency-integration-credential.json
+bash deploy/agency-site/provision.sh
+```
+
+The credential is generated through the pinned Frappe's supported API,
+`frappe.core.doctype.user.user.generate_keys`, which requires a System Manager caller and returns
+the pair exactly once. Because that API generates a **new secret on every call**, activation calls
+it only when the account has no API key yet, or when the operator explicitly requests rotation
+(`AGENCY_ROTATE_INTEGRATION_CREDENTIALS=1`); a rerun that finds a key present never rotates it
+silently, and says so in plain text: the credential is reported as *generated*, *rotated* or
+*already configured*, and a lost handed-off secret is reported as *requires rotation* rather than
+being silently regenerated.
+
+The handoff file is the one delivery channel for the secret:
+
+- its path comes from the environment (`AGENCY_CREDENTIAL_HANDOFF_FILE`), never a shell argument;
+- it must be absolute, and outside this repository and the Bench - neither tree is a secret store;
+- it is written with mode `0600` (verified after the write) and is owned by the provisioning user
+  (run activation as root, or as the dedicated provisioning user, so the file is root-owned or
+  user-owned respectively);
+- it holds exactly `{"api_key": ..., "api_secret": ...}`;
+- the pair is never printed, never echoed, never written anywhere else: the API key is readable
+  from the User record, the secret only from this file;
+- the printed handoff line carries only the path, the mode and the owner uid.
+
+After generation, move the credential into the platform's secret store (OpenBao:
+`secret/data/platform/agency-frappe`, the same path the platform's Agency settings resolve from)
+and into the repository secret `FINPLAT_AGENCY_INTEGRATION_TOKEN` used by the self-hosted
+acceptance job, then **remove the handoff file**. A rerun that finds the file still lingering
+says so: it is an operator action, not something activation silently deletes.
+
+**Rotation procedure**: set `AGENCY_CREDENTIAL_HANDOFF_FILE` to a fresh path and
+`AGENCY_ROTATE_INTEGRATION_CREDENTIALS=1`, rerun the credential stage, deliver the new pair to the
+platform secret store and the repository secret, update `FINPLAT_AGENCY_FRAPPE__API_KEY` /
+`FINPLAT_AGENCY_FRAPPE__API_SECRET` (or their OpenBao values), rerun
+`agency_connection_check.py` to verify the new pair authenticates, and only then remove the
+handoff file. Rotation invalidates the previous secret immediately; no other component holds a
+copy.
+
+### Stage 8: the Site-side integration allowlist
+
+Registering the account in the Site-side allowlist the origin-claim endpoint authorizes against
+happens in the same activation run (rerun with `AGENCY_INTEGRATION_USER` set):
+
+```bash
 export AGENCY_INTEGRATION_USER=finplat-agency@example.test
 bash deploy/agency-site/provision.sh
 ```
 
-That step verifies the account exists (refusing otherwise - it never creates one), writes
+The step verifies the account exists and is an enabled System User, writes
 `finance_platform_staging_integration_users: [<account>]` into the Site's `site_config.json`
 through the supported `bench set-config --parse` path, re-reads the persisted allowlist, and
-re-checks both permissions as the account itself would experience them. A brand-new Site has no
-integration account yet, so the first provisioning run leaves this step pending and the follow-up
-run completes it. `validate.sh` verifies the account, the allowlist and both permissions on every
-run (read-only).
+re-checks both claim permissions as the account itself would experience them. The allowlist
+carries exactly the approved integration identity - request-supplied values are never accepted,
+and `Administrator`, `Guest`, `frappe` and deployment principals are never registered.
+
+### Stage 9+10: the platform's Agency connection, configured and verified
+
+The Finance Operations Platform's Agency connection is its own explicit configuration, separate
+from every customer ERPNext connection: `FINPLAT_AGENCY_FRAPPE__BASE_URL`,
+`FINPLAT_AGENCY_FRAPPE__INTEGRATION_USER`, `FINPLAT_AGENCY_FRAPPE__COMPANY`, and the credential
+pair through the platform's secret store (`FINPLAT_AGENCY_FRAPPE__API_KEY` /
+`FINPLAT_AGENCY_FRAPPE__API_SECRET`, resolved from OpenBao in deployed environments). There is no
+global customer credential and no path from customer bindings into the Agency connection: a
+customer binding that names the Agency Site is refused at resolution time, and a customer whose
+secret holds the Agency's own key is refused before use.
+
+With the Bench web server running, verify the authenticated, read-only connection:
+
+```bash
+export FINPLAT_AGENCY_FRAPPE__BASE_URL=https://agency.example.test
+export FINPLAT_AGENCY_FRAPPE__INTEGRATION_USER=finplat-agency@example.test
+export FINPLAT_AGENCY_FRAPPE__COMPANY='the-exact-existing-company-name'
+export FINPLAT_AGENCY_FRAPPE__API_KEY=...   # or AGENCY_CREDENTIAL_HANDOFF_FILE, see below
+export FINPLAT_AGENCY_FRAPPE__API_SECRET=...
+python3.14 deploy/agency-site/agency_connection_check.py
+```
+
+During the activation handoff the command can instead read the 0600 handoff file directly - set
+`AGENCY_CREDENTIAL_HANDOFF_FILE` and omit the two credential variables; a handoff file with
+permissions broader than 0600 is refused rather than read. A loopback acceptance topology adds
+`--allow-loopback-http` (plain HTTP against `localhost`, `127.0.0.1` or `::1` only; every other
+host must answer HTTPS). `--describe` reports the connection's configuration state without
+contacting the Site.
+
+The command performs one authenticated, read-only pass and classifies its answer into an explicit
+status model: `NOT_CONFIGURED`, `CONFIGURED_NOT_VERIFIED`, `CONNECTED`, `AUTHENTICATION_FAILED`,
+`AUTHORIZATION_FAILED`, `SITE_CONFIGURATION_MISMATCH`, `INCOMPATIBLE_VERSION`, `UNREACHABLE`. It
+verifies, from the Site's actual answers: the authenticated identity equals the designated
+integration user (`frappe.auth.get_logged_user`), the running apps and versions match the Agency
+lock (`frappe.utils.change_log.get_versions`), the locked extension is installed at the locked
+version (its own `version` endpoint), the credential is one of the Site's integration accounts
+and holds Customer write and CRM Deal read (the extension's `connection_facts` endpoint answering
+the framework's own `frappe.has_permission`), the configured Company exists, ERPNext's native
+Customer-creation gate is closed, and the persisted `ERPNext CRM Settings` match the approved
+configuration. It never infers success from a root-URL 200, never calls `claim_origin`, sends only
+GETs, retries only transient failures within the bounded policy, and never retries an
+authentication or authorization answer. Nothing it prints carries a credential. Exit code 0 is
+`CONNECTED` alone.
 
 ### Real Site validation
 
@@ -450,9 +622,10 @@ imports, CRM Deal and Sales Order event registration, the `/crm` route rule, the
 required CRM link and platform identity custom fields with their types and unique flags -
 `CRM Deal.erpnext_customer`, `Customer.crm_deal`, `Quotation.crm_deal`,
 `Customer.platform_crm_organization`, `Customer.platform_crm_contact` and the platform's operation-key
-fields - the designated integration account's existence, enabled System User state, Site-side
-allowlist entry and its Customer-write and CRM Deal-read permissions - and an HTTP response from
-the running CRM route. It is read-only.
+fields - the designated integration account's existence, enabled System User state, persisted
+API key, Site-side allowlist entry and its Customer-write and CRM Deal-read permissions, the
+extension's connection-facts endpoint being callable without being called - and an HTTP
+response from the running CRM route. It is read-only.
 It does not create CRM records or mutate customer data, and it never calls the origin-claim
 endpoint: a callable endpoint is a prerequisite, not a concurrency result, and only the
 self-hosted race test can close that gate.
@@ -520,15 +693,20 @@ operator-planned operation with a backup taken first.
    commits, Redis topology healthy. `provision.sh` plus its output evidence establishes this.
 2. **The Agency Site is installed and validated**: the Site exists with the locked apps, the
    ERPNext setup completed with the approved Company, the native gate closed, the CRM settings
-   effective, the extension installed and the integration account configured and verified.
-   `validate.sh` passing establishes this.
-3. **The disposable Site can execute the real atomic-origin test**: the guarded self-hosted
+   effective, the extension installed and the integration account configured, permission-checked
+   and holding its generated API key. `validate.sh` passing establishes this.
+3. **The platform's Agency connection is verified**: the platform's Agency settings configured
+   with the integration credential from the secret store, and `agency_connection_check.py`
+   answering `CONNECTED` from the authenticated, read-only pass. Nothing in this repository's
+   environment has run it against a real Site.
+4. **The disposable Site can execute the real atomic-origin test**: the guarded self-hosted
    workflow run with both attestations, whose evidence artifact proves the two-connection race,
    the HTTP endpoint and the cleanup. This closes the origin-race acceptance gate.
-4. **The operational Agency Site is accepted for real business operations**: requires 1 and 2 on
-   the persistent Site, plus the persistent runtime, backups, recovery and access controls above.
+5. **The operational Agency Site is accepted for real business operations**: requires 1, 2 and 3
+   on the persistent Site, plus the persistent runtime, backups, recovery and access controls
+   above.
 
-A successful disposable test (3) does not prove (4). None of 1-4 has been executed on this
+A successful disposable test (4) does not prove (5). None of 1-5 has been executed on this
 repository's environment; the workflow, scripts, guards and documentation exist and are
 machine-tested, and the exact missing prerequisite is the authorized persistent Agency host
 itself.
