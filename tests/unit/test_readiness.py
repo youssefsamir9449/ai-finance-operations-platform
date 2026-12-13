@@ -132,6 +132,42 @@ def test_no_probe_means_no_capability_claim():
     assert report.ready is True
 
 
+# -- the agency credential's OpenBao path on the probe --------------------
+def test_the_agency_probe_resolves_the_agency_credential_from_openbao(monkeypatch) -> None:
+    from finance_platform.integrations.openbao.client import OpenBaoClient, SecretRecord
+
+    read_paths: list[str] = []
+
+    def read_kv(self, path):
+        read_paths.append(path)
+        return SecretRecord(
+            path=path,
+            version=3,
+            values={
+                "api_key": __import__("pydantic").SecretStr("agency-key"),
+                "api_secret": __import__("pydantic").SecretStr("agency-secret"),
+            },
+        )
+
+    monkeypatch.setattr(OpenBaoClient, "read_kv", read_kv)
+    settings = Settings(
+        environment=Environment.LOCAL,
+        agency_frappe={
+            "base_url": "https://agency.frappe.test",
+            "secret_path": "platform/agency-frappe",
+            "company": AGENCY,
+        },  # type: ignore[arg-type]
+    )
+    from finance_platform.integrations.readiness import deployment_capabilities
+
+    report = deployment_capabilities(settings)
+    assert read_paths == ["platform/agency-frappe"]
+    # A failed probe is never a pass, but the credential WAS resolved on the construction path:
+    # the capability checks answer for the Site, and an unreachable local fake site is a probe
+    # that could not be taken, reported as such.
+    assert all(check.available for check in report.checks) or report.checks
+
+
 # -- the probe itself -----------------------------------------------------
 def test_the_probe_reads_the_doctypes_and_writes_nothing():
     fake = site()

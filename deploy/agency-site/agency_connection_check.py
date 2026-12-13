@@ -9,11 +9,19 @@ authenticates as, the running apps against the lock, the locked extension, the S
 integration authority and its permission answers, the configured Company, the native
 Customer-creation gate, and the persisted CRM integration settings.
 
-The credential is read from the same secret design the platform uses: the FINPLAT environment
-variables (which a deployed environment resolves from its secret manager), or - during the
-activation handoff - the restricted handoff file the provisioning step wrote, named by
-AGENCY_CREDENTIAL_HANDOFF_FILE. The file must be mode 0600; a file with broader permissions is
-refused rather than read. Neither the values nor the Authorization header is ever printed.
+The credential is read from exactly one authoritative source, and ambiguity between sources is
+refused rather than resolved by an undocumented precedence:
+
+* `AGENCY_CREDENTIAL_HANDOFF_FILE` - the activation handoff: the restricted 0600 file the
+  provisioning step wrote, for the verification that runs during activation;
+* `FINPLAT_AGENCY_FRAPPE__SECRET_PATH` - the OpenBao KV path (read through the platform's own
+  OpenBao connection, FINPLAT_OPENBAO__*) whose record holds the `api_key` and `api_secret`
+  fields: the same design every customer binding uses, and the one a deployed platform runs
+  with;
+* a complete `FINPLAT_AGENCY_FRAPPE__API_KEY`/`FINPLAT_AGENCY_FRAPPE__API_SECRET` pair in the
+  process environment.
+
+Neither the values nor the Authorization header is ever printed.
 
 Exit codes: 0 - CONNECTED. 1 - a verification failure (status reported). 2 - the connection is
 not configured or the configuration is unusable.
@@ -34,6 +42,12 @@ REPO_ROOT = SCRIPT_DIR.parent.parent
 
 #: The Agency lock: the one source of the versions the running Site must match.
 APP_LOCK = SCRIPT_DIR / "apps.lock.json"
+
+
+def _refuse(message: str) -> None:
+    """Refuse without contacting the Site: exit code 2, the reason on stderr, never a secret."""
+    print(f"refused: {message}", file=sys.stderr)
+    raise SystemExit(2)
 
 
 def _import_platform() -> Any:
@@ -59,9 +73,9 @@ def _expected_versions() -> dict[str, str]:
     try:
         lock = json.loads(APP_LOCK.read_text(encoding="utf-8"))
     except OSError as exc:
-        raise SystemExit(f"refused: the Agency lock {APP_LOCK} is not readable: {exc}")
+        _refuse(f"the Agency lock {APP_LOCK} is not readable: {exc}")
     except ValueError as exc:
-        raise SystemExit(f"refused: the Agency lock {APP_LOCK} is not valid JSON: {exc}")
+        _refuse(f"the Agency lock {APP_LOCK} is not valid JSON: {exc}")
     apps = {entry["name"]: str(entry["version"]) for entry in lock.get("apps", [])}
     frappe = lock.get("bench", {}).get("frappe", {})
     if frappe.get("version"):
@@ -69,8 +83,8 @@ def _expected_versions() -> dict[str, str]:
     required = ("frappe", "erpnext", "crm", "finance_platform_staging")
     missing = [name for name in required if not apps.get(name)]
     if missing:
-        raise SystemExit(
-            f"refused: the Agency lock does not pin {', '.join(missing)}, so no version contract "
+        _refuse(
+            f"the Agency lock does not pin {', '.join(missing)}, so no version contract "
             "can be verified"
         )
     return {name: apps[name] for name in required}
@@ -88,48 +102,119 @@ def _handoff_pair() -> tuple[str, str] | None:
         return None
     file = Path(path)
     if not file.is_file():
-        raise SystemExit(
-            f"refused: the credential handoff file {path} named by AGENCY_CREDENTIAL_HANDOFF_FILE "
+        _refuse(
+            f"the credential handoff file {path} named by AGENCY_CREDENTIAL_HANDOFF_FILE "
             "does not exist; rerun the activation step that generates it"
         )
     mode = stat.S_IMODE(file.stat().st_mode)
     if mode != 0o600:
-        raise SystemExit(
-            f"refused: the credential handoff file {path} has mode {oct(mode)}; it must be 0600"
+        _refuse(
+            f"the credential handoff file {path} has mode {oct(mode)}; it must be 0600"
         )
     try:
         pair = json.loads(file.read_text(encoding="utf-8"))
     except ValueError as exc:
-        raise SystemExit(f"refused: the credential handoff file {path} is not valid JSON: {exc}")
+        _refuse(f"the credential handoff file {path} is not valid JSON: {exc}")
     if (
         not isinstance(pair, dict)
         or not str(pair.get("api_key") or "").strip()
         or not str(pair.get("api_secret") or "").strip()
     ):
-        raise SystemExit(
-            f"refused: the credential handoff file {path} does not hold both an api_key and an "
-            "api_secret"
+        _refuse(
+            f"the credential handoff file {path} does not hold both an api_key and an api_secret"
         )
     return str(pair["api_key"]), str(pair["api_secret"])
 
 
-def _spec(agency_connection: Any, expected: dict[str, str], args: argparse.Namespace) -> Any:
+def _openbao_reader() -> Any:
+    """The platform's own OpenBao client, built from the FINPLAT_OPENBAO__* environment."""
+    from finance_platform.integrations.openbao.client import OpenBaoClient
+
+    base_url = os.environ.get("FINPLAT_OPENBAO__BASE_URL", "").strip()
+    token = os.environ.get("FINPLAT_OPENBAO__TOKEN", "").strip()
+    if not base_url or not token:
+        _refuse(
+            "resolving the Agency credential from OpenBao requires the platform's own "
+            "OpenBao connection (FINPLAT_OPENBAO__BASE_URL and FINPLAT_OPENBAO__TOKEN)"
+        )
+    try:
+        timeout = float(os.environ.get("FINPLAT_OPENBAO__TIMEOUT_SECONDS", "10"))
+    except ValueError:
+        _refuse("FINPLAT_OPENBAO__TIMEOUT_SECONDS is not a number")
+    return OpenBaoClient(
+        base_url,
+        token=token,
+        kv_mount=os.environ.get("FINPLAT_OPENBAO__KV_MOUNT", "secret"),
+        timeout=timeout,
+    )
+
+
+def _resolve_credentials(agency_connection: Any) -> Any:
+    """Resolve the credential pair from exactly one authoritative source.
+
+    The three sources are mutually exclusive: naming two is refused, because a precedence between
+    them would let a stale credential survive a rotation. The resolution is the platform's own
+    (`resolve_agency_credentials`), so the CLI verifies with the same credential path the
+    deployed platform uses, not a private copy of the logic.
+    """
     from pydantic import SecretStr
 
-    pair = _handoff_pair()
-    if pair is not None:
-        api_key = SecretStr(pair[0])
-        api_secret = SecretStr(pair[1])
-    else:
-        api_key = SecretStr(os.environ.get("FINPLAT_AGENCY_FRAPPE__API_KEY", ""))
-        api_secret = SecretStr(os.environ.get("FINPLAT_AGENCY_FRAPPE__API_SECRET", ""))
+    handoff = _handoff_pair()
+    secret_path = os.environ.get("FINPLAT_AGENCY_FRAPPE__SECRET_PATH", "").strip()
+    direct_key = os.environ.get("FINPLAT_AGENCY_FRAPPE__API_KEY", "").strip()
+    direct_secret = os.environ.get("FINPLAT_AGENCY_FRAPPE__API_SECRET", "").strip()
+    named = [
+        name
+        for name, present in (
+            ("AGENCY_CREDENTIAL_HANDOFF_FILE", handoff is not None),
+            ("FINPLAT_AGENCY_FRAPPE__SECRET_PATH", bool(secret_path)),
+            (
+                "FINPLAT_AGENCY_FRAPPE__API_KEY/API_SECRET",
+                bool(direct_key or direct_secret),
+            ),
+        )
+        if present
+    ]
+    if len(named) > 1:
+        _refuse(
+            "the Agency credential was named through more than one source ("
+            + ", ".join(named)
+            + "); exactly one authoritative source is allowed. Remove the others."
+        )
+    if handoff is not None:
+        return agency_connection.AgencyCredentialPair(
+            api_key=SecretStr(handoff[0]),
+            api_secret=SecretStr(handoff[1]),
+            source="handoff-file",
+        )
+    if secret_path or direct_key or direct_secret:
+        try:
+            return agency_connection.resolve_agency_credentials(
+                secret_path=secret_path or None,
+                api_key=SecretStr(direct_key) if direct_key else None,
+                api_secret=SecretStr(direct_secret) if direct_secret else None,
+                reader=_openbao_reader() if secret_path else None,
+            )
+        except agency_connection.AgencyConnectionSpecError as exc:
+            print(f"NOT_CONFIGURED: {exc}", file=sys.stderr)
+            raise SystemExit(2) from exc
+    _refuse(
+        "no Agency credential source is configured. Set "
+        "FINPLAT_AGENCY_FRAPPE__SECRET_PATH (resolved through the platform's OpenBao connection), "
+        "a complete FINPLAT_AGENCY_FRAPPE__API_KEY/API_SECRET pair, or "
+        "AGENCY_CREDENTIAL_HANDOFF_FILE for the activation handoff."
+    )
+
+
+def _spec(agency_connection: Any, expected: dict[str, str], args: argparse.Namespace) -> Any:
+    credentials = _resolve_credentials(agency_connection)
     try:
         return agency_connection.AgencyConnectionSpec(
             base_url=os.environ.get("FINPLAT_AGENCY_FRAPPE__BASE_URL", ""),
             integration_user=os.environ.get("FINPLAT_AGENCY_FRAPPE__INTEGRATION_USER", ""),
             company=os.environ.get("FINPLAT_AGENCY_FRAPPE__COMPANY", ""),
-            api_key=api_key,
-            api_secret=api_secret,
+            api_key=credentials.api_key,
+            api_secret=credentials.api_secret,
             expected_versions=expected,
             allow_loopback_http=args.allow_loopback_http,
         )

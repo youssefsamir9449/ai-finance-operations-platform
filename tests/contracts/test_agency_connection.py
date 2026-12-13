@@ -268,6 +268,152 @@ def test_the_spec_builder_from_settings_requires_the_integration_user() -> None:
     assert built.integration_user == USER
 
 
+# -- the agency credential's one authoritative source --------------------------------
+
+
+class StubOpenBao:
+    """The platform's OpenBao reader, scripted for exactly one path."""
+
+    def __init__(self, values: dict[str, str] | None = None, exc: Exception | None = None) -> None:
+        from finance_platform.integrations.openbao.client import SecretRecord
+
+        self.record = (
+            SecretRecord(
+                path="platform/agency-frappe",
+                version=4,
+                values={key: SecretStr(value) for key, value in (values or {}).items()},
+            )
+            if values is not None
+            else None
+        )
+        self.exc = exc
+        self.paths: list[str] = []
+
+    def read_kv(self, path: str):
+        self.paths.append(path)
+        if self.exc is not None:
+            raise self.exc
+        assert self.record is not None
+        return self.record
+
+
+AGENCY_PAIR = {"api_key": "agency-key", "api_secret": "agency-secret"}
+
+
+def resolve(
+    *,
+    secret_path: str | None = None,
+    api_key: str | None = None,
+    api_secret: str | None = None,
+    reader: object | None = None,
+):
+    from finance_platform.integrations.erpnext.agency_connection import (
+        resolve_agency_credentials,
+    )
+
+    return resolve_agency_credentials(
+        secret_path=secret_path,
+        api_key=SecretStr(api_key) if api_key else None,
+        api_secret=SecretStr(api_secret) if api_secret else None,
+        reader=reader,
+    )
+
+
+def test_the_agency_credential_resolves_from_the_configured_openbao_path() -> None:
+    reader = StubOpenBao(dict(AGENCY_PAIR))
+    pair = resolve(secret_path="platform/agency-frappe", reader=reader)
+    assert pair.api_key.get_secret_value() == "agency-key"
+    assert pair.api_secret.get_secret_value() == "agency-secret"
+    assert pair.source == "openbao:platform/agency-frappe"
+    # The reader was asked for exactly the configured path, through the platform's own client.
+    assert reader.paths == ["platform/agency-frappe"]
+
+
+def test_a_secret_path_without_a_reader_is_a_refusal_not_a_fallback() -> None:
+    with pytest.raises(AgencyConnectionSpecError, match="no OpenBao client"):
+        resolve(secret_path="platform/agency-frappe", reader=None)
+
+
+def test_a_missing_secret_at_the_configured_path_is_a_refusal() -> None:
+    from finance_platform.integrations.base import PermanentError
+
+    with pytest.raises(AgencyConnectionSpecError, match="could not be read from OpenBao"):
+        resolve(secret_path="platform/agency-frappe", reader=StubOpenBao(exc=PermanentError("openbao", "read secret", "permission denied")))
+
+
+def test_an_unreachable_openbao_is_a_refusal() -> None:
+    from finance_platform.integrations.base import TransientError
+
+    with pytest.raises(AgencyConnectionSpecError, match="could not be read from OpenBao"):
+        resolve(secret_path="platform/agency-frappe", reader=StubOpenBao(exc=TransientError("openbao", "read secret", "connection refused")))
+
+
+def test_a_secret_missing_one_field_is_a_refusal() -> None:
+    with pytest.raises(AgencyConnectionSpecError, match="does not hold api_secret"):
+        resolve(secret_path="platform/agency-frappe", reader=StubOpenBao({"api_key": "k"}))
+    with pytest.raises(AgencyConnectionSpecError, match="does not hold api_key"):
+        resolve(secret_path="platform/agency-frappe", reader=StubOpenBao({"api_secret": "s"}))
+
+
+def test_an_empty_credential_value_is_a_refusal() -> None:
+    with pytest.raises(AgencyConnectionSpecError, match="holds an empty api_secret"):
+        resolve(secret_path="platform/agency-frappe", reader=StubOpenBao({"api_key": "k", "api_secret": "   "}))
+
+
+def test_a_secret_path_and_a_direct_pair_together_are_refused() -> None:
+    with pytest.raises(AgencyConnectionSpecError, match="exactly one authoritative source"):
+        resolve(
+            secret_path="platform/agency-frappe",
+            api_key="k",
+            api_secret="s",
+            reader=StubOpenBao(dict(AGENCY_PAIR)),
+        )
+
+
+def test_a_partial_direct_pair_is_a_refusal() -> None:
+    with pytest.raises(AgencyConnectionSpecError, match="no api_secret"):
+        resolve(api_key="k")
+    with pytest.raises(AgencyConnectionSpecError, match="no api_key"):
+        resolve(api_secret="s")
+
+
+def test_a_complete_direct_pair_resolves_from_the_settings() -> None:
+    pair = resolve(api_key="direct-key", api_secret="direct-secret")
+    assert pair.api_key.get_secret_value() == "direct-key"
+    assert pair.source == "settings"
+
+
+def test_no_credential_source_at_all_is_a_refusal() -> None:
+    with pytest.raises(AgencyConnectionSpecError, match="holds no credential"):
+        resolve()
+
+
+def test_the_resolved_pair_never_prints_its_values() -> None:
+    pair = resolve(secret_path="platform/agency-frappe", reader=StubOpenBao(dict(AGENCY_PAIR)))
+    assert "agency-key" not in repr(pair)
+    assert "agency-secret" not in repr(pair)
+    assert repr(pair) == "AgencyCredentialPair(source='openbao:platform/agency-frappe')"
+
+
+def test_the_spec_builder_resolves_the_agency_secret_path_through_openbao() -> None:
+    class Section:
+        base_url = "https://agency.example.test"
+        secret_path = "platform/agency-frappe"
+        api_key = None
+        api_secret = None
+        company = AGENCY
+        integration_user = USER
+
+    class Settings:
+        agency_frappe = Section()
+
+    reader = StubOpenBao(dict(AGENCY_PAIR))
+    built = agency_connection_spec_from_settings(Settings(), EXPECTED, reader=reader)
+    # The built spec carries the pair that came from OpenBao, not empty direct settings.
+    assert built.api_key.get_secret_value() == "agency-key"
+    assert reader.paths == ["platform/agency-frappe"]
+
+
 # -- the verified connection -------------------------------------------------------
 
 

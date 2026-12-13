@@ -53,6 +53,41 @@ def test_a_partially_configured_section_is_invalid():
         settings.validate_for_environment()
 
 
+def test_the_agency_secret_path_is_a_complete_credential_source():
+    settings = Settings(  # type: ignore[arg-type]
+        agency_frappe={
+            "base_url": "https://agency.frappe.test",
+            "secret_path": "platform/agency-frappe",
+            "company": "Agency Studio LLC",
+        }
+    )
+    assert settings.integration_states()["agency_frappe"] is IntegrationState.CONFIGURED
+
+
+def test_a_secret_path_and_a_direct_pair_together_are_invalid():
+    settings = Settings(  # type: ignore[arg-type]
+        agency_frappe={
+            "base_url": "https://agency.frappe.test",
+            "secret_path": "platform/agency-frappe",
+            "api_key": "k",
+            "api_secret": "s",
+            "company": "Agency Studio LLC",
+        }
+    )
+    assert settings.integration_states()["agency_frappe"] is IntegrationState.INVALID
+
+
+def test_a_partial_direct_pair_is_invalid_but_a_secret_path_is_not():
+    settings = Settings(  # type: ignore[arg-type]
+        agency_frappe={
+            "base_url": "https://agency.frappe.test",
+            "api_key": "k",
+            "company": "Agency Studio LLC",
+        }
+    )
+    assert settings.integration_states()["agency_frappe"] is IntegrationState.INVALID
+
+
 def test_the_agency_company_is_part_of_the_agency_connection():
     settings = Settings(
         agency_frappe={

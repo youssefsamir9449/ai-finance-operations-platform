@@ -52,6 +52,7 @@ from finance_platform.integrations.base import (
     TransientError,
     json_body,
 )
+from finance_platform.integrations.erpnext.credentials import SecretReader
 from finance_platform.integrations.frappe.client import FrappeClient
 from finance_platform.security.authorization import AgencyAuthorizer, AgencyContext
 from finance_platform.security.context import (
@@ -126,6 +127,112 @@ class AgencyConnectionSpecError(PermanentError):
 
     def __init__(self, message: str) -> None:
         super().__init__("agency_frappe_connection", "spec", message)
+
+
+#: The fields the Agency credential record holds, the same two every customer record holds.
+AGENCY_CREDENTIAL_FIELDS = ("api_key", "api_secret")
+
+
+@dataclass(frozen=True)
+class AgencyCredentialPair:
+    """The agency's own credential pair, resolved from its one authoritative source.
+
+    `source` names where the pair came from so a report can say it without ever saying the pair:
+    ``openbao:<path>`` or ``settings``. The values stay in `SecretStr` and never appear in a
+    repr, a log line or a verification report.
+    """
+
+    api_key: SecretStr
+    api_secret: SecretStr
+    source: str
+
+    def __repr__(self) -> str:  # never print a credential
+        return f"AgencyCredentialPair(source={self.source!r})"
+
+
+def resolve_agency_credentials(
+    *,
+    secret_path: str | None,
+    api_key: SecretStr | None,
+    api_secret: SecretStr | None,
+    reader: SecretReader | None,
+) -> AgencyCredentialPair:
+    """Resolve the agency's own credential pair from its one authoritative source.
+
+    The contract is deterministic, and every ambiguous or partial state is a refusal rather than
+    a guess:
+
+    * a secret path AND a direct pair are both supplied - refused: two sources of truth for one
+      credential is how a stale pair survives a rotation;
+    * a secret path is supplied - the pair is read through the platform's own OpenBao client
+      (the `reader`), whose record must hold both `api_key` and `api_secret` and neither may be
+      empty; a missing, unreadable or unauthenticated secret is a refusal, never a fallback;
+    * only a direct pair is supplied - it must be complete: half a credential cannot authenticate
+      and must not look configured;
+    * nothing is supplied - refused: no unrelated or shared credential is ever substituted for
+      the agency's own.
+
+    Nothing in a refusal carries a credential value.
+    """
+    path = (secret_path or "").strip()
+    has_key = bool(api_key and api_key.get_secret_value().strip())
+    has_secret = bool(api_secret and api_secret.get_secret_value().strip())
+    has_direct = has_key or has_secret
+    if path and has_direct:
+        raise AgencyConnectionSpecError(
+            "the agency_frappe section names both an OpenBao secret path and a direct "
+            "credential pair; exactly one authoritative source is allowed. Remove one of them."
+        )
+    if path:
+        if reader is None:
+            raise AgencyConnectionSpecError(
+                f"the agency_frappe section names the OpenBao secret path {path!r} for its "
+                "credential, and no OpenBao client was supplied to read it; the credential is "
+                "not resolved by falling back to anything else"
+            )
+        try:
+            record = reader.read_kv(path)
+        except ExternalServiceError as exc:
+            raise AgencyConnectionSpecError(
+                f"the Agency credential at {path!r} could not be read from OpenBao: {exc.message}"
+            ) from exc
+        resolved: dict[str, SecretStr] = {}
+        for field in AGENCY_CREDENTIAL_FIELDS:
+            try:
+                value = record.get(field)
+            except Exception as exc:  # noqa: BLE001 - a missing field is a refusal
+                raise AgencyConnectionSpecError(
+                    f"the Agency credential at {path!r} does not hold {field}"
+                ) from exc
+            if not value.get_secret_value().strip():
+                raise AgencyConnectionSpecError(
+                    f"the Agency credential at {path!r} holds an empty {field}"
+                )
+            resolved[field] = SecretStr(value.get_secret_value().strip())
+        return AgencyCredentialPair(
+            api_key=resolved["api_key"],
+            api_secret=resolved["api_secret"],
+            source=f"openbao:{path}",
+        )
+    if has_direct:
+        if not (has_key and has_secret):
+            missing = "api_secret" if has_key else "api_key"
+            raise AgencyConnectionSpecError(
+                f"the agency_frappe section holds only a partial direct credential (no "
+                f"{missing}); a credential that cannot authenticate is a refusal, not a "
+                "configuration"
+            )
+        assert api_key is not None and api_secret is not None  # for the type checker
+        return AgencyCredentialPair(
+            api_key=SecretStr(api_key.get_secret_value().strip()),
+            api_secret=SecretStr(api_secret.get_secret_value().strip()),
+            source="settings",
+        )
+    raise AgencyConnectionSpecError(
+        "the agency_frappe section holds no credential: set "
+        "FINPLAT_AGENCY_FRAPPE__SECRET_PATH (resolved from the platform's OpenBao connection) or "
+        "a complete FINPLAT_AGENCY_FRAPPE__API_KEY/API_SECRET pair"
+    )
 
 
 
@@ -385,15 +492,19 @@ def agency_connection_spec_from_settings(
     expected_versions: Mapping[str, str],
     *,
     allow_loopback_http: bool = False,
+    reader: SecretReader | None = None,
 ) -> AgencyConnectionSpec:
     """Build the connection spec from the platform's own Agency settings section.
 
     The section is the platform's existing agency connection configuration - its URL, its
     Company, the integration account it acts as and its credential - resolved from the
-    environment or the secret manager exactly as every other integration resolves its own. The
-    expected versions come from the Agency lock, so the check never trusts a version it was not
-    given. A section without the integration user is refused: a connection that does not name the
-    identity it acts as cannot be verified as that identity.
+    environment or the secret manager exactly as every other integration resolves its own. When
+    the section names an OpenBao secret path, the credential pair is resolved through the supplied
+    `reader` (the platform's own OpenBao client), so the Agency credential is read from OpenBao
+    on the connection-construction path rather than existing as an unused option. The expected
+    versions come from the Agency lock, so the check never trusts a version it was not given. A
+    section without the integration user is refused: a connection that does not name the identity
+    it acts as cannot be verified as that identity.
     """
     section = getattr(settings, "agency_frappe", None)
     if section is None:
@@ -404,19 +515,23 @@ def agency_connection_spec_from_settings(
     base_url = (getattr(section, "base_url", None) or "").strip()
     integration_user = (getattr(section, "integration_user", None) or "").strip()
     company = (getattr(section, "company", None) or "").strip()
-    api_key = getattr(section, "api_key", None)
-    api_secret = getattr(section, "api_secret", None)
     if not integration_user:
         raise AgencyConnectionSpecError(
             "the agency_frappe section does not name the designated integration user, so the "
             "credential's identity cannot be verified"
         )
+    credentials = resolve_agency_credentials(
+        secret_path=getattr(section, "secret_path", None),
+        api_key=getattr(section, "api_key", None),
+        api_secret=getattr(section, "api_secret", None),
+        reader=reader,
+    )
     return AgencyConnectionSpec(
         base_url=base_url,
         integration_user=integration_user,
         company=company,
-        api_key=api_key or SecretStr(""),
-        api_secret=api_secret or SecretStr(""),
+        api_key=credentials.api_key,
+        api_secret=credentials.api_secret,
         expected_versions=expected_versions,
         allow_loopback_http=allow_loopback_http,
     )
@@ -775,15 +890,18 @@ def _as_int(value: Any) -> int:
 
 
 __all__ = [
-    "APPROVED_CRM_SETTINGS",
+    "AGENCY_CREDENTIAL_FIELDS",
     "AGENCY_READ_OPERATION",
+    "APPROVED_CRM_SETTINGS",
     "AgencyConnectionCheck",
     "AgencyConnectionSpec",
     "AgencyConnectionSpecError",
     "AgencyConnectionStatus",
     "AgencyConnectionVerification",
+    "AgencyCredentialPair",
     "REQUIRED_PERMISSIONS",
     "agency_connection_spec_from_settings",
     "describe_connection",
+    "resolve_agency_credentials",
     "verify_agency_connection",
 ]

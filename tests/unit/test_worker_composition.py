@@ -150,6 +150,73 @@ def test_the_worker_still_builds_a_customer_client_for_a_different_site(monkeypa
     assert client is not None
 
 
+def test_the_worker_resolves_the_agency_credential_from_openbao_for_the_separation_check(
+    monkeypatch,
+) -> None:
+    # The agency's own key, resolved once through the worker's OpenBao client, is what the
+    # separation check compares every customer credential against: a customer whose secret holds
+    # the agency's own key is refused on the real construction path.
+    from pydantic import SecretStr
+
+    from finance_platform.integrations.openbao.client import OpenBaoClient, SecretRecord
+
+    read_paths: list[str] = []
+
+    def read_kv(self, path):
+        read_paths.append(path)
+        if path == "platform/agency-frappe":
+            return SecretRecord(
+                path=path,
+                version=7,
+                values={
+                    "api_key": SecretStr("the-agency-key"),
+                    "api_secret": SecretStr("the-agency-secret"),
+                },
+            )
+        return SecretRecord(
+            path=path,
+            version=1,
+            values={
+                "api_key": SecretStr("the-agency-key"),  # the customer holds the agency's key
+                "api_secret": SecretStr("customer-secret"),
+            },
+        )
+
+    monkeypatch.setattr(OpenBaoClient, "read_kv", read_kv)
+    acts = build_activities(
+        settings(
+            Environment.LOCAL,
+            agency_frappe={
+                "base_url": "https://agency.example.test",
+                "secret_path": "platform/agency-frappe",
+                "company": "Agency Studio LLC",
+            },
+        ),
+        registry=registry(),
+    )
+    assert read_paths == ["platform/agency-frappe"]  # resolved once, not per customer
+    with pytest.raises(CustomerCredentialError) as exc:
+        acts.erpnext_factory(next_binding(acts))
+    assert "must stay separate" in str(exc.value)
+
+
+def test_an_ambiguous_agency_credential_source_refuses_to_build_the_worker() -> None:
+    with pytest.raises(ConfigurationError) as exc:
+        build_activities(
+            settings(
+                Environment.LOCAL,
+                agency_frappe={
+                    "base_url": "https://agency.example.test",
+                    "secret_path": "platform/agency-frappe",
+                    "api_key": "direct-key",
+                    "api_secret": "direct-secret",
+                },
+            ),
+            registry=registry(),
+        )
+    assert "exactly one authoritative source" in str(exc.value)
+
+
 def next_binding(acts):  # type: ignore[no-untyped-def]
     from finance_platform.domain.finance_processes.ap_invoice import SiteBindingInfo
 

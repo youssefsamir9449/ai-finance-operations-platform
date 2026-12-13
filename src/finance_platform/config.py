@@ -92,14 +92,24 @@ class AgencyFrappeSettings(_Section):
     One credential section, not two: CRM and the agency's ERPNext are apps on the same Site, so they
     share the transport, the credential and the failure model, and are separated by typed clients and
     the roles the integration user holds. The credential is a dedicated integration user's API
-    key/secret held in OpenBao, never an employee account and never an Administrator. See
+    key/secret, never an employee account and never an Administrator. See
     docs/integrations/frappe-crm.md and docs/architecture/architecture-decisions/ADR-0015.
 
     `company` is the agency's legal Company on that Site. It is required, because every agency record
     is created inside a Company and the adapter refuses to guess one.
+
+    The credential itself has exactly one authoritative source. `secret_path` names the OpenBao KV
+    path (the platform's own OpenBao connection and authentication) whose record holds the
+    `api_key` and `api_secret` fields - the same design every customer binding uses, so the agency's
+    own credential is resolved the same way a customer's is. A direct `api_key`/`api_secret` pair in
+    the process environment remains supported, but naming both a secret path and a direct pair is
+    refused: two sources of truth for one credential is how a stale pair survives a rotation.
     """
 
     base_url: str | None = None
+    #: The OpenBao KV path holding this Site's credential pair, e.g. `platform/agency-frappe`.
+    #: When it is set, `api_key`/`api_secret` must not be: one authoritative source only.
+    secret_path: str | None = None
     api_key: SecretStr | None = None
     api_secret: SecretStr | None = None
     company: str | None = None
@@ -113,10 +123,25 @@ class AgencyFrappeSettings(_Section):
     timeout_seconds: float = Field(default=20.0, gt=0)
 
     def state(self) -> IntegrationState:
-        return _state(
-            required=True,
-            values=(self.base_url, self.api_key, self.api_secret, self.company),
+        has_secret_path = bool((self.secret_path or "").strip())
+        has_key = bool(
+            self.api_key and self.api_key.get_secret_value().strip()
         )
+        has_secret = bool(
+            self.api_secret and self.api_secret.get_secret_value().strip()
+        )
+        has_direct = has_key or has_secret
+        if not has_secret_path and not has_direct:
+            return _state(required=True, values=(self.base_url, self.company))
+        # Two sources of truth for one credential is a refusal, not a preference: a section that
+        # names a secret path AND carries a direct pair would let a stale pair survive a rotation.
+        if has_secret_path and has_direct:
+            return IntegrationState.INVALID
+        # A partial direct pair is not a credential: an api_key without its api_secret cannot
+        # authenticate and must not look configured.
+        if has_direct and not (has_key and has_secret):
+            return IntegrationState.INVALID
+        return _state(required=True, values=(self.base_url, self.company))
 
 
 class EuronSettings(_Section):

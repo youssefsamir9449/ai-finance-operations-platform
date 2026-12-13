@@ -161,6 +161,38 @@ def build_activities(
     )
     idempotency = idempotency or idempotency_store(settings)
 
+    # The agency's own credential, resolved once through the same OpenBao client the customers'
+    # credentials use. It exists for one purpose here: the separation check that refuses a
+    # customer whose binding carries the agency's own key. When no credential source is named
+    # at all there is nothing to compare against and the check stays off, exactly as before; an
+    # ambiguous (secret path AND direct pair) or partial credential is a hard failure, never
+    # silently unchecked.
+    _agency_section = settings.agency_frappe
+    _agency_has_direct = bool(
+        (_agency_section.api_key and _agency_section.api_key.get_secret_value().strip())
+        or (_agency_section.api_secret and _agency_section.api_secret.get_secret_value().strip())
+    )
+    if not (_agency_section.secret_path or "").strip() and not _agency_has_direct:
+        agency_pair = None
+    else:
+        from finance_platform.integrations.erpnext.agency_connection import (
+            AgencyConnectionSpecError,
+            resolve_agency_credentials,
+        )
+
+        try:
+            agency_pair = resolve_agency_credentials(
+                secret_path=_agency_section.secret_path,
+                api_key=_agency_section.api_key,
+                api_secret=_agency_section.api_secret,
+                reader=openbao,
+            )
+        except AgencyConnectionSpecError as exc:
+            # An ambiguous or partial agency credential is a configuration problem in the
+            # worker's own error vocabulary, so it refuses to start rather than silently
+            # continuing without the separation check.
+            raise ConfigurationError(exc.message) from exc
+
     def euron_for(customer_id: str) -> tuple[EuronClient, str]:
         """One Euron client per customer, bound to that customer's own project and agent.
 
@@ -197,7 +229,7 @@ def build_activities(
             agency_base_url=settings.agency_frappe.base_url,
         )
         assert_not_the_agency_credential(
-            credentials, agency_api_key=settings.agency_frappe.api_key
+            credentials, agency_api_key=agency_pair.api_key if agency_pair else None
         )
         if credentials.base_url.rstrip("/") != binding.site_base_url.rstrip("/"):
             raise ConfigurationError(
