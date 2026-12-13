@@ -604,10 +604,34 @@ if not frappe.db.exists("Role", ROLE):
     ).insert()
     frappe.db.commit()
 
-from frappe.permissions import add_permission
+# The pinned frappe.permissions.add_permission (frappe@314dec4) creates a Custom DocPerm only
+# when none exists yet for the same (doctype, role, permlevel, if_owner=0) combination; when one
+# exists it returns without setting the requested permission type. Calling it for Customer.read
+# and then Customer.write therefore leaves write unset on every Site that already holds the read
+# record. The upsert below uses the framework's own two APIs for the two cases instead:
+# add_permission creates the missing record, and update_permission_property - which updates an
+# existing record but never creates one - repairs an existing partial record. No permission record
+# is ever written directly.
+from frappe.permissions import add_permission, update_permission_property
+
+
+def _ensure_permission(doctype, role, ptype):
+    if not frappe.db.exists(
+        "Custom DocPerm", {"parent": doctype, "role": role, "permlevel": 0, "if_owner": 0}
+    ):
+        add_permission(doctype, role, ptype=ptype)
+    else:
+        update_permission_property(doctype, role, 0, ptype, value=1)
+
 
 for doctype, permission_type in REQUIRED_PERMISSIONS:
-    add_permission(doctype, ROLE, ptype=permission_type)
+    _ensure_permission(doctype, ROLE, permission_type)
+# A record the framework's own API creates carries the Custom DocPerm doctype's defaults (read
+# and export). read is part of this role's contract on every DocType above; export is not part
+# of it, so the framework's default is explicitly cleared and the role keeps exactly the
+# required flags.
+for doctype in sorted({want for want, _ in REQUIRED_PERMISSIONS}):
+    update_permission_property(doctype, ROLE, 0, "export", value=0)
 frappe.db.commit()
 frappe.clear_cache()
 
@@ -667,6 +691,60 @@ else:
 frappe.clear_cache()
 account = frappe.get_doc("User", user)
 held_roles = sorted(str(row.role) for row in account.get("roles") or [])
+
+# Re-read the persisted permission records - the database's answer, not the in-memory objects the
+# writes produced - and refuse unless the role holds exactly the contract on every DocType:
+# every required ptype set, no ptype beyond the contract (a mutating ptype the workflow never
+# asked for), no second record, and no record on any other DocType.
+PERSISTED_TYPES = ("read", "write", "create", "delete", "submit", "cancel", "amend", "export")
+records = frappe.get_all(
+    "Custom DocPerm",
+    filters={"role": ROLE, "permlevel": 0, "if_owner": 0},
+    fields=["parent"] + list(PERSISTED_TYPES),
+)
+by_doctype = {}
+for row in records:
+    by_doctype.setdefault(str(row.parent), []).append(row)
+required_by_doctype = {}
+for doctype, ptype in REQUIRED_PERMISSIONS:
+    required_by_doctype.setdefault(doctype, set()).add(ptype)
+missing_records = []
+unintended = []
+extra_doctypes = sorted(set(by_doctype) - set(required_by_doctype))
+for doctype, required in sorted(required_by_doctype.items()):
+    rows = by_doctype.get(doctype, [])
+    if not rows:
+        missing_records.extend(f"{doctype}.{ptype}" for ptype in sorted(required))
+        continue
+    if len(rows) > 1:
+        raise RuntimeError(
+            f"the integration role {ROLE!r} holds {len(rows)} permission records on "
+            f"{doctype}: reconcile them to one record by hand before rerunning activation"
+        )
+    row = rows[0]
+    for ptype in PERSISTED_TYPES:
+        present = int(getattr(row, ptype) or 0) == 1
+        if ptype in required and not present:
+            missing_records.append(f"{doctype}.{ptype}")
+        elif ptype not in required and present:
+            unintended.append(f"{doctype}.{ptype}")
+if missing_records:
+    raise RuntimeError(
+        f"the persisted permission records for {ROLE!r} do not hold every required grant: "
+        f"{', '.join(missing_records)}. The integration account was not activated"
+    )
+if unintended:
+    raise RuntimeError(
+        f"the integration role {ROLE!r} holds broader grants than the activation requires: "
+        f"{', '.join(unintended)}. Activation never widens a role; reconcile it by hand"
+    )
+if extra_doctypes:
+    raise RuntimeError(
+        f"the integration role {ROLE!r} holds permission records on DocTypes it was never "
+        f"granted: {', '.join(extra_doctypes)}. Activation never widens a role; reconcile it "
+        "by hand"
+    )
+
 missing = [
     f"{doctype}.{permission_type}"
     for doctype, permission_type in REQUIRED_PERMISSIONS

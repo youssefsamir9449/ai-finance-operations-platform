@@ -363,30 +363,90 @@ class FakeAccountDocument:
 
 
 class FakeAccountFrappe:
+    """A scripted Frappe whose permission APIs carry the pinned framework's semantics.
+
+    The pinned frappe.permissions.add_permission (frappe@314dec4) refuses to touch an existing
+    Custom DocPerm: it looks the record up by (doctype, role, permlevel, if_owner=0) and returns
+    without setting the requested permission type when one exists. update_permission_property
+    (frappe@314dec4) is the mirror image: it updates the record looked up by (doctype, role,
+    permlevel) and never creates one. A record created through the API carries the Custom DocPerm
+    doctype's own defaults, read=1 and export=1. These are the behaviours the activation program
+    must survive, so the fake implements them rather than recording calls.
+    """
+
+    #: The Custom DocPerm doctype's pinned field defaults: a record the framework's API creates
+    #: starts with read and export set, everything else clear.
+    PTYPE_DEFAULTS = {
+        "read": 1,
+        "export": 1,
+        "write": 0,
+        "create": 0,
+        "delete": 0,
+        "submit": 0,
+        "cancel": 0,
+        "amend": 0,
+        "select": 0,
+        "share": 0,
+        "print": 0,
+        "email": 0,
+        "report": 0,
+        "import": 0,
+        "mask": 0,
+    }
+
     def __init__(
         self,
         *,
         existing_user: FakeAccountDocument | None = None,
         permission_answers: dict[tuple[str, str], bool] | None = None,
+        custom_docperms: list[dict[str, object]] | None = None,
+        standard_docperms: list[dict[str, object]] | None = None,
     ) -> None:
         self.users: dict[str, FakeAccountDocument] = {}
         if existing_user is not None:
             self.users[str(existing_user.email)] = existing_user
         self.roles: set[str] = set()
-        self.permission_answers = dict(
-            {permission: True for permission in REQUIRED_PERMISSIONS}
-            if permission_answers is None
-            else permission_answers
+        #: Scripted effective-permission answers; when a (doctype, ptype) key is present it
+        #: overrides the store, which is how a missing *effective* permission is injected.
+        self.permission_answers = permission_answers
+        self.custom_docperms: list[dict[str, object]] = (
+            custom_docperms if custom_docperms is not None else []
         )
+        #: The standard DocPerms other roles hold; setup_custom_perms copies them the first time
+        #: a custom permission is asked for on the DocType.
+        self.standard_docperms = standard_docperms if standard_docperms is not None else [
+            {
+                "parent": "Customer",
+                "role": "Sales Master Manager",
+                "permlevel": 0,
+                "if_owner": 0,
+                "read": 1,
+                "write": 1,
+                "create": 1,
+                "delete": 1,
+            }
+        ]
         self.ops: list[tuple[object, ...]] = []
+        self.permission_api_calls: list[tuple[object, ...]] = []
+        self.silently_skipped_permissions: list[tuple[str, str, str]] = []
         self.added_permissions: list[tuple[str, str, str]] = []
+        self.updated_permissions: list[tuple[str, str, str, int]] = []
         self.deployment_users: tuple[str, ...] = ()
+
+    def _matching(
+        self, filters: dict[str, object], rows: list[dict[str, object]]
+    ) -> list[dict[str, object]]:
+        return [row for row in rows if all(row.get(key) == value for key, value in filters.items())]
 
     def module(self) -> types.ModuleType:
         site = self
 
         def exists(doctype, name):
             site.ops.append(("exists", doctype, name))
+            if isinstance(name, dict):
+                if doctype == "Custom DocPerm":
+                    return bool(site._matching(name, site.custom_docperms))
+                return False
             if doctype == "Role":
                 return name in site.roles
             if doctype == "User":
@@ -410,24 +470,114 @@ class FakeAccountFrappe:
                 return {key: getattr(user, key, None) for key in field}
             return getattr(user, field, None)
 
+        def get_all(doctype, fields=None, filters=None, limit=None, **kw):
+            site.ops.append(("get_all", doctype))
+            assert doctype == "Custom DocPerm", f"unexpected get_all: {doctype}"
+            rows = site._matching(filters or {}, site.custom_docperms)
+            if limit is not None:
+                rows = rows[: int(limit)]
+            return [SimpleNamespace(**dict(row)) for row in rows]
+
         def has_permission(doctype, permission_type, user=None, doc=None, **kw):
             site.ops.append(("has_permission", doctype, permission_type, user))
-            return bool(site.permission_answers.get((doctype, permission_type), False))
+            answers = site.permission_answers or {}
+            if (doctype, permission_type) in answers:
+                return bool(answers[(doctype, permission_type)])
+            # The effective answer is derived from the persisted records through the user's own
+            # roles, the way the framework's permission engine derives it.
+            account = site.users.get(user) if user else None
+            if account is None:
+                return False
+            held = {str(row.role) for row in account.get("roles") or []}
+            return any(
+                row.get("parent") == doctype
+                and row.get("role") in held
+                and int(row.get(permission_type) or 0) == 1
+                for row in site.custom_docperms
+            )
+
+        def setup_custom_perms(doctype):
+            # The pinned behaviour: the first custom permission on a DocType copies every
+            # standard DocPerm the DocType holds, for the roles that already hold them.
+            if any(row.get("parent") == doctype for row in site.custom_docperms):
+                return False
+            site.custom_docperms.extend(
+                dict(row) for row in site.standard_docperms if row.get("parent") == doctype
+            )
+            return True
+
+        def add_permission(doctype, role, permlevel=0, ptype=None):
+            site.permission_api_calls.append(("add_permission", doctype, role, permlevel, ptype))
+            setup_custom_perms(doctype)
+            existing = site._matching(
+                {"parent": doctype, "role": role, "permlevel": permlevel, "if_owner": 0},
+                site.custom_docperms,
+            )
+            if existing:
+                # The pinned early return: the requested permission type is NOT set on the
+                # record that is already there.
+                site.silently_skipped_permissions.append((doctype, role, str(ptype)))
+                return None
+            if not ptype:
+                ptype = "read"
+            row: dict[str, object] = {
+                "parent": doctype,
+                "role": role,
+                "permlevel": permlevel,
+                "if_owner": 0,
+            }
+            row.update(site.PTYPE_DEFAULTS)
+            row[ptype] = 1
+            site.custom_docperms.append(row)
+            site.added_permissions.append((doctype, role, str(ptype)))
+            site.ops.append(("clear_cache", doctype))
+            return f"cdp-{len(site.custom_docperms)}"
+
+        def update_permission_property(
+            doctype, role, permlevel, ptype, value=None, validate=True, if_owner=0
+        ):
+            site.permission_api_calls.append(
+                ("update_permission_property", doctype, role, permlevel, ptype, value)
+            )
+            setup_custom_perms(doctype)
+            # The pinned lookup deliberately carries no if_owner filter.
+            matches = site._matching(
+                {"parent": doctype, "role": role, "permlevel": permlevel}, site.custom_docperms
+            )
+            if matches:
+                matches[0][ptype] = 1 if value else 0
+                site.updated_permissions.append((doctype, role, str(ptype), int(bool(value))))
+                site.ops.append(("clear_cache", doctype))
+            # A missing record is silently not created: the pinned behaviour.
 
         module = types.ModuleType("frappe")
         module.db = types.SimpleNamespace(exists=exists, get_value=get_value, commit=lambda: site.ops.append(("commit",)))
         module.get_doc = get_doc
+        module.get_all = get_all
         module.has_permission = has_permission
         module.conf = SimpleNamespace(get=lambda key: site.deployment_users if key == "finance_platform_staging_deployment_users" else None)
         module.flags = SimpleNamespace(mute_emails=False)
         module.clear_cache = lambda: site.ops.append(("clear_cache",))
 
         permissions_module = types.ModuleType("frappe.permissions")
-        permissions_module.add_permission = (
-            lambda doctype, role, ptype=None, permlevel=0: site.added_permissions.append((doctype, role, str(ptype)))
-        )
+        permissions_module.add_permission = add_permission
+        permissions_module.update_permission_property = update_permission_property
         module.permissions = permissions_module
         return module
+
+
+def permission_row(doctype: str, role: str = ROLE, **ptypes: int) -> dict[str, object]:
+    """A Custom DocPerm row as the pinned framework would have persisted it."""
+    row: dict[str, object] = {
+        "parent": doctype,
+        "role": role,
+        "permlevel": 0,
+        "if_owner": 0,
+    }
+    row.update(FakeAccountFrappe.PTYPE_DEFAULTS)
+    row.update({key: value for key, value in ptypes.items()})
+    return row
+
 
 
 def user_document(*, roles: list[str] | None = None, enabled: int = 1, user_type: str = "System User") -> FakeAccountDocument:
@@ -484,13 +634,188 @@ def test_a_rerun_with_the_account_present_verifies_without_creating_again() -> N
     assert ("insert", "Role", ROLE) not in site.ops
 
 
-def test_the_role_and_exactly_the_required_permissions_are_granted() -> None:
+def test_the_pinned_add_permission_leaves_a_second_ptype_unset() -> None:
+    # The root cause this activation must survive, stated as the pinned framework's own behaviour:
+    # add_permission(Customer, read) followed by add_permission(Customer, write) does NOT grant
+    # write, because the second call finds the record the first created and returns without
+    # setting the permission type it was asked for.
+    site = FakeAccountFrappe(custom_docperms=[])
+    add_permission = site.module().permissions.add_permission
+
+    add_permission("Customer", ROLE, ptype="read")
+    add_permission("Customer", ROLE, ptype="write")
+    rows = [row for row in site.custom_docperms if row.get("role") == ROLE]
+    assert len(rows) == 1
+    assert rows[0]["read"] == 1
+    assert rows[0]["write"] == 0
+    assert site.silently_skipped_permissions == [("Customer", ROLE, "write")]
+
+
+def test_the_activation_persists_exactly_the_required_permission_records() -> None:
+    site = FakeAccountFrappe()
+    output, error = run_user_program(site)
+    assert error is None, error
+    # One record per required DocType, with exactly the required permission flags - Customer
+    # holds both read and write on its single record, everything else is read-only, and no
+    # record carries anything beyond the contract (not even the framework's own export default).
+    records = sorted(
+        (row for row in site.custom_docperms if row.get("role") == ROLE),
+        key=lambda row: str(row["parent"]),
+    )
+    assert [str(row["parent"]) for row in records] == [
+        "CRM Deal",
+        "CRM Settings",
+        "Company",
+        "Customer",
+        "ERPNext CRM Settings",
+    ]
+    for row in records:
+        doctype = str(row["parent"])
+        required = {ptype for want, ptype in REQUIRED_PERMISSIONS if want == doctype}
+        for ptype, value in row.items():
+            if ptype in ("parent", "role", "permlevel", "if_owner"):
+                continue
+            if isinstance(value, int):
+                assert value == (1 if ptype in required else 0), (doctype, ptype, value)
+    assert "PASS integration account" in output
+
+
+def test_an_existing_read_only_customer_record_is_repaired_with_write() -> None:
+    # The state the previous activation logic could leave behind: Customer holds its read
+    # record and write was silently skipped. Rerunning the activation repairs the record in
+    # place instead of failing or duplicating it.
+    site = FakeAccountFrappe(custom_docperms=[permission_row("Customer", read=1)])
+    _output, error = run_user_program(site)
+    assert error is None, error
+    rows = [row for row in site.custom_docperms if row.get("role") == ROLE and row.get("parent") == "Customer"]
+    assert len(rows) == 1
+    assert rows[0]["read"] == 1
+    assert rows[0]["write"] == 1
+
+
+def test_existing_incomplete_records_are_repaired_to_the_full_contract() -> None:
+    site = FakeAccountFrappe(
+        custom_docperms=[
+            permission_row("Customer", read=1),
+            permission_row("CRM Deal", read=1),
+            permission_row("Company", read=1),
+        ]
+    )
+    _output, error = run_user_program(site)
+    assert error is None, error
+    records = {str(row["parent"]): row for row in site.custom_docperms if row.get("role") == ROLE}
+    assert set(records) == {want for want, _ in REQUIRED_PERMISSIONS}
+    for doctype, row in records.items():
+        required = {ptype for want, ptype in REQUIRED_PERMISSIONS if want == doctype}
+        for ptype in ("read", "write"):
+            assert int(row.get(ptype) or 0) == (1 if ptype in required else 0), (doctype, ptype)
+
+
+def test_a_rerun_never_creates_duplicate_permission_records() -> None:
+    site = FakeAccountFrappe()
+    _output, first_error = run_user_program(site)
+    assert first_error is None, first_error
+    created = [row for row in site.custom_docperms if row.get("role") == ROLE]
+    site.permission_api_calls.clear()
+    _output, second_error = run_user_program(site)
+    assert second_error is None, second_error
+    after = [row for row in site.custom_docperms if row.get("role") == ROLE]
+    # Nothing was duplicated: the second run re-reads, creates nothing, and only reasserts the
+    # same flags on the records that are already there.
+    assert len(after) == len(created) == len({want for want, _ in REQUIRED_PERMISSIONS})
+    added_second_run = [call for call in site.permission_api_calls if call[0] == "add_permission"]
+    assert not added_second_run
+
+
+def test_existing_valid_permissions_are_left_unchanged() -> None:
+    site = FakeAccountFrappe(
+        custom_docperms=[
+            permission_row("Customer", read=1, write=1),
+            permission_row("CRM Deal", read=1),
+            permission_row("Company", read=1),
+            permission_row("ERPNext CRM Settings", read=1),
+            permission_row("CRM Settings", read=1),
+        ]
+    )
+    _output, error = run_user_program(site)
+    assert error is None, error
+    records = {str(row["parent"]): row for row in site.custom_docperms if row.get("role") == ROLE}
+    # The Customer record still holds exactly read and write: no export, no create, nothing else.
+    assert records["Customer"]["read"] == 1 and records["Customer"]["write"] == 1
+    assert records["Customer"]["create"] == 0 and records["Customer"]["export"] == 0
+
+
+def test_unrelated_roles_and_their_permissions_are_unchanged() -> None:
     site = FakeAccountFrappe()
     _output, error = run_user_program(site)
     assert error is None, error
-    assert site.added_permissions == [
-        (doctype, ROLE, permission_type) for doctype, permission_type in REQUIRED_PERMISSIONS
-    ]
+    # setup_custom_perms copied the standard rows for the roles that already held them; those
+    # copies keep the values the standard DocPerms had, and no standard role lost anything.
+    unrelated = [row for row in site.custom_docperms if row.get("role") == "Sales Master Manager"]
+    # setup_custom_perms copied the standard rows with their values intact; nothing a standard
+    # role held was altered, and the integration role was granted nothing beyond its contract.
+    assert unrelated == [dict(row) for row in site.standard_docperms if row.get("parent") == "Customer"]
+    integration = [row for row in site.custom_docperms if row.get("role") == ROLE]
+    assert integration and all(row["create"] == 0 and row["delete"] == 0 for row in integration)
+
+
+def test_a_persisted_grant_beyond_the_contract_is_refused() -> None:
+    # An operator (or a previous bug) left the role holding create on Customer: the activation
+    # never widens a role to make its own contract pass, so it refuses instead.
+    site = FakeAccountFrappe(custom_docperms=[permission_row("Customer", read=1, write=1, create=1)])
+    _output, error = run_user_program(site)
+    assert error is not None
+    assert "broader grants" in str(error)
+    assert "Customer.create" in str(error)
+
+
+def test_a_persisted_record_on_an_unrequired_doctype_is_refused() -> None:
+    site = FakeAccountFrappe(custom_docperms=[permission_row("Sales Invoice", read=1)])
+    _output, error = run_user_program(site)
+    assert error is not None
+    assert "DocTypes it was never granted" in str(error)
+    assert "Sales Invoice" in str(error)
+
+
+def test_duplicate_records_for_one_doctype_are_refused_as_ambiguous() -> None:
+    site = FakeAccountFrappe(
+        custom_docperms=[
+            permission_row("Customer", read=1),
+            permission_row("Customer", read=1, write=1),
+        ]
+    )
+    _output, error = run_user_program(site)
+    assert error is not None
+    assert "reconcile them to one record" in str(error)
+
+
+def test_a_missing_persisted_permission_record_fails_the_activation() -> None:
+    # The re-read of the persisted records is the database's answer: a required ptype that the
+    # upsert could not establish fails the stage even though the writes were "made".
+    site = FakeAccountFrappe()
+    module = site.module()
+    base_exists = module.db.exists
+
+    def exists(doctype, name):  # noqa: E731 - scripted refusal
+        # Pretend every Custom DocPerm already exists, so the upsert takes only the update path
+        # while the store stays empty: the update path creates nothing (the pinned behaviour),
+        # the re-read reports the truth, and the stage refuses instead of reporting success.
+        if isinstance(name, dict) and doctype == "Custom DocPerm":
+            return True
+        return base_exists(doctype, name)
+
+    module.db = SimpleNamespace(exists=exists, get_value=module.db.get_value, commit=module.db.commit)
+    _output, error = run_program(
+        USER_PROGRAM,
+        module,
+        {
+            "AGENCY_INTEGRATION_USER": INTEGRATION_USER,
+            "AGENCY_INTEGRATION_USER_FIRST_NAME": FIRST_NAME,
+            "AGENCY_ADOPT_INTEGRATION_USER": "0",
+        },
+    )
+    assert error is not None
+    assert "do not hold every required grant" in str(error)
 
 
 def test_protected_identities_are_refused_as_integration_accounts() -> None:
