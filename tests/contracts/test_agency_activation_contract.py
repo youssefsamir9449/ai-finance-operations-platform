@@ -140,10 +140,16 @@ class FakeWizardFrappe:
         if system_settings:
             self.system_settings.update(system_settings)
         self.languages = {
-            "English": {"language_code": "en", "enabled": 1},
+            "English": {
+                "language_name": "English",
+                "language_code": "en",
+                "enabled": 1,
+            },
         }
         if languages:
             self.languages.update(languages)
+        for language_name, language_row in self.languages.items():
+            language_row.setdefault("language_name", language_name)
         self.countries = {"Egypt", "United Arab Emirates", "Germany"}
         self.currencies = {"EGP", "AED", "EUR", "USD"}
         self.ops: list[tuple[object, ...]] = []
@@ -637,7 +643,12 @@ def test_a_failed_post_setup_verification_blocks_activation() -> None:
         )
         return {"status": "ok"}
 
-    module.get_attr = lambda path: company_only_wizard  # noqa: E731 - scripted state
+    original_get_attr = module.get_attr
+    module.get_attr = lambda path: (
+        company_only_wizard
+        if path == "frappe.desk.page.setup_wizard.setup_wizard.setup_complete"
+        else original_get_attr(path)
+    )
     output, error = run_program(WIZARD_PROGRAM, module, dict(WIZARD_INPUTS))
     assert error is not None
     assert "fiscal year" in str(error)
@@ -652,7 +663,12 @@ def test_the_wizard_result_that_is_not_ok_is_refused() -> None:
     def refusing_wizard(args):
         return {"status": "failed"}
 
-    module.get_attr = lambda path: refusing_wizard  # noqa: E731 - scripted refusal
+    original_get_attr = module.get_attr
+    module.get_attr = lambda path: (
+        refusing_wizard
+        if path == "frappe.desk.page.setup_wizard.setup_wizard.setup_complete"
+        else original_get_attr(path)
+    )
     output, error = run_program(WIZARD_PROGRAM, module, dict(WIZARD_INPUTS))
     assert error is not None
     assert "did not report success" in str(error)
