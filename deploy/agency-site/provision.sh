@@ -158,7 +158,7 @@ if [[ -f "$BENCH_PATH/sites/$AGENCY_SITE/site_config.json" ]]; then
   REDIS_SITE_ARGS+=(--site "$AGENCY_SITE")
 fi
 if ! python3.14 "$RUNTIME_VALIDATOR" redis --bench-path "$BENCH_PATH" \
-  --expected-version "$REDIS_VERSION" "${REDIS_SITE_ARGS[@]}"; then
+  --environment-lock "$ENV_LOCK" --expected-version "$REDIS_VERSION" "${REDIS_SITE_ARGS[@]}"; then
   if [[ "$CREATED_BENCH" -eq 1 ]]; then
     printf 'The new Bench is initialized, but its Redis processes are not healthy yet. Start the configured redis_cache and redis_queue services, then rerun with AGENCY_RESUME_BENCH=1.\n' >&2
   else

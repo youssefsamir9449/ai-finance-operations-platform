@@ -19,8 +19,12 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[2]
 AGENCY = ROOT / "deploy" / "agency-site"
+sys.path.insert(0, str(AGENCY))
+import runtime_validation as runtime  # noqa: E402  (the Agency validator lives beside the lock)
 APP_LOCK_PATH = AGENCY / "apps.lock.json"
 ENVIRONMENT_LOCK_PATH = AGENCY / "environment.lock.json"
 README_PATH = AGENCY / "README.md"
@@ -136,7 +140,7 @@ def test_the_bench_cli_is_pinned_to_a_tag_and_commit() -> None:
     assert any(str(item).startswith("uv~=") for item in dependencies)
 
 
-def test_the_database_and_cache_are_exact_images_with_digests() -> None:
+def test_the_database_and_cache_record_versions_with_container_metadata_as_reference() -> None:
     services = section(load_environment_lock(), "services")
     database = section(services, "database")
     cache = section(services, "cache")
@@ -144,28 +148,40 @@ def test_the_database_and_cache_are_exact_images_with_digests() -> None:
     for name, entry in (("database", database), ("cache", cache)):
         version = str(entry["version"])
         assert EXACT_VERSION.fullmatch(version), f"{name} version must be an exact patch release"
-        assert DIGEST.fullmatch(str(entry["digest"])), f"{name} must record an image digest"
-        image = str(entry["image"])
-        assert image.endswith(version) or image.endswith(f"{version}-alpine"), (
-            f"{name} image tag must carry the pinned version"
+        deployment = section(entry, "deployment")
+        assert "standalone" in str(deployment["model"]).lower(), (
+            f"{name} must describe the standalone host deployment"
         )
+        assert str(deployment["note"]).strip(), f"{name} must say what the deployment is not"
+        # Container metadata is evidence about the version line, never the deployed artifact.
+        for field in ("image", "digest", "platform_digests", "services", "required_config"):
+            if field in ("required_config",):
+                continue
+            assert field not in entry, f"{name}.{field} must not present a container as the runtime"
+        references = [section(entry, key) for key in ("upstream_reference", "docker_reference") if key in entry]
+        assert references, f"{name} must keep its upstream evidence"
+        container_references = [ref for ref in references if "image" in ref or "digest" in ref]
+        assert container_references, f"{name} must keep the upstream container evidence"
+        for reference in container_references:
+            assert "reference only" in str(reference["note"]).lower(), (
+                f"{name} must label the container image as a reference"
+            )
+            assert DIGEST.fullmatch(str(reference["digest"])), f"{name} must keep the upstream digest as reference"
         assert str(entry["supported_range"]).split(":")[0].strip(), f"{name} must record why the line is supported"
         assert entry["supported_range_source"], f"{name} must name the source of the supported range"
         assert entry["verified_at"] and entry["verification"]
 
-    assert str(database["supported_range_source"]).find(str(section(section(load_app_lock(), "bench"), "frappe")["sha"])) >= 0
-    platforms = database["platform_digests"]
-    assert isinstance(platforms, dict) and platforms
+    assert str(database["supported_range_source"]).find(
+        str(section(section(load_app_lock(), "bench"), "frappe")["sha"])) >= 0
+    platforms = section(section(database, "upstream_reference"), "platform_digests")
+    assert platforms
     for digest in platforms.values():
         assert DIGEST.fullmatch(str(digest))
-    config = database["required_config"]
-    assert isinstance(config, dict)
+    config = section(database, "required_config")
     assert config["character_set_server"] == "utf8mb4"
     assert config["collation_server"] == "utf8mb4_unicode_ci"
     assert config["innodb_snapshot_isolation"] == "OFF"
-    cache_services = cache["services"]
-    assert isinstance(cache_services, list)
-    assert "redis-cache" in cache_services and "redis-queue" in cache_services
+    assert str(config["client"]).startswith("mariadb-client")
 
 
 def test_node_is_an_exact_patch_satisfying_the_pinned_frappe_engine() -> None:
@@ -235,6 +251,141 @@ def test_every_remaining_floating_dependency_is_declared_with_its_effect() -> No
     assert operating_system["dpkg_architecture"] == "amd64"
     assert operating_system["uname_machine"] == "x86_64"
     assert operating_system["enforced"] is True
+
+
+def redis_contract() -> dict[str, object]:
+    return section(section(load_environment_lock(), "services"), "cache")
+
+
+def redis_processes() -> dict[str, object]:
+    return section(redis_contract(), "processes")
+
+
+def test_redis_is_a_standalone_bench_runtime_with_exactly_two_processes() -> None:
+    cache = redis_contract()
+    assert cache["engine"] == "Redis"
+    assert cache["version"] == "8.6.10"
+    deployment = section(cache, "deployment")
+    assert "standalone" in str(deployment["model"]).lower()
+    assert deployment["managed_by"] == "bench"
+    assert deployment["redis_processes"] == 2
+    processes = redis_processes()
+    assert set(processes) == {"cache", "queue", "socketio"}
+    assert section(processes, "socketio")["redis_processes"] == 0
+    assert section(processes, "cache")["separate_process"] is False
+    assert section(processes, "queue")["separate_process"] is True
+
+
+def test_the_lock_no_longer_presents_a_compose_deployment_as_the_runtime() -> None:
+    cache = redis_contract()
+    for field in ("image", "digest", "services", "required_config"):
+        assert field not in cache, f"services.cache.{field} describes a container deployment, not this host"
+    reference = section(cache, "docker_reference")
+    assert "reference only" in str(reference["note"]).lower()
+    assert str(reference["image"]).startswith("docker.io/library/redis:")
+    # No Compose service name may appear as an endpoint or a process anywhere in the contract.
+    text_of_contract = json.dumps({"processes": redis_processes(), "endpoints": section(cache, "endpoints")})
+    assert "redis-cache" not in text_of_contract
+    assert "redis-queue" not in text_of_contract
+
+
+def test_cache_and_queue_endpoints_are_separate_and_socketio_shares_cache() -> None:
+    cache = redis_contract()
+    endpoints = section(cache, "endpoints")
+    defaults = section(endpoints, "default_ports")
+    assert defaults["redis_cache"] == defaults["redis_socketio"]
+    assert defaults["redis_queue"] != defaults["redis_cache"]
+    processes = redis_processes()
+    assert section(processes, "cache")["endpoint_setting"] == "redis_cache"
+    assert section(processes, "queue")["endpoint_setting"] == "redis_queue"
+    socketio = section(processes, "socketio")
+    assert socketio["endpoint_setting"] == "redis_socketio"
+    assert socketio["shares"] == "cache"
+    assert "common_site_config.json" in str(endpoints["source"])
+
+
+def test_cache_persistence_and_eviction_match_the_bench_cache_template() -> None:
+    cache = section(redis_processes(), "cache")
+    assert cache["bench_config"] == "config/redis_cache.conf"
+    assert cache["procfile_process"] == "redis_cache"
+    assert cache["bind"] == "127.0.0.1"
+    assert cache["aof_enabled"] is False
+    assert cache["rdb_enabled"] is False
+    assert cache["rdb_filename"] == "redis_cache.rdb"
+    assert cache["eviction_policy"] == "allkeys-lru"
+    assert "cache_maxmemory" in str(cache["maxmemory"])
+
+
+def test_queue_keeps_rdb_persistence_in_the_bench_pid_directory() -> None:
+    queue = section(redis_processes(), "queue")
+    assert queue["bench_config"] == "config/redis_queue.conf"
+    assert queue["procfile_process"] == "redis_queue"
+    assert queue["bind"] == "127.0.0.1"
+    assert queue["aof_enabled"] is False
+    assert queue["rdb_enabled"] is True
+    assert queue["rdb_filename"] == "redis_queue.rdb"
+    assert queue["rdb_dir"] == "config/pids"
+    assert "default snapshot policy" in str(queue["rdb_policy"])
+
+
+def test_the_lock_redis_contract_is_the_one_the_validator_enforces() -> None:
+    contract = runtime.load_redis_contract(ENVIRONMENT_LOCK_PATH)
+    cache = redis_contract()
+    processes = redis_processes()
+    assert contract.version == cache["version"]
+    assert [process.name for process in contract.processes] == ["cache", "queue"]
+    for name in ("cache", "queue"):
+        declared = section(processes, name)
+        process = contract.process(name)
+        assert process.config_path == declared["bench_config"]
+        assert process.endpoint_setting == declared["endpoint_setting"]
+        assert process.procfile_process == declared["procfile_process"]
+        assert process.bind == declared["bind"]
+        assert process.aof_enabled is declared["aof_enabled"]
+        assert process.rdb_enabled is declared["rdb_enabled"]
+        assert process.rdb_filename == declared["rdb_filename"]
+        assert process.rdb_dir == declared["rdb_dir"]
+        assert process.separate_process is declared["separate_process"]
+        assert process.eviction_policy == declared.get("eviction_policy")
+    socketio = section(processes, "socketio")
+    assert contract.socketio_setting == socketio["endpoint_setting"]
+    assert contract.socketio_shares == socketio["shares"]
+
+
+def test_the_validator_rejects_the_old_compose_redis_schema(tmp_path: Path) -> None:
+    lock = load_environment_lock()
+    section(section(lock, "services"), "cache")
+    lock["services"]["cache"] = {  # type: ignore[index]
+        "engine": "Redis",
+        "version": "8.6.10",
+        "image": "docker.io/library/redis:8.6.10-alpine",
+        "digest": "sha256:" + "5" * 64,
+        "services": ["redis-cache", "redis-queue"],
+        "required_config": {
+            "redis_cache": "redis://redis-cache:6379",
+            "redis_queue": "redis://redis-queue:6379",
+            "redis_socketio": "redis://redis-queue:6379",
+        },
+    }
+    legacy = tmp_path / "legacy.lock.json"
+    legacy.write_text(json.dumps(lock), encoding="utf-8")
+    with pytest.raises(runtime.RuntimeValidationError):
+        runtime.load_redis_contract(legacy)
+
+
+def test_the_validator_fails_closed_on_a_lock_it_cannot_read(tmp_path: Path) -> None:
+    with pytest.raises(runtime.RuntimeValidationError, match="missing or unreadable"):
+        runtime.load_redis_contract(tmp_path / "absent.lock.json")
+    broken = tmp_path / "broken.lock.json"
+    broken.write_text("{not json", encoding="utf-8")
+    with pytest.raises(runtime.RuntimeValidationError, match="malformed"):
+        runtime.load_redis_contract(broken)
+    lock = load_environment_lock()
+    section(section(section(lock, "services"), "cache"), "processes").pop("queue")
+    tampered = tmp_path / "tampered.lock.json"
+    tampered.write_text(json.dumps(lock), encoding="utf-8")
+    with pytest.raises(runtime.RuntimeValidationError, match="exactly two Redis processes"):
+        runtime.load_redis_contract(tampered)
 
 
 def test_the_readme_documents_the_environment_lock_and_how_to_verify_it() -> None:

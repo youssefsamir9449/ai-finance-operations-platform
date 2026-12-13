@@ -91,7 +91,7 @@ if ! mariadb --version | grep -Fq "$EXPECTED_MARIADB"; then
   exit 1
 fi
 python3.14 "$RUNTIME_VALIDATOR" redis --bench-path "$AGENCY_BENCH_PATH" \
-  --expected-version "$EXPECTED_REDIS" --site "$AGENCY_SITE"
+  --environment-lock "$ENV_LOCK" --expected-version "$EXPECTED_REDIS" --site "$AGENCY_SITE"
 
 verify_app() {
   local app="$1" expected="$2"

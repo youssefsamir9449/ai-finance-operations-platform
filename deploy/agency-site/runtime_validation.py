@@ -241,7 +241,127 @@ def _redis_binary_version(runner: Callable[..., Any], expected: str) -> None:
         raise RuntimeValidationError(f"Redis version mismatch: expected {expected}, found {actual}")
 
 
+# The Redis runtime the Agency host runs is declared once, in the environment lock, and this
+# validator enforces that declaration. Keeping a second copy of the topology here is what let the
+# lock and the checks drift apart, so every expectation below is read from the lock and a lock that
+# is missing, malformed or unsupported fails closed.
+DEFAULT_ENVIRONMENT_LOCK = Path(__file__).resolve().with_name("environment.lock.json")
+
+
+@dataclass(frozen=True)
+class RedisProcess:
+    """One Redis process the lock expects Bench to run."""
+
+    name: str
+    config_path: str
+    endpoint_setting: str
+    procfile_process: str
+    bind: str
+    aof_enabled: bool
+    rdb_enabled: bool
+    rdb_filename: str
+    rdb_dir: str
+    eviction_policy: str | None
+    separate_process: bool
+
+
+@dataclass(frozen=True)
+class RedisContract:
+    """The standalone Bench Redis contract recorded in the environment lock."""
+
+    version: str
+    processes: tuple[RedisProcess, ...]
+    socketio_setting: str
+    socketio_shares: str
+
+    def process(self, name: str) -> RedisProcess:
+        for process in self.processes:
+            if process.name == name:
+                return process
+        raise RuntimeValidationError(f"Agency environment lock has no {name} Redis process")
+
+
+def _lock_text(value: object, label: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise RuntimeValidationError(f"Agency environment lock is malformed: {label} must be a non-empty string")
+    return value
+
+
+def _lock_flag(value: object, label: str) -> bool:
+    if not isinstance(value, bool):
+        raise RuntimeValidationError(f"Agency environment lock is malformed: {label} must be true or false")
+    return value
+
+
+def _lock_object(value: object, label: str) -> dict[str, object]:
+    if not isinstance(value, dict):
+        raise RuntimeValidationError(f"Agency environment lock is malformed: {label} must be an object")
+    return value
+
+
+def load_redis_contract(path: str | Path | None = None) -> RedisContract:
+    """Read and check the standalone Bench Redis contract from the Agency environment lock."""
+    lock_path = Path(path) if path is not None else DEFAULT_ENVIRONMENT_LOCK
+    try:
+        document = json.loads(lock_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError):
+        raise RuntimeValidationError(
+            f"Agency environment lock is missing or unreadable: {lock_path.name}") from None
+    except json.JSONDecodeError:
+        raise RuntimeValidationError(f"Agency environment lock is malformed: {lock_path.name}") from None
+    if not isinstance(document, dict):
+        raise RuntimeValidationError(f"Agency environment lock is malformed: {lock_path.name}")
+    cache = _lock_object(_lock_object(document.get("services"), "services").get("cache"), "services.cache")
+    if _lock_text(cache.get("engine"), "services.cache.engine").lower() != "redis":
+        raise RuntimeValidationError("Agency environment lock does not describe a Redis cache runtime")
+    version = _lock_text(cache.get("version"), "services.cache.version")
+    if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+        raise RuntimeValidationError(f"Agency environment lock pins an unsupported Redis version: {version}")
+    deployment = _lock_object(cache.get("deployment"), "services.cache.deployment")
+    processes_document = _lock_object(cache.get("processes"), "services.cache.processes")
+    declared = deployment.get("redis_processes")
+    if declared != 2 or len([name for name in processes_document if name != "socketio"]) != 2:
+        raise RuntimeValidationError("Agency environment lock must declare exactly two Redis processes")
+
+    processes: list[RedisProcess] = []
+    for name in ("cache", "queue"):
+        entry = _lock_object(processes_document.get(name), f"services.cache.processes.{name}")
+        eviction = entry.get("eviction_policy")
+        if eviction is not None and not isinstance(eviction, str):
+            raise RuntimeValidationError(
+                f"Agency environment lock is malformed: services.cache.processes.{name}.eviction_policy")
+        processes.append(RedisProcess(
+            name=name,
+            config_path=_lock_text(entry.get("bench_config"), f"services.cache.processes.{name}.bench_config"),
+            endpoint_setting=_lock_text(entry.get("endpoint_setting"),
+                                        f"services.cache.processes.{name}.endpoint_setting"),
+            procfile_process=_lock_text(entry.get("procfile_process"),
+                                        f"services.cache.processes.{name}.procfile_process"),
+            bind=_lock_text(entry.get("bind"), f"services.cache.processes.{name}.bind"),
+            aof_enabled=_lock_flag(entry.get("aof_enabled"), f"services.cache.processes.{name}.aof_enabled"),
+            rdb_enabled=_lock_flag(entry.get("rdb_enabled"), f"services.cache.processes.{name}.rdb_enabled"),
+            rdb_filename=_lock_text(entry.get("rdb_filename"), f"services.cache.processes.{name}.rdb_filename"),
+            rdb_dir=_lock_text(entry.get("rdb_dir"), f"services.cache.processes.{name}.rdb_dir"),
+            eviction_policy=eviction,
+            separate_process=_lock_flag(entry.get("separate_process"),
+                                        f"services.cache.processes.{name}.separate_process"),
+        ))
+
+    socketio = _lock_object(processes_document.get("socketio"), "services.cache.processes.socketio")
+    shares = _lock_text(socketio.get("shares"), "services.cache.processes.socketio.shares")
+    if shares != "cache":
+        raise RuntimeValidationError("Agency environment lock does not put Socket.IO on the Redis cache endpoint")
+    return RedisContract(
+        version=version,
+        processes=tuple(processes),
+        socketio_setting=_lock_text(socketio.get("endpoint_setting"),
+                                    "services.cache.processes.socketio.endpoint_setting"),
+        socketio_shares=shares,
+    )
+
+
 def validate_redis(bench_path: str | Path, expected_version: str, *,
+                   contract: RedisContract | None = None,
                    environ: Mapping[str, str] | None = None,
                    command_runner: Callable[..., Any] | None = None,
                    connector: Callable[..., Any] | None = None,
@@ -251,7 +371,16 @@ def validate_redis(bench_path: str | Path, expected_version: str, *,
     env = os.environ if environ is None else environ
     runner = command_runner or subprocess.run
     connect = connector or socket.create_connection
-    _redis_binary_version(runner, expected_version)
+    resolved = contract if contract is not None else load_redis_contract()
+    if expected_version != resolved.version:
+        raise RuntimeValidationError(
+            f"Redis version disagreement: the environment lock pins {resolved.version}, "
+            f"validation was asked for {expected_version}")
+    cache_process = resolved.process("cache")
+    queue_process = resolved.process("queue")
+    if not queue_process.separate_process:
+        raise RuntimeValidationError("Agency environment lock must declare redis_queue as a separate Redis process")
+    _redis_binary_version(runner, resolved.version)
 
     common_path = bench / "sites" / "common_site_config.json"
     try:
@@ -267,52 +396,53 @@ def validate_redis(bench_path: str | Path, expected_version: str, *,
     except (OSError, UnicodeError, ValueError, json.JSONDecodeError):
         raise RuntimeValidationError("Bench Redis common or Agency Site configuration is missing or invalid") from None
 
-    required = ("redis_cache", "redis_queue", "redis_socketio")
+    required = [process.endpoint_setting for process in resolved.processes] + [resolved.socketio_setting]
     missing = [key for key in required if not isinstance(common.get(key), str) or not common[key].strip()]
     if missing:
         raise RuntimeValidationError(f"Bench Redis configuration is missing: {', '.join(missing)}")
     configured = {
-        "redis_cache": env.get("FRAPPE_REDIS_CACHE", common["redis_cache"]),
-        "redis_queue": env.get("FRAPPE_REDIS_QUEUE", common["redis_queue"]),
-        "redis_socketio": common["redis_socketio"],
+        process.endpoint_setting: env.get(f"FRAPPE_{process.endpoint_setting.upper()}", common[process.endpoint_setting])
+        for process in resolved.processes
     }
+    configured[resolved.socketio_setting] = common[resolved.socketio_setting]
     endpoints = {name: _endpoint(url, name) for name, url in configured.items()}
-    if endpoints["redis_socketio"].identity != endpoints["redis_cache"].identity:
+    if endpoints[resolved.socketio_setting].identity != endpoints[cache_process.endpoint_setting].identity:
         raise RuntimeValidationError("Redis topology mismatch: redis_socketio must use the redis_cache endpoint")
-    if endpoints["redis_queue"].address == endpoints["redis_cache"].address:
+    if endpoints[queue_process.endpoint_setting].address == endpoints[cache_process.endpoint_setting].address:
         raise RuntimeValidationError("Redis topology mismatch: redis_queue must be a separate Redis process")
 
-    config_dir = bench / "config"
-    cache = _read_config(config_dir / "redis_cache.conf", "redis_cache")
-    queue = _read_config(config_dir / "redis_queue.conf", "redis_queue")
-    _expect(cache, "bind", "127.0.0.1", "cache bind")
-    _expect(cache, "port", str(endpoints["redis_cache"].port), "cache port")
-    _expect(cache, "appendonly", "no", "cache AOF")
-    _expect(cache, "save", "", "cache RDB")
-    _expect(cache, "maxmemory-policy", "allkeys-lru", "cache eviction policy")
-    _expect(queue, "bind", "127.0.0.1", "queue bind")
-    _expect(queue, "port", str(endpoints["redis_queue"].port), "queue port")
-    _expect(queue, "dbfilename", "redis_queue.rdb", "queue RDB filename")
-    _expect(queue, "dir", str((config_dir / "pids").resolve()), "queue RDB directory")
-    if any(not item.strip() for item in queue.get("save", [])):
-        raise RuntimeValidationError("Bench Redis queue config disables RDB snapshots")
-    if queue.get("appendonly", ["no"]) != ["no"]:
-        raise RuntimeValidationError("Bench Redis queue config must use RDB persistence, not AOF")
-    if not (config_dir / "pids").is_dir():
-        raise RuntimeValidationError("Bench Redis persistence directory is missing: config/pids")
+    configs = {process.name: _read_config(bench / process.config_path, process.name)
+               for process in resolved.processes}
+    for process in resolved.processes:
+        config = configs[process.name]
+        _expect(config, "bind", process.bind, f"{process.name} bind")
+        _expect(config, "port", str(endpoints[process.endpoint_setting].port), f"{process.name} port")
+        if process.aof_enabled:
+            _expect(config, "appendonly", "yes", f"{process.name} AOF")
+        elif config.get("appendonly", ["no"]) != ["no"]:
+            raise RuntimeValidationError(f"Bench Redis {process.name} config must not enable AOF")
+        _expect(config, "dbfilename", process.rdb_filename, f"{process.name} RDB filename")
+        if process.rdb_enabled:
+            if any(not item.strip() for item in config.get("save", [])):
+                raise RuntimeValidationError(f"Bench Redis {process.name} config disables RDB snapshots")
+            _expect(config, "dir", str((bench / process.rdb_dir).resolve()), f"{process.name} RDB directory")
+        else:
+            _expect(config, "save", "", f"{process.name} RDB")
+        if process.eviction_policy is not None:
+            _expect(config, "maxmemory-policy", process.eviction_policy, f"{process.name} eviction policy")
+    if not (bench / queue_process.rdb_dir).is_dir():
+        raise RuntimeValidationError(f"Bench Redis persistence directory is missing: {queue_process.rdb_dir}")
 
     try:
         procfile = (bench / "Procfile").read_text(encoding="utf-8").splitlines()
     except (OSError, UnicodeError):
         raise RuntimeValidationError("Bench Procfile is missing or unreadable") from None
     entries = [line.strip() for line in procfile]
-    for name, command in (
-        ("redis_cache", "redis_cache: redis-server config/redis_cache.conf"),
-        ("redis_queue", "redis_queue: redis-server config/redis_queue.conf"),
-    ):
+    for process in resolved.processes:
+        command = f"{process.procfile_process}: redis-server {process.config_path}"
         if command not in entries:
-            raise RuntimeValidationError(f"Bench Procfile is missing the {name} process")
-    if any(line.startswith("redis_socketio:") for line in entries):
+            raise RuntimeValidationError(f"Bench Procfile is missing the {process.procfile_process} process")
+    if any(line.startswith(f"{resolved.socketio_setting}:") for line in entries):
         raise RuntimeValidationError("Bench Procfile must not define a third redis_socketio process")
 
     sockets: dict[str, Any] = {}
@@ -323,31 +453,33 @@ def validate_redis(bench_path: str | Path, expected_version: str, *,
             if _command(current, "PING") != "PONG":
                 raise RuntimeValidationError(f"Redis health check failed for {name} at {endpoints[name].address}")
 
-        for name in ("redis_cache", "redis_queue"):
-            info = _command(sockets[name], "INFO", "SERVER")
+        for process in resolved.processes:
+            live = sockets[process.endpoint_setting]
+            info = _command(live, "INFO", "SERVER")
             match = re.search(r"(?m)^redis_version:(\d+\.\d+\.\d+)\s*$", str(info))
-            if not match or match.group(1) != expected_version:
+            if not match or match.group(1) != resolved.version:
                 actual = match.group(1) if match else "unrecognized"
-                raise RuntimeValidationError(f"Redis {name} runtime version mismatch: expected {expected_version}, found {actual}")
-
-        live_cache = sockets["redis_cache"]
-        if _get(live_cache, "appendonly").lower() != "no":
-            raise RuntimeValidationError("Redis cache runtime must have AOF disabled")
-        if _get(live_cache, "save").strip():
-            raise RuntimeValidationError("Redis cache runtime must have RDB snapshots disabled")
-        if _get(live_cache, "maxmemory-policy") != "allkeys-lru":
-            raise RuntimeValidationError("Redis cache runtime eviction policy must be allkeys-lru")
-
-        live_queue = sockets["redis_queue"]
-        if _get(live_queue, "appendonly").lower() != "no":
-            raise RuntimeValidationError("Redis queue runtime must use RDB persistence with AOF disabled")
-        save = _get(live_queue, "save").split()
-        if not save or len(save) % 2 or any(not p.isdigit() or int(p) <= 0 for p in save):
-            raise RuntimeValidationError("Redis queue runtime has no valid RDB snapshot policy")
-        if str(Path(_get(live_queue, "dir")).resolve()) != str((config_dir / "pids").resolve()):
-            raise RuntimeValidationError("Redis queue runtime RDB directory does not match Bench config/pids")
-        if _get(live_queue, "dbfilename") != "redis_queue.rdb":
-            raise RuntimeValidationError("Redis queue runtime RDB filename must be redis_queue.rdb")
+                raise RuntimeValidationError(
+                    f"Redis {process.name} runtime version mismatch: expected {resolved.version}, found {actual}")
+            if _get(live, "appendonly").lower() != ("yes" if process.aof_enabled else "no"):
+                raise RuntimeValidationError(f"Redis {process.name} runtime must have AOF "
+                                             f"{'enabled' if process.aof_enabled else 'disabled'}")
+            save = _get(live, "save").split()
+            if process.rdb_enabled:
+                if not save or len(save) % 2 or any(not part.isdigit() or int(part) <= 0 for part in save):
+                    raise RuntimeValidationError(
+                        f"Redis {process.name} runtime has no valid RDB snapshot policy")
+                if str(Path(_get(live, "dir")).resolve()) != str((bench / process.rdb_dir).resolve()):
+                    raise RuntimeValidationError(
+                        f"Redis {process.name} runtime RDB directory does not match Bench {process.rdb_dir}")
+                if _get(live, "dbfilename") != process.rdb_filename:
+                    raise RuntimeValidationError(
+                        f"Redis {process.name} runtime RDB filename must be {process.rdb_filename}")
+            elif save:
+                raise RuntimeValidationError(f"Redis {process.name} runtime must have RDB snapshots disabled")
+            if process.eviction_policy is not None and _get(live, "maxmemory-policy") != process.eviction_policy:
+                raise RuntimeValidationError(
+                    f"Redis {process.name} runtime eviction policy must be {process.eviction_policy}")
     finally:
         for sock in sockets.values():
             try:
@@ -364,6 +496,8 @@ def main(argv: list[str] | None = None) -> int:
     redis = sub.add_parser("redis")
     redis.add_argument("--bench-path", required=True)
     redis.add_argument("--expected-version", required=True)
+    redis.add_argument("--environment-lock", default=None,
+                       help="Agency environment lock; defaults to the one beside this validator")
     redis.add_argument("--site")
     args = parser.parse_args(argv)
     try:
@@ -371,7 +505,8 @@ def main(argv: list[str] | None = None) -> int:
             check_host_platform(args.os_release)
             print("PASS host platform: Debian 13 (trixie), Linux x86_64 / dpkg amd64")
         else:
-            validate_redis(args.bench_path, args.expected_version, site=args.site)
+            validate_redis(args.bench_path, args.expected_version,
+                           contract=load_redis_contract(args.environment_lock), site=args.site)
             print("PASS Redis runtime: cache, queue and Socket.IO endpoints are healthy; queue RDB persistence verified")
     except RuntimeValidationError as error:
         print(f"ERROR: {error}", file=sys.stderr)
