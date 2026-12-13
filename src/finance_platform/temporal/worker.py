@@ -194,6 +194,7 @@ def build_activities(
             openbao,
             binding.customer_id,
             require_https=settings.environment not in (Environment.LOCAL, Environment.CI),
+            agency_base_url=settings.agency_frappe.base_url,
         )
         assert_not_the_agency_credential(
             credentials, agency_api_key=settings.agency_frappe.api_key

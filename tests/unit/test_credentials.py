@@ -152,6 +152,43 @@ def test_a_plain_http_site_is_refused_outside_local_development():
     assert "https" in str(exc.value)
 
 
+# -- the Agency Site is not a customer destination -----------------------
+def test_a_binding_that_names_the_agency_site_is_refused():
+    record_ = record()
+    record_.site.base_url = "https://agency.example.test"
+    with pytest.raises(CustomerCredentialError) as exc:
+        resolve_customer_credentials(
+            StubRegistry(record_),
+            StubReader(GOOD),
+            "cust-a",
+            agency_base_url="https://agency.example.test",
+        )
+    assert "Agency Site" in str(exc.value)
+    assert "not a customer's accounting destination" in str(exc.value)
+
+
+def test_the_agency_site_boundary_matches_scheme_case_and_trailing_slashes():
+    record_ = record()
+    record_.site.base_url = "https://Agency.Example.Test/"
+    with pytest.raises(CustomerCredentialError):
+        resolve_customer_credentials(
+            StubRegistry(record_),
+            StubReader(GOOD),
+            "cust-a",
+            agency_base_url="http://agency.example.test",
+        )
+
+
+def test_a_customer_site_that_is_not_the_agency_site_resolves_normally():
+    credentials = resolve_customer_credentials(
+        StubRegistry(record()),
+        StubReader(GOOD),
+        "cust-a",
+        agency_base_url="https://agency.example.test",
+    )
+    assert credentials.base_url == "https://erp.example.test"
+
+
 # -- separation and leakage ---------------------------------------------
 def test_the_agency_credential_is_never_accepted_as_a_customer_credential():
     credentials = resolve_customer_credentials(StubRegistry(record()), StubReader(GOOD), "cust-a")

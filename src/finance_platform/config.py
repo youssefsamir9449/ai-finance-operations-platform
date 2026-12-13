@@ -103,6 +103,12 @@ class AgencyFrappeSettings(_Section):
     api_key: SecretStr | None = None
     api_secret: SecretStr | None = None
     company: str | None = None
+    #: The designated integration account this credential belongs to. It is required before the
+    #: Agency connection can be *verified* (the verification checks the authenticated identity
+    #: equals it), and it is deliberately not part of `state()`: a configured URL, Company and
+    #: credential remain a configured-but-unverified connection without it, rather than a half
+    #: invalid one.
+    integration_user: str | None = None
     api_version: Literal["v1", "v2"] = "v2"
     timeout_seconds: float = Field(default=20.0, gt=0)
 

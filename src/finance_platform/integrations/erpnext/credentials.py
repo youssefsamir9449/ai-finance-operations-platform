@@ -66,8 +66,15 @@ def resolve_customer_credentials(
     customer_id: str,
     *,
     require_https: bool = True,
+    agency_base_url: str | None = None,
 ) -> CustomerCredentials:
-    """Resolve this customer's own Site credential, or refuse."""
+    """Resolve this customer's own Site credential, or refuse.
+
+    `agency_base_url`, when the caller supplies the platform's configured Agency Site, is one more
+    refusal rather than a fallback: a customer binding that names the Agency Site is a binding
+    that would make the agency's own Site a customer's accounting destination, so it never gets
+    that far.
+    """
     if not customer_id or not customer_id.strip():
         raise CustomerCredentialError("a customer id is required to resolve a Site credential")
     try:
@@ -92,6 +99,13 @@ def resolve_customer_credentials(
     if require_https and scheme != "https":
         raise CustomerCredentialError(
             f"the Site for customer {customer_id} must be https, not {scheme or 'no scheme'}"
+        )
+    if agency_base_url and _is_the_agency_site(binding.base_url, agency_base_url):
+        raise CustomerCredentialError(
+            f"the binding for customer {customer_id} names the Agency Site "
+            f"{binding.base_url!r}, which is the platform's own Agency connection, not a "
+            "customer's accounting destination: the Agency Site owns the Agency CRM and internal "
+            "operational records only, and customer accounting data must never be written there"
         )
 
     try:
@@ -125,6 +139,23 @@ def resolve_customer_credentials(
         api_secret=values["api_secret"],
         secret_version=secret.version,
     )
+
+
+def _is_the_agency_site(customer_url: str, agency_url: str) -> bool:
+    """Whether two URLs name the same Site, comparing scheme-insensitively.
+
+    A trailing slash or an http/https difference must not let an Agency Site slip past the
+    boundary as a customer destination, and neither may a hostname spelled with different case.
+    """
+
+    def normalise(value: str) -> str:
+        parsed = urlparse((value or "").strip())
+        host = (parsed.hostname or "").lower()
+        port = parsed.port
+        target = f"{host}:{port}" if port else host
+        return target.rstrip("/")
+
+    return bool(normalise(customer_url)) and normalise(customer_url) == normalise(agency_url)
 
 
 def assert_not_the_agency_credential(
