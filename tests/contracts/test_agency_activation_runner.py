@@ -44,11 +44,11 @@ HARNESS = f"""#!/usr/bin/env bash
 set -u
 
 complete_agency_setup() {{
-  if [[ "${{AGENCY_STUB_setup:-pass}}" != "pass" ]]; then
-    printf 'stub complete_agency_setup refused\n' >&2
-    return 1
-  fi
-  return 0
+  case "${{AGENCY_STUB_setup:-pass}}" in
+    pass) return 0 ;;
+    partial) printf 'stub complete_agency_setup partial\n' >&2; return 3 ;;
+    *) printf 'stub complete_agency_setup refused\n' >&2; return 1 ;;
+  esac
 }}
 
 configure_crm_settings() {{
@@ -68,11 +68,11 @@ configure_integration_user() {{
 }}
 
 configure_integration_credentials() {{
-  if [[ "${{AGENCY_STUB_credentials:-pass}}" != "pass" ]]; then
-    printf 'stub configure_integration_credentials refused\n' >&2
-    return 1
-  fi
-  return 0
+  case "${{AGENCY_STUB_credentials:-pass}}" in
+    pass) return 0 ;;
+    pending) printf 'stub configure_integration_credentials pending\n' >&2; return 3 ;;
+    *) printf 'stub configure_integration_credentials refused\n' >&2; return 1 ;;
+  esac
 }}
 
 configure_integration_allowlist() {{
@@ -159,6 +159,27 @@ def test_a_setup_refusal_blocks_the_crm_and_integration_stages() -> None:
     assert "stub complete_agency_setup refused" in result.stderr
 
 
+def test_partial_setup_is_not_a_pass_and_blocks_every_dependent_stage() -> None:
+    result = run_runner(
+        {
+            "AGENCY_ERPNext_COMPANY": "Agency Studio LLC",
+            "AGENCY_APPLY_CRM_SETTINGS": "1",
+            "AGENCY_INTEGRATION_USER": "finplat-agency@agency.example.test",
+        },
+        stubs={"setup": "partial", "crm": "fail", "user": "fail"},
+    )
+    assert result.returncode == 4
+    states = activation_line(result)
+    assert states["erpnext_setup_company"] == "passed_with_unverified_configuration"
+    assert states["crm_gate_integration"] == "pending"
+    assert states["integration_user"] == "pending"
+    assert states["credentials"] == "pending"
+    assert states["allowlist"] == "pending"
+    assert "SITE_ACTIVATION_INCOMPLETE" in result.stderr
+    assert "SITE_ACTIVATION_COMPLETE" not in result.stdout
+    assert "stub configure_crm_settings refused" not in result.stderr
+
+
 def test_crm_configured_but_the_integration_user_missing() -> None:
     result = run_runner(
         {
@@ -190,6 +211,24 @@ def test_the_integration_user_created_but_the_credential_stage_refused() -> None
     assert states["integration_user"] == "passed"
     assert states["credentials"] == "refused"
     assert states["allowlist"] == "pending"
+
+
+def test_existing_api_key_without_matching_handoff_keeps_stage_seven_pending() -> None:
+    result = run_runner(
+        {
+            "AGENCY_ERPNext_COMPANY": "Agency Studio LLC",
+            "AGENCY_APPLY_CRM_SETTINGS": "1",
+            "AGENCY_INTEGRATION_USER": "finplat-agency@agency.example.test",
+        },
+        stubs={"credentials": "pending", "allowlist": "fail"},
+    )
+    assert result.returncode == 4
+    states = activation_line(result)
+    assert states["integration_user"] == "passed"
+    assert states["credentials"] == "pending"
+    assert states["allowlist"] == "pending"
+    assert "SITE_ACTIVATION_COMPLETE" not in result.stdout
+    assert "stub configure_integration_allowlist refused" not in result.stderr
 
 
 def test_credentials_delivered_but_the_allowlist_incomplete() -> None:
