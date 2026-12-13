@@ -161,18 +161,42 @@ def build_activities(
     )
     idempotency = idempotency or idempotency_store(settings)
 
-    # The agency's own credential, resolved once through the same OpenBao client the customers'
-    # credentials use. It exists for one purpose here: the separation check that refuses a
-    # customer whose binding carries the agency's own key. When no credential source is named
-    # at all there is nothing to compare against and the check stays off, exactly as before; an
-    # ambiguous (secret path AND direct pair) or partial credential is a hard failure, never
-    # silently unchecked.
+    # The Agency Site's own credential is the separation boundary for every customer Site.
+    # In Staging and Production this guard is mandatory: configuration without an Agency pair or
+    # designated identity is not enough to start a worker that resolves customer credentials.
     _agency_section = settings.agency_frappe
+    deployed = settings.environment in (Environment.STAGING, Environment.PRODUCTION)
+    agency_policy_error = _agency_section.credential_source_error(deployed=deployed)
+    if deployed and agency_policy_error:
+        raise ConfigurationError(agency_policy_error)
+    if deployed and not (_agency_section.integration_user or "").strip():
+        raise ConfigurationError(
+            "the deployed Agency connection requires its designated integration_user so the "
+            "authenticated Site identity can be verified independently"
+        )
+    if deployed and _agency_section.state() is not IntegrationState.CONFIGURED:
+        raise ConfigurationError(
+            "the deployed Agency connection requires a configured base URL and Company"
+        )
+    if deployed and (_agency_section.secret_path or "").strip() and (
+        settings.openbao.state() is not IntegrationState.CONFIGURED
+    ):
+        raise ConfigurationError(
+            "the Agency OpenBao secret path is configured but the platform OpenBao connection "
+            "is not configured"
+        )
+
     _agency_has_direct = bool(
         (_agency_section.api_key and _agency_section.api_key.get_secret_value().strip())
         or (_agency_section.api_secret and _agency_section.api_secret.get_secret_value().strip())
     )
     if not (_agency_section.secret_path or "").strip() and not _agency_has_direct:
+        if deployed:
+            # Defensive duplicate of the policy gate above: never allow agency_pair=None to
+            # silently disable the key-separation check in a deployed process.
+            raise ConfigurationError(
+                "the deployed worker cannot skip the Agency/customer credential separation check"
+            )
         agency_pair = None
     else:
         from finance_platform.integrations.erpnext.agency_connection import (
@@ -188,10 +212,13 @@ def build_activities(
                 reader=openbao,
             )
         except AgencyConnectionSpecError as exc:
-            # An ambiguous or partial agency credential is a configuration problem in the
-            # worker's own error vocabulary, so it refuses to start rather than silently
-            # continuing without the separation check.
+            # An ambiguous or partial Agency credential is a configuration problem in the
+            # worker's own error vocabulary, never an unchecked continuation.
             raise ConfigurationError(exc.message) from exc
+    if deployed and agency_pair is None:
+        raise ConfigurationError(
+            "the deployed worker did not resolve the Agency credential required for separation"
+        )
 
     def euron_for(customer_id: str) -> tuple[EuronClient, str]:
         """One Euron client per customer, bound to that customer's own project and agent.
