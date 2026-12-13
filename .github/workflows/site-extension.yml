@@ -16,6 +16,15 @@ on:
         description: "Run the database-backed concurrency tests on a self-hosted Frappe bench runner"
         type: boolean
         default: false
+      run_agency_origin_concurrency:
+        description: "Run the mutating Agency Customer-origin race test on the self-hosted Frappe 16 Agency bench"
+        type: boolean
+        default: false
+      agency_disposable_site_confirmation:
+        description: "Explicit operator confirmation that the configured Agency Site is isolated and disposable."
+        type: choice
+        options: [NOT_CONFIRMED, CONFIRM_DISPOSABLE_SITE]
+        default: NOT_CONFIRMED
 
 permissions:
   contents: read
@@ -230,4 +239,83 @@ jobs:
           path: |
             concurrency.xml
             concurrency-evidence.json
+          if-no-files-found: error
+
+  agency-origin-guard:
+    # The dispatch-input gate for the mutating Agency job, on the hosted runner where nothing can
+    # reach an Agency host. A requested race without the disposable-Site confirmation is a
+    # configuration failure of the dispatch, and it must fail here, loudly, before any
+    # self-hosted job starts - never a silently skipped job that looks like a clean run.
+    if: github.event_name == 'workflow_dispatch' && inputs.run_agency_origin_concurrency
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fail a requested Agency origin race whose disposable-Site confirmation is absent
+        env:
+          AGENCY_ORIGIN_REQUESTED: ${{ inputs.run_agency_origin_concurrency && '1' || '0' }}
+          AGENCY_ORIGIN_CONFIRMATION: ${{ inputs.agency_disposable_site_confirmation }}
+        run: python3 deploy/agency-site/agency_origin_guard.py
+
+  agency-origin-concurrency:
+    # The mutating Customer-origin race on the real Frappe 16 Agency stack: the installed
+    # finance_platform_staging app, the real Customer DocType and crm_deal field, MariaDB InnoDB,
+    # two racing claims through two proven-independent connections. Like the purchase-invoice
+    # job above, it never runs on the hosted runner, it requires both an explicit request and an
+    # explicit disposable-Site confirmation, and it fails when the tests skip instead of passing.
+    # It may start only after the guard has validated the request and the confirmation, and it
+    # fails closed on an incomplete configuration before any mutating test runs.
+    if: >-
+      github.event_name == 'workflow_dispatch'
+      && inputs.run_agency_origin_concurrency
+      && inputs.agency_disposable_site_confirmation == 'CONFIRM_DISPOSABLE_SITE'
+    needs: agency-origin-guard
+    runs-on: [self-hosted, frappe-bench]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fail closed before any mutating test runs
+        env:
+          FINPLAT_AGENCY_SITES_PATH: ${{ vars.FINPLAT_AGENCY_SITES_PATH }}
+          FINPLAT_AGENCY_SITE: ${{ vars.FINPLAT_AGENCY_SITE }}
+          FINPLAT_AGENCY_COMPANY: ${{ vars.FINPLAT_AGENCY_COMPANY }}
+          FINPLAT_AGENCY_INTEGRATION_USER: ${{ vars.FINPLAT_AGENCY_INTEGRATION_USER }}
+          FINPLAT_AGENCY_BASE_URL: ${{ vars.FINPLAT_AGENCY_BASE_URL }}
+          FINPLAT_AGENCY_INTEGRATION_TOKEN: ${{ secrets.FINPLAT_AGENCY_INTEGRATION_TOKEN }}
+          FINPLAT_STAGING_ALLOW_MUTATING_LIVE_TESTS: "1"
+          FINPLAT_STAGING_DISPOSABLE_SITE_CONFIRMED: "1"
+          GITHUB_SHA: ${{ github.sha }}
+        run: python3 deploy/agency-site/agency_origin_preflight.py
+      - name: Run the mutating Agency origin race test
+        env:
+          FINPLAT_AGENCY_SITES_PATH: ${{ vars.FINPLAT_AGENCY_SITES_PATH }}
+          FINPLAT_AGENCY_SITE: ${{ vars.FINPLAT_AGENCY_SITE }}
+          FINPLAT_AGENCY_COMPANY: ${{ vars.FINPLAT_AGENCY_COMPANY }}
+          FINPLAT_AGENCY_INTEGRATION_USER: ${{ vars.FINPLAT_AGENCY_INTEGRATION_USER }}
+          FINPLAT_AGENCY_BASE_URL: ${{ vars.FINPLAT_AGENCY_BASE_URL }}
+          FINPLAT_AGENCY_INTEGRATION_TOKEN: ${{ secrets.FINPLAT_AGENCY_INTEGRATION_TOKEN }}
+          FINPLAT_EXPECTED_DB: mariadb
+          FINPLAT_STAGING_ALLOW_MUTATING_LIVE_TESTS: "1"
+          FINPLAT_STAGING_DISPOSABLE_SITE_CONFIRMED: "1"
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_SHA: ${{ github.sha }}
+        run: |
+          python -m pytest tests/integration/test_agency_customer_origin_concurrency.py \
+            -m live -q --junitxml=agency-origin.xml
+      - name: Verify the race proved what it had to prove
+        if: always()
+        env:
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_SHA: ${{ github.sha }}
+        run: |
+          python3 deploy/agency-site/agency_origin_evidence_gate.py \
+            --evidence agency-origin-evidence.json --report agency-origin.xml
+      - name: Preserve real Agency origin evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: agency-customer-origin-mariadb-${{ github.run_id }}
+          path: |
+            agency-origin.xml
+            agency-origin-evidence.json
           if-no-files-found: error

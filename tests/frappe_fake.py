@@ -9,6 +9,7 @@ apply, so a test cannot pass because the double filled in a field the adapter fo
 from __future__ import annotations
 
 import json
+import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable
 from urllib.parse import unquote
@@ -21,7 +22,15 @@ import httpx
 #: handling of that contract, not evidence that the extension works: Gate A18 needs a real Site.
 CONDITIONAL_UPDATE_PATH = "/api/method/finance_platform_staging.company_update.conditional_update"
 COMPLETE_READ_PATH = "/api/method/finance_platform_staging.agency_reads.complete_read"
+#: The Site-side origin claim. The fake applies it under one lock, the way the documented endpoint
+#: does inside one row-locked transaction: the field is written only when the locked row holds no
+#: origin, and the answer is the persisted value whichever request won. It is a contract double,
+#: not proof of live MariaDB row-lock behaviour.
+CUSTOMER_ORIGIN_CLAIM_PATH = (
+    "/api/method/finance_platform_staging.customer_origin.claim_origin"
+)
 COMPANY_SCOPED_DOCTYPES = {"Quotation", "Project", "Timesheet", "Sales Invoice", "Payment Entry"}
+
 
 def frappe_metadata_missing_field_response(
     fieldname: str,
@@ -69,9 +78,20 @@ class FakeFrappeSite:
     conditional_update_status: int | None = None
     #: Status returned by the Site-side complete-read endpoint, for refusal-path contract tests.
     complete_read_status: int | None = None
+    #: Status returned by the Site-side origin claim instead of answering, for failure injection.
+    #: `404` stands for a Site without the staging extension: the unknown-method answer that
+    #: carries no `DoesNotExistError` document refusal.
+    customer_origin_claim_status: int | None = None
+    #: When set, the Site-side origin claim enforces the 0.5.0 endpoint contract for Deals: a
+    #: claim naming a Deal outside this set is refused with a `DoesNotExistError` 404, exactly
+    #: as the real endpoint refuses an origin pointing at a Deal that does not exist.
+    customer_origin_known_deals: set[str] | None = None
     #: Recorded (method, path, params, json) tuples, in order.
     requests: list[tuple[str, str, dict[str, Any], Any]] = field(default_factory=list)
     _counter: int = 0
+    #: The stand-in for the endpoint's row lock: a claim's read-decide-write is atomic under it,
+    #: which is what the real Site's `for update` transaction guarantees and a plain PUT does not.
+    _claim_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
 
     # -- wiring ----------------------------------------------------------
     def client(self) -> httpx.Client:
@@ -102,6 +122,8 @@ class FakeFrappeSite:
             return self._conditional_update(payload or {})
         if path == COMPLETE_READ_PATH:
             return self._complete_read(payload or {})
+        if path == CUSTOMER_ORIGIN_CLAIM_PATH:
+            return self._customer_origin_claim(payload or {})
 
         if path.startswith("/api/v2/doctype/") and path.endswith("/count"):
             doctype = unquote(path.split("/")[4])
@@ -249,6 +271,69 @@ class FakeFrappeSite:
             )
         return httpx.Response(
             404, json={"exc_type": "DoesNotExistError", "exception": f"{doctype} {name} not found"}
+        )
+
+    def _customer_origin_claim(self, payload: dict[str, Any]) -> httpx.Response:
+        """One row-locked conditional assignment of a Customer's originating Deal.
+
+        The real endpoint locks the Customer row, writes `crm_deal` only when it is empty and
+        answers with the persisted value; this double does the same under one lock, so two
+        concurrent claims serialise exactly as they would against one InnoDB row. It is a contract
+        double for the client and the lifecycle, not proof of live MariaDB locking.
+        """
+        if self.customer_origin_claim_status is not None:
+            status = self.customer_origin_claim_status
+            if status == 404:
+                # Frappe answers an unknown whitelisted method with a bare 404, no exc_type.
+                return httpx.Response(404, json={"message": "Not Found"})
+            return httpx.Response(
+                status, json={"exc_type": "ValidationError", "exception": "claim refused"}
+            )
+        if not isinstance(payload, dict) or set(payload) != {"customer", "deal"}:
+            return httpx.Response(
+                400, json={"exc_type": "ValidationError", "exception": "malformed claim"}
+            )
+        customer = str(payload.get("customer") or "")
+        deal = str(payload.get("deal") or "")
+        if not customer or not deal:
+            return httpx.Response(
+                400, json={"exc_type": "ValidationError", "exception": "malformed claim"}
+            )
+        if self.customer_origin_known_deals is not None and deal not in self.customer_origin_known_deals:
+            return httpx.Response(
+                404,
+                json={
+                    "exc_type": "DoesNotExistError",
+                    "exception": f"CRM Deal {deal} not found",
+                },
+            )
+        with self._claim_lock:
+            for row in self.rows.get("Customer", []):
+                if str(row.get("name")) != customer:
+                    continue
+                held = str(row.get("crm_deal") or "")
+                if held:
+                    return httpx.Response(
+                        200,
+                        json={
+                            "message": {
+                                "claimed": False,
+                                "crm_deal": held,
+                                "customer": customer,
+                            }
+                        },
+                    )
+                row["crm_deal"] = deal
+                return httpx.Response(
+                    200,
+                    json={"message": {"claimed": True, "crm_deal": deal, "customer": customer}},
+                )
+        return httpx.Response(
+            404,
+            json={
+                "exc_type": "DoesNotExistError",
+                "exception": f"Customer {customer} not found",
+            },
         )
 
     def _complete_read(self, payload: dict[str, Any]) -> httpx.Response:

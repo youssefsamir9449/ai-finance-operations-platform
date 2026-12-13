@@ -4,7 +4,7 @@
   "applies_to": "the one Agency Bench and Agency Site; never a customer Site",
   "checked_at": "2026-12-13",
   "reproducibility": "partially_locked",
-  "companion": "apps.lock.json pins the three applications; this file pins the environment they are installed into. Neither file is complete on its own.",
+  "companion": "apps.lock.json pins the four applications (Frappe, ERPNext, CRM and the in-repository finance_platform_staging extension); this file pins the environment they are installed into. Neither file is complete on its own.",
   "bench_runtime": {
     "python": {
       "version": "3.14.11",

@@ -637,6 +637,100 @@ What the platform cannot establish through the REST surface is whether the Site 
 unique index under concurrent inserts. That is a deployment prerequisite and part of the disposable
 Site acceptance run, not something this repository assumes.
 
+### The Customer Contact identity field
+
+An Individual Customer - a person who is the legal party, not someone's employee - is identified by the
+CRM `Contact` record the Deal's single primary row names, never by a person's name or email address:
+those are display values two people can share, and a legal identity must be a record. The identity is
+a second custom field the Agency Site administrator adds as part of the deployment, with the same
+properties as the Organization field:
+
+| Property | Value |
+| --- | --- |
+| DocType | `Customer` |
+| Fieldname | `platform_crm_contact` |
+| Label | CRM Contact |
+| Fieldtype | `Data` |
+| Unique | **yes**, for the same reason as `platform_crm_organization`: the index is the final control against two Individual Customers for one person, however many Deals carry the Contact |
+| Read only | no: the platform writes it once, when it adopts an Individual Customer created before the field existed |
+| Hidden, no copy | yes: hidden on the Customer form and excluded from copy, so a duplicated Customer cannot carry another person's identity |
+
+What it holds is the framework `Contact` document's **name**, not `first_name`, `last_name` or an email
+address. The Customer type is part of the identity contract: an Organization identity creates and
+adopts only `Company` Customers, a Contact identity only `Individual` ones, and a Customer whose type
+disagrees is refused rather than adopted.
+
+Readiness: `AgencyErpNext.customer_contact_identity_supported()` probes the field, and both
+`find_customer_by_contact` and `ensure_customer(..., crm_contact=...)` refuse when it is missing - an
+Agency Site without the field cannot onboard an individual customer at all. As with the Organization
+field, the platform does not create the field and cannot prove the Site enforces the index; that is a
+deployment prerequisite verified by the disposable Site acceptance run.
+
+### The native CRM Customer-creation gate
+
+ERPNext's own `CRM Settings` single - not the CRM app's `ERPNext CRM Settings` - carries the gate the
+platform relies on to be the only Customer creation authority. At the pinned revision every native CRM
+creation path (`CRM Deal.on_update`, `Sales Order.before_validate`, and the whitelisted Sales Order
+form lookup) funnels into `erpnext.crm.frappe_crm_api.create_customer`, whose first statement is
+`validate_frappe_crm_sync()`: it throws while `CRM Settings.enable_frappe_crm_data_synchronization`
+is clear, before the same-site shortcut, so it governs the Agency Site too. The gate's pinned default
+is clear; `deploy/agency-site/provision.sh` closes it, commits it, re-reads the persisted value and
+refuses to enable the CRM integration unless it is exactly zero, and
+`deploy/agency-site/validate.sh` fails a Site where it is set.
+
+The platform reads the gate at runtime through the agency transport's resource route
+(`/api/resource/CRM Settings/CRM Settings`) - no RPC - and `CRM Settings` is a **read-only DocType**
+on that transport: `AgencyErpNext.native_crm_customer_creation_blocked()` is the typed reader, and a
+create or update to `CRM Settings` through the transport is refused at the request boundary, so a
+caller cannot flip a Site-wide switch with the platform's own credential. The answer is fail-closed: a
+`CRM Settings` document without the field is a Site the platform cannot reason about, and it is
+refused rather than assumed safe.
+
+### Customer creation and the unique-identity race
+
+`AgencyErpNext.ensure_customer` is the platform's one Customer creation authority. It takes exactly
+one legal CRM identity - `crm_organization` for a Company Customer or `crm_contact` for an Individual -
+and derives the Customer type from it, so the type can never disagree with the identity. A Customer is
+exactly one kind of legal party: every verification of an adopted Customer requires the identity field
+of the other kind to be empty, and a record carrying both is refused rather than adopted with its
+conflict still on it. Creation is
+keyed on the identity (`agency:customer:organization:<name>`, `agency:customer:contact:<name>`) and
+runs through the durable writer; every adopted Customer is verified against its own record (identity
+field and Customer type) before it is returned, including a reference the durable writer replayed or
+reconciled.
+
+### The originating Deal and its atomic claim
+
+`Customer.crm_deal` - the CRM app's own custom field for the Deal a customer came from - names an
+immutable origin once it is written. The platform establishes it through
+`AgencyErpNext.claim_customer_origin(customer, deal)`, which sends one POST to the staging
+extension's `finance_platform_staging.customer_origin.claim_origin` endpoint: a Site-side transaction
+that row-locks the Customer, checks the integration user's write permission against the locked
+document, writes the field only when the locked row holds no origin, and answers with the persisted
+value. Two concurrent provisioning requests for one legal identity therefore produce one origin and
+one winner; the loser adopts the winner after independently verifying its legal identity, and an
+origin can never be replaced. The endpoint is one of the three named RPC paths the agency transport
+may send, and it takes exactly a customer name and a Deal name - it cannot write any other field,
+DocType or document. A Site without the staging extension refuses the assignment outright: the
+platform never falls back to a pre-read followed by a PUT, because that is the race the endpoint
+exists to close - and a Site whose Customer lacks the `crm_deal` field, or whose capability probe
+cannot be taken, is refused before a single record is changed, so no Customer is created that the
+platform could never link to its origin. A timeout is reconciled by reading the persisted field
+first; only a field the read proved still empty is claimed once more, which cannot double-assign
+because the operation itself refuses to overwrite. The extension is a locked, checksum-verified
+component of the Agency Site (see `deploy/agency-site/README.md`); the claim itself has not run on
+a real Site in this environment. That is the self-hosted MariaDB race test's job, dispatched
+through the `site-extension` workflow as the acceptance path in that README describes.
+
+The create failure handling is deliberately narrow. Only the Site's validation refusal (HTTP 417, the
+class a unique-index violation raises) is even considered as the other attempt winning the
+unique-identity race: the identity is re-read, the winner is verified against its own record, the
+durable record is completed with the winner, and the winner is adopted. An authentication, permission,
+not-found, conflict or malformed answer propagates untouched, and a 417 with no verified winner
+propagates too. A create whose outcome is unknown is recorded `uncertain` and reconciled by the
+operation key or the legal identity; when neither establishes the outcome the operation stays blocked
+and no further create is attempted.
+
 ## What the platform never does
 
 - Never writes to a Site other than the one bound to the customer in the client-site registry.

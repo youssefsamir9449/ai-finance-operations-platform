@@ -8,6 +8,7 @@ Company it was composed for, and show that refused calls never reach the Site.
 from __future__ import annotations
 
 import pytest
+import httpx
 
 from finance_platform.domain.idempotency import InMemoryIdempotencyStore
 from finance_platform.integrations.erpnext.agency import (
@@ -306,3 +307,116 @@ def test_the_crm_client_still_reads_and_writes_its_own_doctypes():
     bound = crm_client(fake)
     assert bound.get_document(CRM_LEAD, "LEAD-1")["name"] == "LEAD-1"
     assert bound.find_documents(CRM_LEAD, [["email", "=", "buyer@acme.test"]])
+
+
+# -- the native Customer-creation gate is readable but never writable --------
+def test_the_erpnext_crm_sync_settings_are_read_only_through_the_agency_transport():
+    """The platform reads the native gate; even a direct write through the transport is refused."""
+    from finance_platform.integrations.erpnext.agency import (
+        ERPNEXT_CRM_SYNC_FIELD,
+        ERPNEXT_CRM_SYNC_SETTINGS,
+    )
+
+    fake = site()
+    fake.rows[ERPNEXT_CRM_SYNC_SETTINGS] = [
+        {"name": ERPNEXT_CRM_SYNC_SETTINGS, ERPNEXT_CRM_SYNC_FIELD: 0}
+    ]
+    bound = transport(fake, authorizer=authorizer())
+
+    # The read works: it is how the platform verifies the native path cannot create a Customer.
+    settings = bound.get_document(ERPNEXT_CRM_SYNC_SETTINGS, ERPNEXT_CRM_SYNC_SETTINGS)
+    assert settings[ERPNEXT_CRM_SYNC_FIELD] == 0
+
+    # The writes are refused at the boundary, before any request is sent - including through the
+    # inherited generic methods, so a Site-wide switch cannot be flipped through this transport.
+    with pytest.raises(AgencyRequestRefused):
+        bound.create_document(ERPNEXT_CRM_SYNC_SETTINGS, {ERPNEXT_CRM_SYNC_FIELD: 1})
+    with pytest.raises(AgencyRequestRefused):
+        bound.update_document(
+            ERPNEXT_CRM_SYNC_SETTINGS, ERPNEXT_CRM_SYNC_SETTINGS, {ERPNEXT_CRM_SYNC_FIELD: 1}
+        )
+    assert fake.writes() == []
+    assert settings[ERPNEXT_CRM_SYNC_FIELD] == 0
+
+
+# -- the origin claim: one allowlisted RPC, narrower than the conditional update ----
+def test_the_origin_claim_is_post_only_and_takes_exactly_two_arguments():
+    """The allowlisted path answers a GET and a smuggled extra key with a refusal, before the Site."""
+    from finance_platform.integrations.erpnext.agency import (
+        CUSTOMER_ORIGIN_CLAIM_PATH,
+        _AgencySiteClient,
+        AgencyRequestRefused,
+    )
+
+    fake = site()
+    fake.rows["Customer"] = [
+        {"name": "CUST-1", "customer_type": "Company", "crm_deal": ""}
+    ]
+    # A handle on the object that sends, standing in for a caller who reached it directly.
+    direct = _AgencySiteClient(
+        SITE_A,
+        api_key="integration-key",
+        api_secret="integration-secret",
+        client=fake.client(),
+        sleep=lambda _s: None,
+        authorizer=authorizer(),
+    )
+
+    with pytest.raises(AgencyRequestRefused):
+        direct.request(
+            "GET", CUSTOMER_ORIGIN_CLAIM_PATH, json={"customer": "CUST-1", "deal": "CRM-DEAL-1"}
+        )
+    with pytest.raises(AgencyRequestRefused):
+        direct.request(
+            "POST",
+            CUSTOMER_ORIGIN_CLAIM_PATH,
+            json={"customer": "CUST-1", "deal": "CRM-DEAL-1", "doctype": "Sales Invoice"},
+        )
+    assert fake.requests == []
+
+
+def test_the_origin_claim_answer_is_validated_not_trusted():
+    """An answer naming another Customer, or claiming to have written another Deal, is refused."""
+    from finance_platform.integrations.erpnext.agency import (
+        CUSTOMER_ORIGIN_CLAIM_PATH,
+        AgencyRequestRefused,
+    )
+
+    fake = site()
+    fake.rows["Customer"] = [
+        {"name": "CUST-1", "customer_type": "Company", "crm_deal": ""}
+    ]
+    bound = transport(fake, authorizer=authorizer())
+
+    def answer_for_another_customer(request):
+        return httpx.Response(
+            200,
+            json={"message": {"claimed": True, "crm_deal": "CRM-DEAL-1", "customer": "CUST-9"}},
+        )
+
+    def claim_wrote_another_deal(request):
+        return httpx.Response(
+            200,
+            json={"message": {"claimed": True, "crm_deal": "CRM-OTHER", "customer": "CUST-1"}},
+        )
+
+    def answer_without_a_claimed_flag(request):
+        return httpx.Response(
+            200, json={"message": {"crm_deal": "CRM-DEAL-1", "customer": "CUST-1"}}
+        )
+
+    for responder in (answer_for_another_customer, claim_wrote_another_deal, answer_without_a_claimed_flag):
+        fake.overrides[CUSTOMER_ORIGIN_CLAIM_PATH] = responder
+        with pytest.raises(AgencyRequestRefused):
+            bound.claim_customer_origin("CUST-1", "CRM-DEAL-1")
+        fake.overrides.clear()
+
+    # The Customer record was never touched by any of the refused answers: the claim POSTs
+    # reached the Site-side endpoint only, and no resource route was written.
+    resource_writes = [
+        (method, path)
+        for method, path, _params, _payload in fake.requests
+        if method in {"POST", "PUT"} and path.startswith("/api/resource/")
+    ]
+    assert resource_writes == []
+    assert fake.rows["Customer"][0]["crm_deal"] == ""

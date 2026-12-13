@@ -176,9 +176,9 @@ def conditional_update(doctype=None, name=None, values=None, company=None):
 
     _require_transactional_storage(doctype)
 
-    # Frappe 15's get_doc(..., for_update=True) passes FOR UPDATE through load_from_db(),
-    # including child-table reads. The object used for permission checks and save is therefore loaded
-    # only after the locking read has acquired the row lock.
+    # Frappe 15 and Frappe 16 both pass get_doc(..., for_update=True) through load_from_db() as a real
+    # SELECT ... FOR UPDATE on MariaDB, including child-table reads. The object used for permission
+    # checks and save is therefore loaded only after the locking read has acquired the row lock.
     document = frappe.get_doc(doctype, name, for_update=True)
     held = str(getattr(document, "company", "") or "")
     if not held or held != company:

@@ -1,6 +1,7 @@
 """Structural checks on the Agency Site environment lock.
 
-`apps.lock.json` pins three applications. Application commits alone do not make a Bench reproducible:
+`apps.lock.json` pins four applications (three git checkouts and one in-repository package).
+Application commits alone do not make a Bench reproducible:
 the interpreter, the Bench CLI, the database, the cache, Node, the package manager and the operating
 system decide what actually gets installed. `environment.lock.json` pins those, and these tests keep
 it honest: exact versions, digests where a digest exists, versions that satisfy the constraints the
@@ -15,6 +16,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -26,6 +28,7 @@ ROOT = Path(__file__).resolve().parents[2]
 AGENCY = ROOT / "deploy" / "agency-site"
 sys.path.insert(0, str(AGENCY))
 import runtime_validation as runtime  # noqa: E402  (the Agency validator lives beside the lock)
+import extension_digest  # noqa: E402  (the one digest implementation the lock references)
 APP_LOCK_PATH = AGENCY / "apps.lock.json"
 ENVIRONMENT_LOCK_PATH = AGENCY / "environment.lock.json"
 README_PATH = AGENCY / "README.md"
@@ -208,7 +211,13 @@ def test_the_javascript_lockfiles_belong_to_the_pinned_application_commits() -> 
     app_lock = load_app_lock()
     apps = app_lock["apps"]
     assert isinstance(apps, list)
-    pinned = {str(app["name"]): str(app["sha"]) for app in apps if isinstance(app, dict)}
+    # Only the git-checkout applications ship JavaScript lockfiles; the in-repository extension
+    # package has no frontend and is content-verified by sha256 instead.
+    pinned = {
+        str(app["name"]): str(app["sha"])
+        for app in apps
+        if isinstance(app, dict) and "repository" in app
+    }
     pinned["frappe"] = str(section(section(app_lock, "bench"), "frappe")["sha"])
 
     lockfiles = manager["lockfiles"]
@@ -594,6 +603,19 @@ def expected_application_values() -> list[str]:
     return values
 
 
+def expected_extension_values() -> list[str]:
+    """The locked extension's name, version, sha256 and Frappe contract, in lock order."""
+    apps = load_app_lock()
+    by_name = {text(item["name"]): item for item in records(apps["apps"])}
+    extension = mapping(by_name["finance_platform_staging"])
+    return [
+        text(extension["name"]),
+        text(extension["version"]),
+        text(extension["sha256"]),
+        text(extension["frappe_dependency"]),
+    ]
+
+
 def expected_environment_values() -> list[str]:
     """Interpreter, Bench, database, cache, Node and package manager, in provision.sh order."""
     env = load(ENVIRONMENT_LOCK_PATH)
@@ -633,14 +655,19 @@ def test_validate_script_extracts_every_lock_value_it_needs() -> None:
     result = run_extraction(body, APP_LOCK_PATH, ENVIRONMENT_LOCK_PATH)
     assert result.returncode == 0, result.stderr
 
-    apps = expected_application_values()
+    apps = load_app_lock()
+    frappe = mapping(mapping(apps["bench"])["frappe"])
+    by_name = {text(item["name"]): item for item in records(apps["apps"])}
+    extension_values = expected_extension_values()
     env_values = expected_environment_values()
     values = result.stdout.splitlines()
-    assert len(values) == 9
+    assert len(values) == 14
     assert values == [
-        apps[1],
-        apps[3],
-        apps[5],
+        text(frappe["sha"]),
+        text(frappe["version"]),
+        text(mapping(by_name["erpnext"])["sha"]),
+        text(mapping(by_name["crm"])["sha"]),
+        *extension_values,
         env_values[0],
         env_values[1],
         env_values[4],
@@ -649,7 +676,7 @@ def test_validate_script_extracts_every_lock_value_it_needs() -> None:
         env_values[3],
     ]
     # The Redis pin lives under services.cache in the lock; this is the value the runtime check compares.
-    assert values[8] == "8.6.10"
+    assert values[13] == "8.6.10"
 
 
 def test_provision_script_extracts_every_lock_value_it_needs() -> None:
@@ -659,11 +686,20 @@ def test_provision_script_extracts_every_lock_value_it_needs() -> None:
     assert result.returncode == 0, result.stderr
 
     apps = expected_application_values()
+    extension_values = expected_extension_values()
     env_values = expected_environment_values()
     values = result.stdout.splitlines()
-    assert len(values) == 12
-    assert values == [*apps, *env_values]
-    assert values[9] == "8.6.10"
+    assert len(values) == 15
+    assert values == [
+        *apps,
+        # The extension's name, version and sha256; provisioning verifies the staged artifact
+        # against the sha256 and the installed app against the version.
+        extension_values[0],
+        extension_values[1],
+        extension_values[2],
+        *env_values,
+    ]
+    assert values[12] == "8.6.10"
 
 
 def test_lock_extraction_fails_when_a_field_is_missing_or_mis_referenced(tmp_path: Path) -> None:
@@ -691,6 +727,88 @@ def test_lock_extraction_fails_when_a_field_is_missing_or_mis_referenced(tmp_pat
         assert "KeyError" in misreferenced.stderr, name
 
 
+# -- the locked Agency extension -----------------------------------------------
+EXTENSION_SOURCE = ROOT / "deploy" / "site-extension"
+
+
+def extension_lock_entry() -> dict[str, object]:
+    apps = load_app_lock()
+    by_name = {text(item["name"]): mapping(item) for item in records(apps["apps"])}
+    return mapping(by_name["finance_platform_staging"])
+
+
+def test_the_extension_lock_entry_pins_the_in_repository_app_package() -> None:
+    """The extension is a first-class locked app, not a directory anyone may copy loosely."""
+    entry = extension_lock_entry()
+    assert text(entry["name"]) == "finance_platform_staging"
+    assert EXACT_VERSION.fullmatch(text(entry["version"])), "the lock pins an exact version"
+    assert re.fullmatch(r"[0-9a-f]{64}", text(entry["sha256"])), "the lock pins a sha256 digest"
+    assert "deploy/site-extension" in text(entry["source"])
+    assert text(entry["python_requirement"]) == ">=3.10"
+    # The Frappe compatibility range is the packaging contract, and both supported deployments'
+    # Frappe versions must satisfy it: the Agency pin exactly, and the declared range generally.
+    contract = text(entry["frappe_dependency"])
+    assert contract == ">=15.0.0,<17.0.0"
+    frappe = mapping(mapping(mapping(load_app_lock())["bench"])["frappe"])
+    assert satisfies(text(frappe["version"]), contract), "the Agency Frappe pin must be in-contract"
+    package = (EXTENSION_SOURCE / "pyproject.toml").read_text(encoding="utf-8")
+    assert f'frappe = "{contract}"' in package, "pyproject must declare the same range"
+    assert f'name = "{text(entry["name"])}"' in package
+    # The extension's own version is the lock's version, read from the one authoritative place.
+    init = (EXTENSION_SOURCE / "finance_platform_staging" / "__init__.py").read_text(encoding="utf-8")
+    assert f'__version__ = "{text(entry["version"])}"' in init
+    # ERPNext and CRM are required on the Agency Site before the extension is installed there.
+    assert sorted(str(app) for app in entry["required_apps"]) == ["crm", "erpnext"]
+    assert "agency-site-only" in text(entry["scope"])
+
+
+def test_the_lock_sha256_is_the_real_content_digest_of_the_extension(tmp_path: Path) -> None:
+    """CI recomputes the digest from the committed source; a drifted lock fails the suite."""
+    entry = extension_lock_entry()
+    assert extension_digest.extension_content_digest(EXTENSION_SOURCE) == text(entry["sha256"])
+
+    # The digest tool itself must fail closed on a checkout that is not the locked artifact.
+    tampered_root = tmp_path / "site-extension"
+    shutil.copytree(EXTENSION_SOURCE, tampered_root)
+    (tampered_root / "finance_platform_staging" / "__init__.py").write_text(
+        '__version__ = "9.9.9"\n', encoding="utf-8"
+    )
+    assert extension_digest.extension_content_digest(tampered_root) != text(entry["sha256"])
+    tool = subprocess.run(
+        [sys.executable, str(AGENCY / "extension_digest.py"), str(tampered_root), "--verify", text(entry["sha256"])],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert tool.returncode == 2
+    assert "digest mismatch" in tool.stderr
+
+    # A .git directory in a staged copy does not change the content identity the lock pins.
+    staged = tmp_path / "staged"
+    shutil.copytree(EXTENSION_SOURCE, staged)
+    (staged / ".git").mkdir()
+    (staged / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+    assert extension_digest.extension_content_digest(staged) == text(entry["sha256"])
+
+    # Importing the app - which this suite and a bench editable install both do - writes
+    # bytecode caches beside the source; they are not content and must not change the digest.
+    cached = tmp_path / "cached"
+    shutil.copytree(EXTENSION_SOURCE, cached)
+    cache_dir = cached / "finance_platform_staging" / "__pycache__"
+    cache_dir.mkdir(exist_ok=True)
+    (cache_dir / "hooks.cpython-314.pyc").write_bytes(b"not content")
+    assert extension_digest.extension_content_digest(cached) == text(entry["sha256"])
+
+
+def test_the_extension_declares_no_required_apps_hook_but_the_agency_lock_orders_it() -> None:
+    """The same package serves the ERPNext-less Frappe 15 staging Site, so its hooks declare no
+    required apps; the Agency lock and provisioning order carry the dependency instead."""
+    hooks = (EXTENSION_SOURCE / "finance_platform_staging" / "hooks.py").read_text(encoding="utf-8")
+    assert "required_apps" not in hooks
+    notes = mapping(mapping(load_app_lock())["agency_site_extension"])
+    assert "install_order_note" in notes and "no_silent_upgrade" in notes
+
+
 def test_agency_provisioning_is_lock_driven_and_keeps_customer_sites_separate() -> None:
     app_lock = load_app_lock()
     customer_sites = app_lock["customer_sites"]
@@ -714,12 +832,30 @@ def test_agency_provisioning_is_lock_driven_and_keeps_customer_sites_separate() 
         'settings.enabled = 1',
         'settings.create_customer_on_status_change = 0',
         'settings.is_erpnext_in_different_site = 0',
+        # ERPNext's own CRM Settings gate is closed explicitly: it is the control that actually
+        # stops the native Sales Order and Quotation Customer-creation paths at the pin.
+        'erpnext_sync.enable_frappe_crm_data_synchronization = 0',
         "skip_character_set_client_handshake",
         "innodb_snapshot_isolation",
         "AGENCY_APPLY_CRM_SETTINGS",
         '\"${AGENCY_APPLY_CRM_SETTINGS:-0}\" != \"1\"',
+        # The locked extension is a staged, checksum-verified Bench app installed after CRM.
+        'EXTENSION_DIGEST_TOOL=',
+        "extension_digest.py",
+        'bench get-app --skip-assets',
+        "stage_extension_app",
+        "verify_extension_app",
+        'bench --site "$AGENCY_SITE" install-app "$EXTENSION_NAME"',
     ):
         assert required in script, f"provisioning must include {required!r}"
+
+    # The locked extension is installed only after ERPNext and CRM, and one migration runs after
+    # all three apps are on the Site.
+    erpnext_install = script.index('bench --site "$AGENCY_SITE" install-app erpnext')
+    crm_install = script.index('bench --site "$AGENCY_SITE" install-app crm')
+    extension_install = script.index('bench --site "$AGENCY_SITE" install-app "$EXTENSION_NAME"')
+    migrate = script.index('bench --site "$AGENCY_SITE" migrate')
+    assert erpnext_install < crm_install < extension_install < migrate
 
     # Existing Sites are validated, never silently migrated or overwritten on a rerun.
     existing_site_branch = script.split('if [[ -e "$SITE_CONFIG" ]]; then', 1)[1].split(
@@ -728,8 +864,14 @@ def test_agency_provisioning_is_lock_driven_and_keeps_customer_sites_separate() 
     assert "list-apps" in existing_site_branch
     assert "migrate" not in existing_site_branch
     assert "install-app" not in existing_site_branch
+    # An existing Site missing the locked extension is refused, not silently given it.
+    assert 'frappe erpnext crm "$EXTENSION_NAME"' in existing_site_branch
     assert "drop-database" not in script
-    assert "rm -rf" not in script
+    # The only rm -rf calls remove the script's own disposable staging directory: once when the
+    # staged copy fails its digest verification, once after the successful get-app clone.
+    assert script.count("rm -rf") == 2
+    assert 'rm -rf "$EXTENSION_STAGE_ROOT"' in script
+    assert 'rm -rf "$staged_root"' in script
     assert "git reset --hard" not in script
     assert "git submodule" not in script
     assert "apps/crm" in script
@@ -745,8 +887,35 @@ def test_agency_real_site_validator_checks_crm_runtime_and_http_route() -> None:
         "crm.fcrm.doctype.erpnext_crm_settings.erpnext_crm_settings",
         "website_route_rules",
         "/crm/<path:app_path>",
+        "create_customer_in_erpnext",
+        "create_customer_on_sales_order",
         "create_customer_on_status_change",
         "is_erpnext_in_different_site",
+        "enable_frappe_crm_data_synchronization",
+        "require_custom_field",
+        "platform_crm_organization",
+        "platform_crm_contact",
+        "platform_operation_key",
+        # The staging extension's origin claim is a provisioning prerequisite: the Site must carry
+        # it, and the validator must check for it without calling it. The method name is reached
+        # through the lock-provided app name, so the f-string path is the check.
+        "customer_origin.claim_origin",
+        # The extension is verified as an installed runtime dependency, not a mere import:
+        # Bench registration, exact locked version in the module and the distribution, the
+        # running Frappe satisfying both the lock and the declared compatibility range, InnoDB
+        # storage and the request-transaction prerequisites of the row lock.
+        "sites/apps.txt",
+        "importlib.metadata",
+        "AGENCY_EXTENSION_NAME",
+        "AGENCY_EXTENSION_VERSION",
+        "AGENCY_EXTENSION_SHA256",
+        "AGENCY_EXTENSION_FRAPPE_DEPENDENCY",
+        "AGENCY_EXPECTED_FRAPPE_VERSION",
+        "extension_digest.py",
+        "information_schema.tables",
+        "tabCustomer",
+        "@@session.autocommit",
+        "In_transaction",
         "curl",
         "HTTP_STATUS",
         "REPO_ROOT",
@@ -759,6 +928,11 @@ def test_agency_real_site_validator_checks_crm_runtime_and_http_route() -> None:
         "@@innodb_snapshot_isolation",
     ):
         assert required in validator, f"real-Site validator must check {required!r}"
+
+    # The validator is read-only about the endpoint: its presence is proven, and the claim that a
+    # race was run is explicitly reserved for the self-hosted live test.
+    assert "claim(" not in validator
+    assert "not a concurrency claim" in validator or "NOT a concurrency claim" in validator
 
 
 def test_provisioning_enforces_platform_and_live_redis_before_site_creation() -> None:
@@ -786,3 +960,314 @@ def test_new_site_crm_settings_remain_pending_without_explicit_opt_in() -> None:
     assert opt_in in new_site
     assert new_site.index(opt_in) < new_site.index("configure_crm_settings")
     assert "CRM integration settings remain pending" in new_site
+
+
+# -- the CRM settings console program: gate first, integration second --------------
+CRM_SETTINGS_PROGRAM = re.compile(
+    r"bench --site \"\$AGENCY_SITE\" console <<'PY'\n(?P<body>.*?)\nPY\n\}",
+    re.DOTALL,
+)
+
+
+def crm_settings_program() -> str:
+    """The inline Python the deployment runs to apply the CRM integration settings.
+
+    The provisioning script's safety lives in this program's order of operations, so the tests
+    execute the program itself against a scripted `frappe` module rather than asserting that
+    certain strings appear in the script.
+    """
+    script = (AGENCY / "provision.sh").read_text(encoding="utf-8")
+    match = CRM_SETTINGS_PROGRAM.search(script)
+    assert match is not None, "provisioning must apply its CRM settings through one console program"
+    return match.group("body")
+
+
+class _SingleDocument:
+    """A Frappe single as the console program sees it: attributes, save, and a committed store."""
+
+    def __init__(
+        self,
+        doctype: str,
+        committed: dict[str, object],
+        ops: list[tuple[object, ...]],
+        *,
+        drop_fields: frozenset[str] = frozenset(),
+        refuse_save: bool = False,
+    ) -> None:
+        object.__setattr__(self, "_doctype", doctype)
+        object.__setattr__(self, "_committed", committed)
+        object.__setattr__(self, "_dirty", {})
+        object.__setattr__(self, "_ops", ops)
+        object.__setattr__(self, "_drop_fields", drop_fields)
+        object.__setattr__(self, "_refuse_save", refuse_save)
+
+    def __getattr__(self, name: str) -> object:
+        if name.startswith("_"):
+            raise AttributeError(name)
+        if name == "save":
+            return self._save
+        if name == "meta":
+            raise AttributeError(name)
+        dirty: dict[str, object] = object.__getattribute__(self, "_dirty")
+        if name in dirty:
+            return dirty[name]
+        committed: dict[str, object] = object.__getattribute__(self, "_committed")
+        return committed.get(name)
+
+    def __setattr__(self, name: str, value: object) -> None:
+        if name.startswith("_"):
+            object.__setattr__(self, name, value)
+            return
+        object.__getattribute__(self, "_dirty")[name] = value
+
+    def _save(self, ignore_permissions: bool = False) -> None:  # noqa: ARG002 - the program passes it
+        ops: list[tuple[object, ...]] = object.__getattribute__(self, "_ops")
+        ops.append(("save", object.__getattribute__(self, "_doctype"), "ignore_permissions=True"))
+        if object.__getattribute__(self, "_refuse_save"):
+            raise RuntimeError("the Site rejected the save")
+        committed: dict[str, object] = object.__getattribute__(self, "_committed")
+        for field, value in object.__getattribute__(self, "_dirty").items():
+            if field in object.__getattribute__(self, "_drop_fields"):
+                continue
+            committed[field] = value
+        object.__setattr__(self, "_dirty", {})
+
+
+class _Meta:
+    def __init__(self, fields: frozenset[str]) -> None:
+        self._fields = fields
+
+    def has_field(self, name: str) -> bool:
+        return name in self._fields
+
+
+def run_crm_settings_program(
+    *,
+    crm_settings: dict[str, object] | None = None,
+    erpnext_crm_settings: dict[str, object] | None = None,
+    companies: set[str] | None = None,
+    gate_drop_fields: frozenset[str] = frozenset(),
+    refuse_save: frozenset[str] = frozenset(),
+    gate_read: object = ...,
+    company: str = "Agency Studio LLC",
+) -> tuple[list[tuple[object, ...]], BaseException | None]:
+    """Execute the deployment's console program against a scripted frappe module.
+
+    The script records every operation the program performs, in order. `gate_drop_fields` models a
+    Site that silently refuses to persist a written field, `refuse_save` a Site that rejects the
+    save outright, and `gate_read` overrides the persisted gate read-back.
+    """
+    import types
+
+    ops: list[tuple[object, ...]] = []
+    gate_doc = _SingleDocument(
+        "CRM Settings",
+        dict(crm_settings or {}),
+        ops,
+        drop_fields=gate_drop_fields,
+        refuse_save="CRM Settings" in refuse_save,
+    )
+    crm_doc = _SingleDocument(
+        "ERPNext CRM Settings",
+        dict(erpnext_crm_settings or {}),
+        ops,
+        drop_fields=frozenset(),
+        refuse_save="ERPNext CRM Settings" in refuse_save,
+    )
+    singles = {"CRM Settings": gate_doc, "ERPNext CRM Settings": crm_doc}
+    companies_present = {"Agency Studio LLC"} if companies is None else companies
+
+    def get_value(doctype, name, field, as_dict=False):  # noqa: ANN001 - mirrors frappe's loose API
+        ops.append(("get_value", doctype, field))
+        if doctype == "CRM Settings" and gate_read is not ...:
+            return gate_read
+        doc = singles[doctype]
+        committed: dict[str, object] = object.__getattribute__(doc, "_committed")
+        if isinstance(field, tuple):
+            return {key: committed.get(key) for key in field}
+        return committed.get(field)
+
+    def exists(doctype: str, name: object) -> bool:
+        ops.append(("exists", doctype, name))
+        return (doctype == "DocType" and name in singles) or (
+            doctype == "Company" and name in companies_present
+        )
+
+    module = types.ModuleType("frappe")
+    module.db = types.SimpleNamespace(
+        exists=exists,
+        commit=lambda: ops.append(("commit",)),
+        get_value=get_value,
+    )
+    module.get_single = lambda name: (
+        ops.append(("get_single", name)), singles[name]
+    )[1]
+    module.get_meta = lambda name: (
+        ops.append(("get_meta", name)),
+        _Meta(
+            frozenset({"enable_frappe_crm_data_synchronization"})
+            if name == "CRM Settings"
+            else frozenset(
+                {"enabled", "create_customer_on_status_change", "is_erpnext_in_different_site"}
+            )
+        ),
+    )[1]
+
+    import os
+
+    environ_backup = dict(os.environ)
+    os.environ["AGENCY_ERPNext_COMPANY"] = company
+    namespace: dict[str, object] = {"__name__": "crm_settings_program"}
+    previous_frappe = sys.modules.get("frappe")
+    sys.modules["frappe"] = module
+    try:
+        code = compile(crm_settings_program(), "<crm settings program>", "exec")
+        exec(code, namespace)  # noqa: S102 - executing the deployment's own program is the test
+    except BaseException as exc:  # noqa: BLE001 - the test reports the refusal it produced
+        return ops, exc
+    finally:
+        if previous_frappe is None:
+            sys.modules.pop("frappe", None)
+        else:
+            sys.modules["frappe"] = previous_frappe
+        os.environ.clear()
+        os.environ.update(environ_backup)
+    return ops, None
+
+
+def _index(ops: list[tuple[object, ...]], operation: tuple[object, ...]) -> int:
+    for position, recorded in enumerate(ops):
+        if recorded[: len(operation)] == operation:
+            return position
+    raise AssertionError(f"{operation} was never performed; recorded: {ops}")
+
+
+def test_the_native_gate_is_closed_committed_and_verified_before_the_crm_integration_is_enabled():
+    """The order of operations, executed from the deployment's own program."""
+    ops, error = run_crm_settings_program(
+        crm_settings={"enable_frappe_crm_data_synchronization": 1},
+    )
+    assert error is None, error
+
+    gate_write = _index(ops, ("save", "CRM Settings"))
+    gate_commit = _index(ops, ("commit",))
+    gate_read = _index(ops, ("get_value", "CRM Settings", "enable_frappe_crm_data_synchronization"))
+    crm_write = _index(ops, ("save", "ERPNext CRM Settings"))
+    assert gate_write < gate_commit < gate_read < crm_write, ops
+    # The gate and the CRM integration are two separate commits, gate first.
+    commits = [position for position, recorded in enumerate(ops) if recorded == ("commit",)]
+    assert len(commits) == 2, ops
+    assert commits[0] < crm_write, ops
+    # The Company is validated in Phase B, after the gate is verified, and the settings are
+    # re-read from the persisted store after they are committed.
+    company_check = _index(ops, ("exists", "Company", "Agency Studio LLC"))
+    assert gate_read < company_check < crm_write, ops
+    settings_read = _index(
+        ops,
+        ("get_value", "ERPNext CRM Settings", ("enabled", "create_customer_on_status_change", "is_erpnext_in_different_site", "erpnext_company")),
+    )
+    assert crm_write < settings_read, ops
+
+
+def test_a_native_gate_that_refuses_to_close_never_enables_the_crm_integration():
+    """Failure injection: the Site keeps the gate enabled after the write and the commit."""
+    ops, error = run_crm_settings_program(
+        crm_settings={"enable_frappe_crm_data_synchronization": 1},
+        gate_drop_fields=frozenset({"enable_frappe_crm_data_synchronization"}),
+    )
+    assert isinstance(error, RuntimeError), error
+    assert "not exactly zero" in str(error)
+    # The CRM integration was never written, let alone enabled.
+    assert all(op[:2] != ("save", "ERPNext CRM Settings") for op in ops), ops
+    assert not any(op[0] == "get_single" and op[1] == "ERPNext CRM Settings" for op in ops), ops
+    # The gate's own commit happened exactly once, and nothing was committed after the failure.
+    assert ops.count(("commit",)) == 1, ops
+
+
+def test_a_rejected_gate_save_never_enables_the_crm_integration():
+    """Failure injection: the Site refuses the gate's save outright."""
+    ops, error = run_crm_settings_program(
+        crm_settings={"enable_frappe_crm_data_synchronization": 1},
+        refuse_save=frozenset({"CRM Settings"}),
+    )
+    assert isinstance(error, RuntimeError), error
+    assert "rejected the save" in str(error)
+    assert all(op[:2] != ("save", "ERPNext CRM Settings") for op in ops), ops
+    assert ops.count(("commit",)) == 0, ops
+
+
+def test_a_gate_readback_that_answers_nothing_never_enables_the_crm_integration():
+    """Failure injection: the persisted read-back is missing, so the gate cannot be confirmed closed."""
+    ops, error = run_crm_settings_program(
+        crm_settings={"enable_frappe_crm_data_synchronization": 0},
+        gate_read=None,
+    )
+    assert isinstance(error, RuntimeError), error
+    assert "not exactly zero" in str(error)
+    assert all(op[:2] != ("save", "ERPNext CRM Settings") for op in ops), ops
+
+
+def test_a_site_without_the_gate_doctype_or_field_never_enables_the_crm_integration():
+    """The gate is refused as missing before anything is written."""
+    program = crm_settings_program()
+    assert 'frappe.db.exists("DocType", "CRM Settings")' in program
+    assert 'frappe.get_meta("CRM Settings").has_field' in program
+
+    import types
+
+    ops: list[tuple[object, ...]] = []
+    module = types.ModuleType("frappe")
+    module.db = types.SimpleNamespace(
+        exists=lambda doctype, name: False,
+        commit=lambda: ops.append(("commit",)),
+        get_value=lambda *args, **kwargs: None,
+    )
+    module.get_meta = lambda name: _Meta(frozenset())
+    module.get_single = lambda name: None
+    sys.modules["frappe"] = module
+    try:
+        exec(compile(program, "<crm settings program>", "exec"), {"__name__": "test"})
+    except BaseException as exc:  # noqa: BLE001
+        ops_error = exc
+    else:  # pragma: no cover - the program must refuse
+        ops_error = None
+    finally:
+        sys.modules.pop("frappe", None)
+    assert isinstance(ops_error, RuntimeError), ops_error
+    assert "Customer-creation gate" in str(ops_error) or "has no" in str(ops_error)
+    assert ops == [], ops
+
+
+def test_rerunning_a_correctly_configured_site_changes_nothing():
+    """A Site whose gate is closed and whose settings are correct takes the same path again."""
+    configured = {
+        "crm_settings": {"enable_frappe_crm_data_synchronization": 0},
+        "erpnext_crm_settings": {
+            "enabled": 1,
+            "create_customer_on_status_change": 0,
+            "is_erpnext_in_different_site": 0,
+            "erpnext_company": "Agency Studio LLC",
+        },
+    }
+    first_ops, first_error = run_crm_settings_program(**configured)
+    assert first_error is None, first_error
+    second_ops, second_error = run_crm_settings_program(**configured)
+    assert second_error is None, second_error
+    # The second run writes the same values in the same order; nothing diverges and nothing doubles.
+    assert [op for op in first_ops if op[0] == "save"] == [
+        op for op in second_ops if op[0] == "save"
+    ]
+
+
+def test_both_provisioning_paths_call_the_same_safe_configure_function():
+    """The existing-Site branch and the new-Site branch call the same configure_crm_settings."""
+    script = (AGENCY / "provision.sh").read_text(encoding="utf-8")
+    function = script.split("configure_crm_settings() {", 1)[1].split("\n}", 1)[0]
+    # The gate's commit and verification live inside the shared function, before the CRM settings.
+    assert function.index("erpnext_sync.save") < function.index("settings.save")
+    assert function.index('frappe.db.get_value(\n    "CRM Settings"') < function.index(
+        'settings.enabled = 1'
+    )
+    calls = script.count("configure_crm_settings\n") + script.count("  configure_crm_settings")
+    # One definition plus both call sites: the existing-Site branch and the new-Site branch.
+    assert script.count("configure_crm_settings") >= 3, "both provisioning paths must apply it"

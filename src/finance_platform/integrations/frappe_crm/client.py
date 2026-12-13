@@ -35,7 +35,7 @@ from finance_platform.domain.idempotency import (
 )
 import httpx
 
-from finance_platform.integrations.base import PermanentError
+from finance_platform.integrations.base import MalformedResponse, PermanentError
 from finance_platform.integrations.frappe.client import (
     DoctypeProbe,
     FrappeClient,
@@ -202,11 +202,18 @@ DEAL_FIELDS: tuple[str, ...] = (
 
 @dataclass(frozen=True)
 class CrmSettings:
-    """The three settings that decide whether the CRM may create a Customer of its own.
+    """The CRM app's own integration settings, `ERPNext CRM Settings`.
 
-    `create_customer_on_status_change` gates one path; the Sales Order and Quotation paths are gated by
-    `enabled` alone. `is_erpnext_in_different_site` decides whether the CRM talks to this Site or a
-    remote one, and the platform's links only mean anything on the same Site.
+    These three say when the CRM *tries* to create a Customer of its own: the
+    `create_customer_on_status_change` checkbox gates one path (the Deal status-change hook), while
+    the Sales Order and Quotation paths consult `enabled` alone, whatever the checkbox says - read
+    at the pinned revision. `is_erpnext_in_different_site` decides whether the CRM talks to this
+    Site or a remote one, and the platform's links only mean anything on the same Site.
+
+    The supported shape below is necessary for the platform to be the only creation authority, and
+    it is not sufficient on its own: the create itself is blocked by ERPNext's own
+    `CRM Settings.enable_frappe_crm_data_synchronization` gate, which the agency ERPNext adapter
+    reads (`native_crm_customer_creation_blocked`). A caller that needs the whole answer asks both.
     """
 
     enabled: bool
@@ -214,7 +221,13 @@ class CrmSettings:
     is_erpnext_in_different_site: bool
 
     def supports_platform_customer_creation(self) -> bool:
-        """Whether this Site is configured so the platform is the only creation authority."""
+        """Whether the CRM app's own settings are in the shape the platform requires.
+
+        The Deal status-change hook must be off, the integration must be enabled and the apps must
+        share one Site. This is the CRM-app half of the single-authority configuration; the
+        ERPNext-side gate is verified separately, because the Sales Order and Quotation paths do
+        not consult `create_customer_on_status_change` at all.
+        """
         return (
             self.enabled
             and not self.create_customer_on_status_change
@@ -267,6 +280,35 @@ class CrmLead:
 
 
 @dataclass(frozen=True)
+class CrmDealContact:
+    """One row of a Deal's `CRM Contacts` child table, as the pinned DocType defines it.
+
+    `contact` is the framework `Contact` document's name - the record, not the person's display name.
+    `is_primary` marks the row upstream's own `get_primary_contact` would choose. The fetched
+    `full_name` and `email` are display values and never identities.
+    """
+
+    contact: str
+    is_primary: bool
+    full_name: str = ""
+    email: str = ""
+
+
+@dataclass(frozen=True)
+class CrmContact:
+    """A CRM contact, read from the framework `Contact` DocType the CRM app extends.
+
+    The name is the identity; the names and the email address are display values the platform uses
+    for the Customer's display name and nothing else.
+    """
+
+    name: str
+    first_name: str = ""
+    last_name: str = ""
+    primary_email: str = ""
+
+
+@dataclass(frozen=True)
 class CrmDeal:
     name: str
     organization: str
@@ -275,6 +317,7 @@ class CrmDeal:
     expected_closure_date: str
     opportunity_id: str = ""
     erpnext_customer: str = ""
+    contacts: tuple[CrmDealContact, ...] = ()
 
 
 def _text(value: object, label: str, operation: str) -> str:
@@ -587,6 +630,38 @@ class FrappeCrmClient(FrappeClient):
         document = self.get_document(CRM_DEAL, _text(name, "deal name", "get_deal"))
         return _deal(document)
 
+    def get_contact(self, name: str) -> CrmContact:
+        """Read one CRM contact through its own resource route.
+
+        `Contact` is the framework DocType the CRM app extends, and it is already inside this
+        client's read boundary. The document's *name* is the platform's identity for an individual
+        legal customer; `first_name` and `last_name` are display values. A Contact that does not
+        exist is a not-found error, never an empty identity: a Deal's primary contact row that
+        points at no Contact record is a broken reference, and the caller refuses rather than
+        inventing the person.
+        """
+        document = self.get_document(CRM_CONTACT, _text(name, "contact name", "get_contact"))
+        primary_email = ""
+        raw_rows: object = document.get("email_ids")
+        if isinstance(raw_rows, list):
+            for row in cast("list[object]", raw_rows):
+                if not isinstance(row, Mapping):
+                    raise MalformedResponse(
+                        self.service,
+                        "get_contact",
+                        f"the Contact {name!r} carries an email row that is not an object",
+                    )
+                entry = cast("Mapping[str, Any]", row)
+                if entry.get("is_primary"):
+                    primary_email = str(entry.get("email_id") or "")
+                    break
+        return CrmContact(
+            name=str(document.get("name") or ""),
+            first_name=str(document.get("first_name") or ""),
+            last_name=str(document.get("last_name") or ""),
+            primary_email=primary_email,
+        )
+
     def erpnext_crm_settings(self) -> CrmSettings:
         """Read the CRM's ERPNext integration settings from its own resource route."""
         document = self.get_document(CRM_SETTINGS, CRM_SETTINGS)
@@ -783,7 +858,38 @@ def _deal(document: Mapping[str, Any]) -> CrmDeal:
         expected_closure_date=str(document.get("expected_closure_date") or ""),
         opportunity_id=str(document.get(DEAL_IDENTITY_FIELD) or ""),
         erpnext_customer=str(document.get(ERP_NEXT_CUSTOMER_FIELD) or ""),
+        contacts=_deal_contacts(document),
     )
+
+
+def _deal_contacts(document: Mapping[str, Any]) -> tuple[CrmDealContact, ...]:
+    """The Deal's `CRM Contacts` child rows, or no contacts when the Deal carries none.
+
+    A child row that is not an object is a malformed answer and is refused rather than read as an
+    absent contact, and a Deal with no child table at all is an empty tuple.
+    """
+    raw: object = document.get("contacts")
+    if not isinstance(raw, list):
+        return ()
+    contacts: list[CrmDealContact] = []
+    for row in cast("list[object]", raw):
+        if not isinstance(row, Mapping):
+            raise MalformedResponse(
+                "frappe_crm",
+                "get_deal",
+                f"deal {str(document.get('name') or '')!r} carries a contact row that is not an "
+                "object",
+            )
+        entry = cast("Mapping[str, Any]", row)
+        contacts.append(
+            CrmDealContact(
+                contact=str(entry.get("contact") or ""),
+                is_primary=bool(entry.get("is_primary")),
+                full_name=str(entry.get("full_name") or ""),
+                email=str(entry.get("email") or ""),
+            )
+        )
+    return tuple(contacts)
 
 
 __all__ = [
@@ -797,6 +903,8 @@ __all__ = [
     "CRM_REQUIRED_DOCTYPES",
     "CRM_SETTINGS",
     "CRM_WRITE_OPERATION",
+    "CrmContact",
+    "CrmDealContact",
     "CrmSettings",
     "CrmCapabilityUnavailable",
     "CrmDeal",

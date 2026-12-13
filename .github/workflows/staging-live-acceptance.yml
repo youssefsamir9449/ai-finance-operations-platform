@@ -63,7 +63,7 @@ jobs:
       FINPLAT_FRAPPE_CURRENCY: ${{ secrets.FINPLAT_FRAPPE_CURRENCY }}
       FINPLAT_FRAPPE_VOUCHER_TYPE: ${{ secrets.FINPLAT_FRAPPE_VOUCHER_TYPE || 'Sales Invoice' }}
       FINPLAT_FRAPPE_VOUCHER: ${{ secrets.FINPLAT_FRAPPE_VOUCHER }}
-      FINPLAT_STAGING_EXTENSION_VERSION: "0.3.0"
+      FINPLAT_STAGING_EXTENSION_VERSION: "0.4.0"
       ACCEPTANCE_MODE: ${{ inputs.acceptance_mode == 'mutating' && 'preflight' || 'read-only' }}
     steps:
       - uses: actions/checkout@v4
@@ -105,7 +105,7 @@ jobs:
       FINPLAT_FRAPPE_CURRENCY: ${{ secrets.FINPLAT_FRAPPE_CURRENCY }}
       FINPLAT_FRAPPE_VOUCHER_TYPE: ${{ secrets.FINPLAT_FRAPPE_VOUCHER_TYPE || 'Sales Invoice' }}
       FINPLAT_FRAPPE_VOUCHER: ${{ secrets.FINPLAT_FRAPPE_VOUCHER }}
-      FINPLAT_STAGING_EXTENSION_VERSION: "0.3.0"
+      FINPLAT_STAGING_EXTENSION_VERSION: "0.4.0"
     steps:
       - uses: actions/checkout@v4
         with:

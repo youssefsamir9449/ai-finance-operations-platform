@@ -1,7 +1,14 @@
 # Staging Site extension
 
-`finance_platform_staging` is a Frappe 15 app exposing the narrow, fully qualified API contract used by
-the staging deployment kit. It must be installed on the Bench by an operator:
+`finance_platform_staging` is a Frappe app for `>=15.0.0,<17.0.0` exposing the narrow, fully qualified
+API contract used by the staging deployment kit and the Agency Site. The declared range is
+verified against the installed Frappe at `bench get-app` time through
+`[tool.bench.frappe-dependencies]` in `pyproject.toml`, and the framework surface the app uses was
+read at the pinned `frappe@314dec450f` (16.65.0) and at the Frappe 15 line this app also supports.
+
+Two deployments install this one app:
+
+- The existing Frappe 15 staging deployment, installed manually by an operator:
 
 ```bash
 bench --site staging.example.test get-app /path/to/finance_platform_staging
@@ -9,14 +16,21 @@ bench --site staging.example.test install-app finance_platform_staging
 bench --site staging.example.test migrate
 ```
 
+- The Frappe 16 Agency Site, where the app is a locked, checksum-verified component installed by
+  `deploy/agency-site/provision.sh` from the lock entry in `deploy/agency-site/apps.lock.json`. See
+  that directory's README for the Agency provisioning and validation contract; the app is never
+  installed on a customer Site.
+
 A Site API request cannot put Python on a Bench. There is no `install` or `remove` endpoint.
 
-## Frappe 15 app metadata
+## Frappe app metadata
 
-Frappe 15's `frappe.utils.change_log.get_versions()` reads `app_title` and `app_description` from the
-hooks. It obtains the version from `finance_platform_staging.__version__`. All three values are
-non-empty. The endpoint also calls `frappe.permissions.validate_desk_user()`; the configured Site
-credential must therefore be an enabled Desk/System User. `hooks.py` imports `app_version` from that single authoritative `__version__`, and
+Frappe 15's and Frappe 16's `frappe.utils.change_log.get_versions()` both read `app_title` and
+`app_description` from the
+hooks. Both versions obtain the application version from `finance_platform_staging.__version__`
+via `frappe.get_attr(app + ".__version__")`. All three values are non-empty. The `version` method is
+the sole method that needs no deployment authority, so preflight can discover the installed package
+before administrative authority is exercised. `hooks.py` imports `app_version` from that single authoritative `__version__`, and
 `pyproject.toml` declares a dynamic version derived from the same attribute.
 
 ## Site-side security configuration
@@ -42,9 +56,10 @@ is not automatically allowed to administer arbitrary ordinary users. Requests ca
 allowlist; unknown targets and protected identities (`Administrator`, `Guest`, and `frappe`) are
 refused.
 
-Every administrative read and mutation method calls Frappe 15's `validate_desk_user()` and then
-requires the Site-side deployment authority. The configured principal must be an enabled Desk/System
-User. It does not need the generic `System Manager` role because the extension's narrowly scoped write
+Every administrative read and mutation method requires an authenticated Desk user through the
+framework's own `frappe.permissions.is_system_user()` - present in both the Frappe 15 and Frappe 16
+sources this app declares - and then requires the Site-side deployment authority, so the configured
+principal is an enabled Desk/System User by construction. It does not need the generic `System Manager` role because the extension's narrowly scoped write
 path is guarded by the independent deployment-principal and integration-target lists. The
 `version` method is the sole exception and is readable only by an authenticated non-Guest caller, so
 preflight can discover the installed package before administrative authority is exercised.
@@ -82,6 +97,7 @@ Callers must use these fully qualified method names and arguments:
 | `finance_platform_staging.api.apply_permissions` | `users` | Converges roles and Company User Permission rows. |
 | `finance_platform_staging.company_update.conditional_update` | `doctype`, `name`, `values`, `company` | POST-only, lock-first update of one allowlisted Company-scoped document; checks permission against the locked document and verifies Company with a locking current read. |
 | `finance_platform_staging.agency_reads.complete_read` | `doctype`, `filters`, `fields`, `company` | POST-only; exactly one permission-aware `frappe.get_list()` call with `start=0` and `page_length=501`; returns 0–500 visible rows or refuses overflow. |
+| `finance_platform_staging.customer_origin.claim_origin` | `customer`, `deal` | POST-only, lock-first conditional assignment of one field (`Customer.crm_deal`); callable only by a Site-side integration-account allowlist member; verifies the named Deal exists and is readable by the caller's own CRM permission; checks write permission against the locked document, writes only when the locked row holds no origin, verifies the persisted value with a locking current read and answers with it. Changes nothing else, ever. |
 | `finance_platform_staging.api.restore_state` | `state`, `expected_current` | POST-only compare-and-swap restore; returns `{restored}` or HTTP 409 without mutation. |
 
 The `users` value is a JSON list of structured objects with `user`, `roles` and `companies`. Every
@@ -109,7 +125,7 @@ Frappe request transaction, and InnoDB for the DocType and permission tables. It
 `page_length=501`. The accepted maximum is fixed at 500; a returned 501st row causes immediate
 refusal. There is no OFFSET loop, second page, COUNT, or separate overflow query.
 
-Frappe 15's normal `DatabaseQuery.execute()` path checks read permission, builds role/User Permission,
+Frappe's normal `DatabaseQuery.execute()` path checks read permission, builds role/User Permission,
 sharing and permission-query conditions, applies field-level read permissions, and executes the list
 query. One call prevents page-to-page re-evaluation of those effective conditions. It does not snapshot
 Redis caches or arbitrary permission-hook state inside MariaDB; the conditions are those Frappe evaluates
@@ -118,19 +134,44 @@ incomplete row rather than bypassing the restriction. Malformed prerequisites, f
 duplicate/missing identities, missing requested fields and visible result 501 or greater refuse the
 entire call.
 
-The conditional-update endpoint uses Frappe 15's supported
-`frappe.get_doc(doctype, name, for_update=True)` locking load. It checks Company and document-level
+The conditional-update endpoint uses Frappe's supported
+`frappe.get_doc(doctype, name, for_update=True)` locking load - a keyword Frappe 15 and Frappe 16
+both pass through to the parent row and child-table reads as a real `SELECT ... FOR UPDATE` on
+MariaDB. It checks Company and document-level
 write permission against that same locked object, applies only the existing field allowlist, calls
 normal `save()`, then verifies Company with a `SELECT ... FOR UPDATE` current read. It does not load
 the save object before the lock, bypass permissions, reload through an ordinary consistent read, or
 commit manually. Both endpoints rely on the Frappe POST request lifecycle to commit on success and roll
 back on an uncaught failure.
 
-These are code-level requirements and fail-closed checks, not a claim that a real Site has passed them.
-The complete-read and conditional-update methods must be exercised on a real Frappe 15 / MariaDB InnoDB
-Site before Gate A18 can close.
+The origin-claim endpoint exists because a pre-read followed by a plain REST PUT is not atomic: two
+provisioning requests for one legal identity would both read an empty `Customer.crm_deal` and each
+overwrite the other's originating Deal. `finance_platform_staging.customer_origin.claim_origin`
+applies the same locking discipline as the conditional update to that one field, with the extension's
+own site-side authority model in front of it: the caller must be one of the Site's configured
+integration accounts (`finance_platform_staging_integration_users`, the same allowlist the
+administrative methods use), so a user that merely happens to hold generic Customer write access
+cannot use the endpoint as a general-purpose Customer mutation mechanism; the framework's document
+permissions are still checked afterwards, against the locked document. The named Deal is verified,
+not trusted: it must exist as a CRM Deal (`frappe.db.exists`, a boolean the database answers) and the
+caller must hold the framework's own read permission for that Deal, so an origin never points at a
+nonexistent Deal and the verification never bypasses the CRM permission boundary. The endpoint then
+takes a row lock on the named Customer with `frappe.get_doc("Customer", customer, for_update=True)`,
+requires the `crm_deal` field to exist in the DocType's metadata, checks write permission against the locked
+document, and then writes the requested Deal **only when the locked row holds no origin**. An
+existing origin is returned and never replaced, whoever asks and whatever two concurrent requests
+send. The answer reports the persisted value and whether this request's Deal was the one written, so
+the platform's client adopts the winner of a concurrent race instead of failing or overwriting. A
+Customer that does not exist is a `DoesNotExistError` document refusal, distinct from the unknown-
+method 404 of a Site without the extension; a nonexistent Deal is refused the same way. In both
+cases the platform's client refuses the assignment outright rather than falling back to a read-then-PUT.
 
-## Frappe 15 Company User Permissions
+These are code-level requirements and fail-closed checks, not a claim that a real Site has passed them.
+The complete-read, conditional-update and origin-claim methods must be exercised on a real
+Frappe 15 / MariaDB InnoDB staging Site - or, for the Agency endpoints, on the disposable Frappe
+16 Agency Site through the acceptance path in `deploy/agency-site/README.md` - before Gate A18 can close.
+
+## Company User Permissions
 
 The extension manages only User Permission rows with `allow="Company"`. Unrelated User Permission rows
 are left untouched. The authenticated `non_company_permissions` read returns the complete fixed permission
@@ -147,7 +188,7 @@ The converged row contract is:
 - `is_default`: `0`.
 - `hide_descendants`: `1`, so nested-set descendants are not implicitly added.
 
-In Frappe 15, a non-empty `applicable_for` scopes a User Permission to the named DocType; such a row does
+In Frappe, a non-empty `applicable_for` scopes a User Permission to the named DocType; such a row does
 not prove global Company isolation. The User Permission loader expands descendants for nested-set
 DocTypes when `hide_descendants` is false. Default rows also participate in default-document selection.
 The API and the kit therefore compare these behavior fields, not only the Company value.
@@ -214,7 +255,9 @@ rather than guessed. Non-Company User Permission rows are not changed.
 - C12 requires an actual submitted voucher and a non-empty, complete, stable GL Entry set. Zero GL rows
   are never success evidence.
 - Unit tests use doubles for response validation and refusal behavior. Only the live integration tests
-  against an installed Frappe 15 Site can establish actual app/API compatibility. Skipped tests are not
+  against an installed Frappe 15 staging Site - or, for the Agency endpoints, the self-hosted Frappe
+  16 Agency race test described in `deploy/agency-site/README.md` - can establish actual app/API
+  compatibility. Skipped tests are not
   live verification.
 
 The extension defines no custom DocType, fixture or scheduler. Its explicit methods write only normal User

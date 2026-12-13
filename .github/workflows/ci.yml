@@ -69,6 +69,45 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
+      - name: Guard the pyright analysis environment
+        run: |
+          pyright --version
+          python - <<'PY'
+          import importlib.metadata as md
+          import importlib.util
+          import re
+
+          # Pyright reads the types of imported packages from the environment it
+          # runs in, so a missing runtime dependency does not disable the check:
+          # strict mode reports the import as unresolved and every one of its
+          # symbols as an unknown type. Running the type check against a
+          # half-installed project produced 182 such errors during development -
+          # identical on main, and never visible in CI, because CI installs the
+          # whole project before checking. Report the analysis environment and
+          # refuse that state loudly instead of letting it masquerade as type
+          # errors the repository does not have.
+          requirements = md.requires("finance-platform") or []
+          missing = []
+          for requirement in requirements:
+              req, sep, marker = requirement.partition(";")
+              if sep and "extra" in marker:
+                  continue
+              name = re.split(r"[><=!~\[]", req.strip(), maxsplit=1)[0].strip()
+              if importlib.util.find_spec(name.replace("-", "_")) is None:
+                  missing.append(name)
+              else:
+                  print(f"{name}=={md.version(name)}")
+          if missing:
+              raise SystemExit(
+                  "Refusing to type-check a half-installed project: "
+                  + ", ".join(missing)
+                  + " cannot be imported, so pyright would report unknown-type"
+                  + " errors for every module that imports it. Install the"
+                  + " project first (pip install -e \".[dev]\") and run pyright"
+                  + " against the complete environment."
+              )
+          print("every runtime dependency is importable")
+          PY
       - name: Pyright
         run: pyright
 

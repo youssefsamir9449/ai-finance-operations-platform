@@ -290,3 +290,90 @@ def test_a_readiness_probe_does_not_hide_a_rejected_credential():
     )
     with pytest.raises(AuthenticationError):
         crm(site).missing_doctypes()
+
+
+# -- deal contacts and the individual legal identity ----------------------
+def test_a_deal_carries_its_crm_contacts_child_rows():
+    """The pinned `CRM Contacts` child table is read with the Deal, primary flag included."""
+    site = site_with_doctypes()
+    site.rows[CRM_DEAL].append(
+        {
+            "name": "CRM-DEAL-0001",
+            "organization": "",
+            "status": STATUS,
+            "contacts": [
+                {
+                    "contact": "CONTACT-0001",
+                    "full_name": "Nadia Person",
+                    "email": "nadia@person.test",
+                    "is_primary": 1,
+                },
+                {"contact": "CONTACT-0002", "full_name": "Other Person", "is_primary": 0},
+            ],
+        }
+    )
+    deal = crm(site).get_deal("CRM-DEAL-0001")
+    assert [row.contact for row in deal.contacts] == ["CONTACT-0001", "CONTACT-0002"]
+    assert deal.contacts[0].is_primary is True
+    assert deal.contacts[1].is_primary is False
+    assert deal.contacts[0].full_name == "Nadia Person"
+
+
+def test_a_deal_without_contacts_reads_as_no_contacts():
+    site = site_with_doctypes()
+    site.rows[CRM_DEAL].append({"name": "CRM-DEAL-0002", "organization": "Acme", "status": STATUS})
+    assert crm(site).get_deal("CRM-DEAL-0002").contacts == ()
+
+
+def test_a_contact_is_read_by_its_own_route_and_keeps_its_primary_email():
+    from finance_platform.integrations.frappe_crm.client import CRM_CONTACT
+
+    site = site_with_doctypes()
+    site.rows[CRM_CONTACT].append(
+        {
+            "name": "CONTACT-0001",
+            "first_name": "Nadia",
+            "last_name": "Person",
+            "email_ids": [{"email_id": "nadia@person.test", "is_primary": 1}],
+        }
+    )
+    contact = crm(site).get_contact("CONTACT-0001")
+    assert contact.name == "CONTACT-0001"
+    assert contact.first_name == "Nadia"
+    assert contact.last_name == "Person"
+    assert contact.primary_email == "nadia@person.test"
+
+
+def test_a_contact_that_does_not_exist_is_a_not_found_error():
+    site = site_with_doctypes()
+    with pytest.raises(NotFoundError):
+        crm(site).get_contact("CONTACT-404")
+
+
+# -- the CRM app settings are one half of the answer ----------------------
+def test_the_crm_settings_shape_gates_the_status_change_hook_path_only():
+    """The CRM app's own settings: the checkbox, the integration and the same-Site requirement.
+
+    This is the CRM-app half of the single-authority configuration. The checkbox does not gate the
+    Sales Order and Quotation paths - those semantics are transcribed from the pinned source in
+    tests/unit/test_customer_lifecycle.py, and the ERPNext-side gate they are actually subject to is
+    read by AgencyErpNext.native_crm_customer_creation_blocked.
+    """
+    from finance_platform.integrations.frappe_crm.client import CrmSettings
+
+    shape = CrmSettings(
+        enabled=True, create_customer_on_status_change=False, is_erpnext_in_different_site=False
+    )
+    assert shape.supports_platform_customer_creation() is True
+    assert CrmSettings(
+        enabled=True, create_customer_on_status_change=True, is_erpnext_in_different_site=False
+    ).supports_platform_customer_creation() is False
+    assert "create_customer_on_status_change" in CrmSettings(
+        enabled=True, create_customer_on_status_change=True, is_erpnext_in_different_site=False
+    ).refusal()
+    assert CrmSettings(
+        enabled=True, create_customer_on_status_change=False, is_erpnext_in_different_site=True
+    ).supports_platform_customer_creation() is False
+    assert CrmSettings(
+        enabled=False, create_customer_on_status_change=False, is_erpnext_in_different_site=False
+    ).supports_platform_customer_creation() is False

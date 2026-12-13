@@ -55,40 +55,136 @@ Upstream CRM 16.8.0 creates an ERPNext `Customer` from a Deal on more than one p
 | `get_local_customer` | not a creation path: the lookup the two above use | returns `Customer.crm_deal`, else `CRM Deal.erpnext_customer` |
 
 So disabling `create_customer_on_status_change` disables the first path and nothing else. The Sales
-Order and Quotation paths still create a Customer for any Deal that has none. The safe control is not a
-setting: it is that the Deal already names a Customer before any commercial document exists, which is
-what `get_local_customer` reads first.
+Order and Quotation paths still create a Customer for any Deal that has none, and "the platform got
+there first" is not a control: a Deal created outside the platform, or a Sales Order saved before
+provisioning ran, reaches the create with nothing in its way.
+
+**The supported control is ERPNext's own gate, and it is two-sided.** All three creation paths funnel
+into one function: `create_customer_from_deal` calls `erpnext.crm.frappe_crm_api.create_customer`, whose
+first statement is `validate_frappe_crm_sync()` (read at `erpnext@316a03a7b660b672b40f23c75c920128a924669e`).
+It throws `ValidationError` while ERPNext's own `CRM Settings.enable_frappe_crm_data_synchronization`
+is clear, and the check runs *before* the same-site shortcut, so it governs the Agency Site's
+single-Site CRM+ERPNext installation too. The CRM-app settings shape (`enabled=1`,
+`create_customer_on_status_change=0`, `is_erpnext_in_different_site=0`) turns off the status-change hook
+and makes the platform's links meaningful; ERPNext's gate closes the Sales Order and Quotation creates
+themselves. Neither half is sufficient alone, and the platform refuses to provision against a Site
+that does not hold both:
+
+* `provision.sh` writes the CRM-app settings shape and clears `enable_frappe_crm_data_synchronization`
+  explicitly, asserting both afterwards, when `AGENCY_APPLY_CRM_SETTINGS=1` is set.
+* `validate.sh` fails a Site whose effective settings, Sales Order hook registration, native gate or
+  required custom fields do not match this contract.
+* `CustomerLifecycle._require_settings` refuses at runtime unless the CRM-app settings are in the
+  supported shape **and** `AgencyErpNext.native_crm_customer_creation_blocked()` reports the
+  ERPNext-side gate closed. The gate is read through the agency transport's resource route
+  (`/api/resource/CRM Settings/CRM Settings`), and `CRM Settings` is read-only through that transport.
+
+What the gate costs, stated plainly: an **unmapped** Deal - one the platform never provisioned - cannot
+get a Customer natively. A Sales Order saved for such a Deal is refused by the Site with upstream's own
+message ("Frappe CRM data synchronization is not enabled on ERPNext"), and the Sales Order form's
+customer lookup fails the same way, until the operator picks an existing Customer or the platform
+provisions one. That is the fail-closed behaviour the issue requires, not a bug: the alternative is the
+pinned lookup below, which does not verify anything.
+
+What the gate does **not** close is the reuse lookup: `get_local_customer` still reads
+`Customer.crm_deal` and then `CRM Deal.erpnext_customer`, both of which the platform writes, so native
+processing of a platform-provisioned Deal resolves the platform's Customer and never reaches the
+blocked create. Reuse is what a linked Deal gets; prevention is what an unlinked Deal needs.
+
+**Why the gate must stay closed, from the same source.** The pinned `erpnext.crm.frappe_crm_api
+.create_customer` resolves an existing Customer by `customer_name` alone and reuses it without checking
+which Deal, Organization or Contact it belongs to, and simultaneous native creates have none of the
+platform's durable idempotency. A native create can therefore adopt the Customer of a different legal
+party that happens to share a display name. The transcription test
+`test_the_open_native_path_adopts_a_customer_by_display_name_alone` demonstrates exactly this against
+the pinned semantics.
 
 **The platform is the one creation authority.** `onboarding/customer_lifecycle.py` runs one sequence:
-read the Deal and its organization, create or adopt the Customer through
-`AgencyErpNext.ensure_customer` (durable idempotency key `agency:customer:<name>`), write
-`CRM Deal.erpnext_customer`, record `Customer.crm_deal` when the Site has the field and it is empty, and
-only then store the references in the customer registry. Every step reads before it writes, refuses a
-conflict rather than overwriting, and reads back after writing.
+read the Deal and decide its legal identity, create or adopt the Customer through
+`AgencyErpNext.ensure_customer` (durable idempotency keys `agency:customer:organization:<name>` and
+`agency:customer:contact:<name>`), claim the originating Deal on the Customer in one Site-side
+operation (below), complete a legacy Customer's missing identity reference, write
+`CRM Deal.erpnext_customer`, and only then store the references in the customer registry.
+Every step reads before it writes, refuses a conflict rather than overwriting, and reads back after
+writing. A create refused by the Site is only treated as a lost unique-identity race when the refusal
+is the Site's validation class (HTTP 417); authentication, authorization, not-found and malformed
+answers propagate untouched, and a winner is adopted only after its own record verifies the identity
+and Customer type. A create whose outcome is unknown is recorded `uncertain` and reconciled by the
+operation key or the legal identity before any further create is attempted; when neither can establish
+the outcome the operation stays blocked. An interrupted run is resumed by the same sequence against
+what the Site holds: the Customer is found by its identity, the origin claim returns the already
+established origin without writing, and the missing link is completed.
 
-**The Customer's identity is the Organization, not a name.** `Customer.platform_crm_organization`
-holds the CRM Organization's document name and is unique on the Site (see
-[erpnext.md](erpnext.md#the-customer-organization-identity-field)); creation is keyed on it, so two
-attempts cannot produce two Customers, and the loser of a unique conflict reads the winner back and
-adopts it. A display name is never an identity: two Organizations may share one.
+**The Customer's legal identity is a CRM record, not a name.** The Deal decides which record:
 
-**One Customer per CRM Organization, not per Deal.** An Organization is the legal counterparty; its
-Deals are opportunities. A second Deal for the same Organization reuses the same Customer and leaves
-`Customer.crm_deal` naming the Deal that created it. A Deal in a different Organization is never
-treated as the same customer: the Deal's own `organization` is read from the CRM and compared, and a
-mismatch is refused.
+* A Deal with an `organization` is a **Company** Customer identified by the CRM Organization's
+  document name, held in `Customer.platform_crm_organization` and unique on the Site (see
+  [erpnext.md](erpnext.md#the-customer-organization-identity-field)). Two Organizations may share a
+  display name; the unique index, not a name, is what makes a duplicate impossible.
+* A Deal without one is an **Individual** Customer identified by the framework `Contact` its single
+  `is_primary` row in the `CRM Contacts` child table names - the same row upstream's own
+  `get_primary_contact` reads - held in `Customer.platform_crm_contact`, also unique on the Site. A
+  person's name or email address is a display value, never an identity: a Deal with no primary
+  Contact, or two of them, names no legal party and is refused, and so is a primary row pointing at a
+  Contact that does not exist. The Individual Customer's display name is read from the Contact record,
+  not from the caller.
 
-**The competing hook is disabled, and the platform checks that it is.** Before anything is written, the
-lifecycle reads `ERPNext CRM Settings` through its own resource route
-(`/api/resource/ERPNext CRM Settings/ERPNext CRM Settings`, a read behind Frappe's permission check -
-no RPC is opened for it) and refuses unless `enabled` is set, `create_customer_on_status_change` is
-clear and `is_erpnext_in_different_site` is clear. The first setting is the competing status-change
-hook; the third decides whether the platform's links mean anything on this Site at all. A Site in any
-other shape cannot onboard a customer.
+**One Customer per legal identity, not per Deal.** An Organization's Deals are opportunities; a
+person's Deals are engagements. A second Deal for the same Organization or the same Contact reuses the
+same Customer and leaves `Customer.crm_deal` naming the Deal that created it. A Deal in a different
+Organization (or of another Contact) is never treated as the same customer: the recorded Deal is read
+from the CRM and compared, and a mismatch is refused.
 
-What is not claimed: this is the platform's sequence against the fake Site in `tests/frappe_fake.py`.
-The CRM's native paths have not been exercised on a real Agency Site, and no live Site has confirmed
-that `Customer.crm_deal` exists on it. That remains part of the disposable Bench/Site acceptance run.
+**The originating Deal is immutable, and its assignment is one atomic operation.** `Customer.crm_deal`
+names the Deal the Customer came from, and it is written once. A pre-read followed by a plain PUT cannot
+implement that: two provisioning requests for one legal identity would both read an empty field and
+each overwrite the other's origin. The assignment therefore goes through one narrowly scoped
+Site-side endpoint of the staging extension,
+`finance_platform_staging.customer_origin.claim_origin`, whose caller must be one of the Site's
+configured integration accounts (`finance_platform_staging_integration_users` in `site_config.json`)
+- a user that merely holds generic Customer write access is refused - and whose named Deal is verified,
+not trusted: it must exist as a CRM Deal and be readable through the caller's own CRM permission, so an
+origin never points at a Deal that does not exist. The endpoint then takes a row lock on the Customer,
+checks the integration user's write permission against the locked document, writes `crm_deal` only
+when the locked row holds no origin, verifies the persisted value and answers with it - this
+request's Deal, the Deal a concurrent request committed first, or the origin an earlier run already
+established. The losing request reads the winning Deal from the CRM, proves it belongs to the same
+legal party, keeps it as the Customer's origin and links its own Deal to the same Customer; a winning
+Deal of another legal party is refused before any identity write. The platform's transport reaches
+the endpoint as its third named RPC path, POST-only with exactly a customer and a Deal name, and a
+Site without the endpoint refuses the assignment outright rather than falling back to the unlocked
+PUT - deploy the staging extension and configure the integration account's allowlist entry before
+provisioning. A timeout is the one outcome whose answer was
+lost rather than decided: it is reconciled by reading the persisted field, and only a field the read
+proved still empty is claimed once more, which is safe because the operation itself cannot overwrite.
+
+**One Customer, one identity kind.** A Customer is a Company of exactly one CRM Organization or an
+Individual of exactly one CRM Contact, never both. Verification reads the Customer's own record and
+requires the identity field of the other kind to be empty, so a record carrying both - or the wrong
+one for its `customer_type` - is refused rather than adopted with its conflict still on it, and the
+conflicting field is never erased. A Customer that predates the identity fields is adopted only
+through its full proof: its type, its originating Deal's existence and actual legal identity, that
+Deal's reciprocal reference, and the opposite field being empty; only then is the missing identity
+reference completed.
+
+**Both directions of the CRM relationship are verified before anything is adopted.** `CRM Deal
+.erpnext_customer` and `Customer.crm_deal` are Data fields, so a non-empty string is not evidence of a
+link. Before a Customer is adopted, the lifecycle reads the Customer's own record (its
+`customer_type` and identity fields must match the Deal's legal identity), reads the Deal it records as
+its origin (it must exist in the CRM, name no Organization when the Customer is an Individual, and
+belong to the same legal party), and checks that Deal's
+`erpnext_customer` back-reference: missing is repaired only after the identity and the relationship
+are verified, and a reference naming a different Customer is a refusal that overwrites nothing. The
+Deal and the registry must name the same Customer, or nothing is written.
+
+What is not claimed: this is the platform's sequence against the fake Site in `tests/frappe_fake.py`,
+and the native-path semantics are pinned by transcribing `check_customer_for_deal` and
+`create_customer` from the named revisions - a transcription, not an execution of the installed hooks.
+The extension that provides the origin claim is now a locked, checksum-verified component the Agency
+provisioning installs and the read-only validator verifies (see `deploy/agency-site/README.md`), but
+the CRM's native paths and the claim's row lock have still not been exercised on a real Agency Site
+in this environment. That is what the self-hosted MariaDB race test and the disposable Bench/Site
+acceptance run exist to close.
 
 ## What was verified, and how
 
@@ -105,6 +201,12 @@ product page, and nothing was exercised against a running Site.
 | `CRM Contacts` is a child table (`istable: 1`); contact records are the framework's `Contact` DocType, which the app extends | `crm/fcrm/doctype/crm_contacts/crm_contacts.json`, `crm/api/contact.py` |
 | The app declares `frappe >=16.0.0,<17.0.0` and no hard ERPNext dependency | `pyproject.toml` (`[tool.bench.frappe-dependencies]`) |
 | The app integrates with ERPNext rather than merely tolerating it: `crm/integrations/erpnext/*`, doc events on `Quotation` and `Sales Order`, CRM-to-document prefill scripts, and `ERPNext CRM Settings.create_customer_in_erpnext` | `crm/hooks.py`, `crm/fcrm/doctype/erpnext_crm_settings/` |
+| `create_customer_on_sales_order` is registered on `Sales Order.before_validate`, resolves the Deal from the Quotation's `crm_deal` and calls `check_customer_for_deal`; it does not consult `create_customer_on_status_change` | `crm/hooks.py`, `crm/fcrm/doctype/erpnext_crm_settings/erpnext_crm_settings.py` at `crm@b625726a` |
+| `check_customer_for_deal` gates on `enabled` and `is_erpnext_in_different_site` only, resolves `get_local_customer` first, and creates through `erpnext.crm.frappe_crm_api.create_customer` on the same Site | same file, and `erpnext/crm/frappe_crm_api.py` at `erpnext@316a03a` |
+| `validate_frappe_crm_sync()` runs as the first statement of `create_customer`, before the `is_crm_installed()` shortcut, and throws while ERPNext's `CRM Settings.enable_frappe_crm_data_synchronization` is clear (its pinned default) | `erpnext/crm/frappe_crm_api.py`, `erpnext/crm/doctype/crm_settings/crm_settings.json` |
+| The pinned `create_customer` resolves an existing Customer by `customer_name` alone and reuses it without verifying the Deal it came from | `erpnext/crm/frappe_crm_api.py` |
+| The CRM app itself creates `CRM Deal.erpnext_customer`, `Customer.crm_deal` and `Quotation.crm_deal` as Data custom fields when `ERPNext CRM Settings.enabled` is saved, so they exist with the gate closed; ERPNext's v16 patch that deletes empty `crm_deal` fields runs before that and never deletes non-empty ones | `crm/fcrm/doctype/erpnext_crm_settings/erpnext_crm_settings.py`, `erpnext/patches/v16_0/remove_frappe_crm_custom_fields.py` |
+| `CRM Deal.contacts` is a child table of `CRM Contacts` rows (`contact` Link to the framework `Contact`, fetched display fields, `is_primary` Check); upstream's `get_primary_contact` picks the `is_primary` row | `crm/fcrm/doctype/crm_deal/crm_deal.json`, `crm/fcrm/doctype/crm_contacts/crm_contacts.json`, `crm/fcrm/doctype/erpnext_crm_settings/erpnext_crm_settings.py` |
 | Authentication is the framework's API key/secret pair (`Authorization: token <key>:<secret>`) | the framework's REST layer, used identically by the ERPNext adapter |
 
 The Agency Site Frappe pin (`314dec450f578db4f4cd1987b152563648b32010`) reports `16.65.0`.
@@ -197,6 +299,17 @@ guessed status would be a real record in the agency's CRM.
   the pre-read when it is the first row for that address.
 - **Deal identity needs a custom field.** Without `platform_opportunity_id` on the Site, Deal creation
   is refused. That is a deployment prerequisite, not a fallback.
+- **The native fallback fails closed, and that costs a workflow.** With ERPNext's
+  `enable_frappe_crm_data_synchronization` clear (required: it is the only supported control over the
+  Sales Order and Quotation create paths), a Sales Order for a Deal the platform never provisioned is
+  refused by the Site instead of silently getting a Customer. The operator picks an existing Customer
+  on the form or the platform provisions one first. There is no supported configuration that both
+  allows native creates and verifies their identity, so this is a documented operational limitation,
+  not a defect in the control.
+- **Individual identity needs an unambiguous primary Contact.** A Deal without an Organization is
+  onboarded only when its `CRM Contacts` child table holds exactly one `is_primary` row naming an
+  existing `Contact`. Zero or several primary rows, or a row pointing at no Contact record, names no
+  legal party and is refused; the platform never guesses from a person's name or email address.
 - **Statuses and owners are Site data.** The adapter validates that a status is present, not that the
   Site has that status. A wrong value is refused by the Site and surfaces as a permanent error.
 - **Contacts are framework records.** A CRM contact is a `Contact` linked from the deal's child table;
