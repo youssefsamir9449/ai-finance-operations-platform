@@ -1229,25 +1229,103 @@ def write_handoff(pair):
     deliver_handoff(descriptor, payload, state)
 
 
-if existing_key and not rotate_requested:
-    note = "already configured: the account holds an API key, and no rotation was performed"
-    if handoff_path:
-        if os.path.exists(handoff_path):
-            note += (
-                "; the handoff file is still present - store the credential in the platform's "
-                "secret store and remove the file"
+def read_existing_handoff():
+    """Read a previous delivery through one descriptor; it must match the persisted API key."""
+    if not handoff_path:
+        return None
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        descriptor = os.open(handoff_path, flags)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise RuntimeError(
+            f"the existing credential handoff file {handoff_path} cannot be opened safely"
+        ) from None
+    try:
+        information = os.fstat(descriptor)
+        if not stat.S_ISREG(information.st_mode):
+            raise RuntimeError(
+                f"the existing credential handoff file {handoff_path} is not a regular file"
             )
-        else:
-            note += (
-                "; the secret cannot be read back by provisioning, so the credential requires "
-                "rotation only if the handed-off copy was lost (AGENCY_ROTATE_INTEGRATION_CREDENTIALS=1)"
+        if stat.S_IMODE(information.st_mode) != 0o600 or information.st_uid != os.getuid():
+            raise RuntimeError(
+                f"the existing credential handoff file {handoff_path} must be owned by the "
+                "provisioning uid and have exact mode 0600"
             )
-    else:
-        note += (
-            "; the secret cannot be read back by provisioning, so it requires rotation only if "
-            "the handed-off copy was lost (AGENCY_ROTATE_INTEGRATION_CREDENTIALS=1)"
+        maximum_bytes = 16 * 1024
+        chunks = []
+        total = 0
+        while True:
+            chunk = os.read(descriptor, min(4096, maximum_bytes + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > maximum_bytes:
+                raise RuntimeError(
+                    f"the existing credential handoff file {handoff_path} exceeds "
+                    f"the {maximum_bytes}-byte limit"
+                )
+    except OSError:
+        raise RuntimeError(
+            f"the existing credential handoff file {handoff_path} could not be read safely"
+        ) from None
+    finally:
+        os.close(descriptor)
+
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate JSON field")
+            result[key] = value
+        return result
+
+    try:
+        pair = json.loads(b"".join(chunks).decode("utf-8"), object_pairs_hook=unique_object)
+    except (UnicodeDecodeError, ValueError, TypeError):
+        raise RuntimeError(
+            f"the existing credential handoff file {handoff_path} is not valid UTF-8 JSON"
+        ) from None
+    if (
+        not isinstance(pair, dict)
+        or set(pair) != {"api_key", "api_secret"}
+        or not isinstance(pair.get("api_key"), str)
+        or not isinstance(pair.get("api_secret"), str)
+        or not pair["api_key"].strip()
+        or not pair["api_secret"].strip()
+    ):
+        raise RuntimeError(
+            f"the existing credential handoff file {handoff_path} does not contain a complete pair"
         )
-    print(f"PASS integration credential for {user} is {note}")
+    return pair
+
+
+if existing_key and not rotate_requested:
+    previous_pair = read_existing_handoff()
+    if previous_pair is None:
+        print(
+            f"PENDING integration credential for {user}: the Site holds an API key, but no "
+            "validated handoff pair for that key is available. No rotation was performed. "
+            "Restore the matching restricted handoff file or explicitly request rotation."
+        )
+        raise SystemExit(3)
+    if previous_pair["api_key"] != str(existing_key):
+        raise RuntimeError(
+            f"the existing credential handoff file {handoff_path} contains a different API key "
+            "from the one currently persisted on the integration User; the handoff is stale"
+        )
+    print(
+        f"PASS integration credential handoff for {user} validated against the API key currently "
+        "persisted on the Site; no rotation was performed. Store the pair in the platform's "
+        "configured secret store and remove the handoff file."
+    )
 else:
     # A credential is only ever generated when it can be delivered: the handoff target is opened
     # and proven safe BEFORE the pinned generate_keys is called, so a target that would refuse
@@ -1393,8 +1471,14 @@ run_agency_activation_stages() {
       STAGE_SETUP_STATE=passed
       printf 'STAGE 2 ERPNext initial setup completed. STAGE 3 Agency Company verified.\n'
     else
-      STAGE_SETUP_STATE=refused
-      printf 'STAGE 2+3 ERPNext setup verification REFUSED: the Site did not verify against the explicit configuration. The later stages stay pending.\n' >&2
+      setup_status=$?
+      if [[ "$setup_status" -eq 3 ]]; then
+        STAGE_SETUP_STATE=passed_with_unverified_configuration
+        printf 'STAGE 2+3 ERPNext setup is only partially verified. No CRM, identity, credential or allowlist stage will run until every expected accounting configuration value is supplied and read back.\n' >&2
+      else
+        STAGE_SETUP_STATE=refused
+        printf 'STAGE 2+3 ERPNext setup verification REFUSED: the Site did not verify against the explicit configuration. The later stages stay pending.\n' >&2
+      fi
       report_agency_activation_state
       return 4
     fi
@@ -1444,8 +1528,14 @@ run_agency_activation_stages() {
       STAGE_CREDENTIALS_STATE=passed
       printf 'STAGE 7 integration API credentials generated or already configured, handed off through the restricted file.\n'
     else
-      STAGE_CREDENTIALS_STATE=refused
-      printf 'STAGE 7 the credential stage REFUSED. The allowlist stays pending.\n' >&2
+      credential_status=$?
+      if [[ "$credential_status" -eq 3 ]]; then
+        STAGE_CREDENTIALS_STATE=pending
+        printf 'STAGE 7 integration credential handoff is pending: the existing API key has no validated matching handoff pair. No rotation was performed; the allowlist stays pending.\n' >&2
+      else
+        STAGE_CREDENTIALS_STATE=refused
+        printf 'STAGE 7 the credential stage REFUSED. The allowlist stays pending.\n' >&2
+      fi
       report_agency_activation_state
       return 4
     fi
