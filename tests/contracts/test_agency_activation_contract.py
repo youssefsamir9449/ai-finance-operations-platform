@@ -497,6 +497,7 @@ def run_wizard(
     fiscal_years: list[dict[str, str]] | None = None,
     accounts: list[dict[str, str]] | None = None,
     system_settings: dict[str, str] | None = None,
+    languages: dict[str, dict[str, object]] | None = None,
     environ: dict[str, str] | None = None,
 ) -> tuple[FakeWizardFrappe, BaseException | None, str]:
     frappe_site = FakeWizardFrappe(
@@ -505,6 +506,7 @@ def run_wizard(
         fiscal_years=fiscal_years,
         accounts=accounts,
         system_settings=system_settings,
+        languages=languages,
     )
     output, error = run_program(
         WIZARD_PROGRAM, frappe_site.module(), dict(WIZARD_INPUTS) if environ is None else environ
@@ -821,7 +823,7 @@ def test_a_manually_set_up_site_still_needs_its_accounting_prerequisites() -> No
         environ=environ,
     )
     assert error is not None
-    assert "no root accounts" in str(error)
+    assert "persisted Account tree does not match" in str(error)
 
 
 def test_a_partial_expected_configuration_verifies_only_the_supplied_values() -> None:
@@ -1001,12 +1003,16 @@ class FakeAccountFrappe:
             return getattr(user, field, None)
 
         def get_all(doctype, fields=None, filters=None, limit=None, **kw):
-            site.ops.append(("get_all", doctype))
+            site.ops.append(("get_all", doctype, tuple(fields or ()), dict(filters or {})))
             assert doctype == "Custom DocPerm", f"unexpected get_all: {doctype}"
             rows = site._matching(filters or {}, site.custom_docperms)
             if limit is not None:
                 rows = rows[: int(limit)]
-            return [SimpleNamespace(**dict(row)) for row in rows]
+            # Database projection is strict: an omitted field cannot magically appear on a row.
+            return [
+                SimpleNamespace(**{field: row[field] for field in (fields or []) if field in row})
+                for row in rows
+            ]
 
         def has_permission(doctype, permission_type, user=None, doc=None, **kw):
             site.ops.append(("has_permission", doctype, permission_type, user))
@@ -1080,7 +1086,18 @@ class FakeAccountFrappe:
                 site.ops.append(("clear_cache", doctype))
             # A missing record is silently not created: the pinned behaviour.
 
+        def get_meta(doctype):
+            site.ops.append(("get_meta", doctype))
+            assert doctype == "Custom DocPerm"
+            fields = [
+                SimpleNamespace(fieldname=name, fieldtype="Check")
+                for name in site.PTYPE_DEFAULTS
+            ]
+            fields.append(SimpleNamespace(fieldname="if_owner", fieldtype="Check"))
+            return SimpleNamespace(fields=fields)
+
         module = types.ModuleType("frappe")
+        module.get_meta = get_meta
         module.db = types.SimpleNamespace(exists=exists, get_value=get_value, commit=lambda: site.ops.append(("commit",)))
         module.get_doc = get_doc
         module.get_all = get_all
@@ -1287,6 +1304,81 @@ def test_unrelated_roles_and_their_permissions_are_unchanged() -> None:
     assert unrelated == [dict(row) for row in site.standard_docperms if row.get("parent") == "Customer"]
     integration = [row for row in site.custom_docperms if row.get("role") == ROLE]
     assert integration and all(row["create"] == 0 and row["delete"] == 0 for row in integration)
+
+
+@pytest.mark.parametrize(
+    ("flag", "value"),
+    [
+        ("mask", 1),
+        ("select", 1),
+        ("report", 1),
+        ("import", 1),
+        ("share", 1),
+        ("print", 1),
+        ("email", 1),
+    ],
+)
+def test_every_pinned_custom_docperm_flag_is_checked(
+    flag: str, value: int
+) -> None:
+    site = FakeAccountFrappe(
+        custom_docperms=[permission_row("Customer", read=1, write=1, **{flag: value})]
+    )
+    _output, error = run_user_program(site)
+    assert error is not None
+    assert f"Customer.{flag}" in str(error)
+
+
+@pytest.mark.parametrize("identity", [{"permlevel": 1}, {"if_owner": 1}])
+def test_permission_records_at_other_levels_or_owner_scope_are_refused(identity) -> None:
+    row = permission_row("Customer", **identity, read=1, write=1)
+    site = FakeAccountFrappe(custom_docperms=[row])
+    _output, error = run_user_program(site)
+    assert error is not None
+    assert "unexpected permission record" in str(error)
+
+
+def test_permission_query_includes_all_levels_and_ownership_rows_and_all_metadata_flags() -> None:
+    site = FakeAccountFrappe()
+    _output, error = run_user_program(site)
+    assert error is None, error
+    query = next(op for op in site.ops if op[0] == "get_all" and op[1] == "Custom DocPerm")
+    assert query[3] == {"role": ROLE}
+    assert set(query[2]) == {
+        "parent",
+        "role",
+        "permlevel",
+        "if_owner",
+        *FakeAccountFrappe.PTYPE_DEFAULTS,
+    }
+
+
+def test_the_metadata_query_refuses_a_missing_returned_permission_flag() -> None:
+    site = FakeAccountFrappe()
+    original_get_all = site.module().get_all
+
+    # Simulate the database/query adapter omitting a requested column, rather than a fake that
+    # silently supplies fields it was never asked to return.
+    module = site.module()
+    def incomplete_projection(doctype, fields=None, filters=None, limit=None, **kwargs):
+        rows = original_get_all(doctype, fields, filters, limit, **kwargs)
+        if doctype == "Custom DocPerm":
+            for row in rows:
+                delattr(row, "mask")
+        return rows
+    module.get_all = incomplete_projection
+    output, error = run_program(
+        USER_PROGRAM,
+        module,
+        {
+            "AGENCY_INTEGRATION_USER": INTEGRATION_USER,
+            "AGENCY_INTEGRATION_USER_FIRST_NAME": FIRST_NAME,
+            "AGENCY_ADOPT_INTEGRATION_USER": "0",
+        },
+    )
+    assert error is not None
+    assert "complete persisted permission facts" in str(error)
+    assert "mask" in str(error)
 
 
 def test_a_persisted_grant_beyond_the_contract_is_refused() -> None:
