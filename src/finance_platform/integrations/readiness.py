@@ -26,6 +26,7 @@ from typing import Any, Awaitable, Callable, Mapping, Protocol, Sequence
 from finance_platform.integrations.base import CapabilityReason
 from finance_platform.config import (
     READINESS_UNVERIFIED,
+    ConfigurationError,
     Environment,
     IntegrationState,
     ReadinessReport,
