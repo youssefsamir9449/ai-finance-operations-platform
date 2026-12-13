@@ -425,14 +425,20 @@ if companies and len(companies) > 1:
         "chooses between them. Reconcile the Site by hand before rerunning."
     )
 
-def _verify_company(expect_setup_complete):
+def _verify_setup(expect_setup_complete):
+    # What could not be checked, because the operator supplied no expected value for it: the
+    # PASS answer names it instead of claiming a verification that was never made.
+    unverified = []
     if company not in companies:
         raise RuntimeError(
             f"the configured Agency Company {company!r} does not exist on this Site"
             + (f" (found {companies})" if companies else "")
         )
     row = frappe.db.get_value(
-        "Company", company, ("abbr", "default_currency", "country"), as_dict=True
+        "Company",
+        company,
+        ("abbr", "default_currency", "country", "chart_of_accounts"),
+        as_dict=True,
     ) or {}
     mismatched = []
     if abbr and str(row.get("abbr") or "") != abbr:
@@ -441,6 +447,8 @@ def _verify_company(expect_setup_complete):
         mismatched.append("default_currency")
     if country and str(row.get("country") or "") != country:
         mismatched.append("country")
+    if chart and str(row.get("chart_of_accounts") or "") != chart:
+        mismatched.append("chart_of_accounts")
     if mismatched:
         raise RuntimeError(
             f"the existing Agency Company {company!r} disagrees with the explicit "
@@ -448,36 +456,121 @@ def _verify_company(expect_setup_complete):
             "existing Company's accounting settings. Reconcile the Company or the "
             "configuration and rerun."
         )
+    if not chart:
+        unverified.append("chart of accounts")
+
+    # The fiscal year: the wizard's own company stage creates it with exactly the requested
+    # start and end dates (erpnext@316a03a install_company), so the verification insists on
+    # exactly those dates on an enabled record. A fiscal year that merely covers the requested
+    # start date proves nothing about the accounting period the Site actually runs, and a
+    # conflicting or ambiguous set of fiscal years is reconciled by the operator, not chosen
+    # between by activation.
+    fy_filters = {"is_disabled": 0}
     if fy_start:
-        fiscal_years = frappe.get_all(
-            "Fiscal Year",
-            filters={
-                "year_start_date": ("<=", fy_start),
-                "year_end_date": (">=", fy_start),
-                "is_disabled": 0,
-            },
-            fields=["name"],
-            limit=1,
+        fy_filters["year_start_date"] = fy_start
+    if fy_end:
+        fy_filters["year_end_date"] = fy_end
+    fiscal_years = frappe.get_all("Fiscal Year", filters=fy_filters, fields=["name"])
+    if len(fiscal_years) > 1:
+        raise RuntimeError(
+            f"more than one enabled Fiscal Year matches the configured period "
+            f"({fy_start or '...'} to {fy_end or '...'}): {sorted(str(r.get('name')) for r in fiscal_years)}. "
+            "An ambiguous accounting period is reconciled by hand, never chosen between."
         )
-        if not fiscal_years:
+    if not fiscal_years:
+        if fy_start or fy_end:
             raise RuntimeError(
-                f"no enabled fiscal year on this Site covers {fy_start}, so ERPNext's setup "
-                "cannot be complete for the configured Company"
+                f"no enabled Fiscal Year on this Site holds the exact configured period "
+                f"({fy_start or '...'} to {fy_end or '...'}), so the Site's accounting period is "
+                "not the configured one. A fiscal year that merely covers the start date is not "
+                "the configured accounting period."
+            )
+        raise RuntimeError(
+            "the Site has no enabled fiscal year, so ERPNext's setup cannot be complete"
+        )
+    if not (fy_start and fy_end):
+        unverified.append("fiscal year dates")
+
+    # The chart of accounts: the wizard stores the selected template on the Company itself
+    # (erpnext@316a03a install_company) and the Company's own controller generates the Account
+    # tree from that template (Company.on_update -> create_default_accounts -> create_charts), so
+    # the verification proves both halves against the Site's persisted state: the stored template
+    # on the Company (compared above when an expected template was supplied) and the generated
+    # root accounts carrying the root types the template produces. Reading never overwrites an
+    # existing chart: an existing chart is evidence, never something to repair.
+    roots = frappe.get_all(
+        "Account",
+        filters={"company": company, "parent_account": ("is", "not set"), "is_group": 1},
+        fields=["root_type"],
+    )
+    root_types = {str(row.get("root_type") or "") for row in roots}
+    # The standard chart's five roots, from erpnext@316a03a standard_chart_of_accounts.get();
+    # every other template carries at least the four universal ones.
+    required_roots = (
+        {"Asset", "Liability", "Equity", "Income", "Expense"}
+        if (chart or "Standard") == "Standard"
+        else {"Asset", "Liability", "Income", "Expense"}
+    )
+    missing_roots = sorted(required_roots - root_types)
+    if missing_roots:
+        raise RuntimeError(
+            f"the Company's chart of accounts was not generated from the configured template "
+            f"{(chart or 'Standard')!r}: its root accounts do not cover {', '.join(missing_roots)} "
+            f"(found {sorted(root_types) or 'no root accounts'}). The Site's Account structure "
+            "does not match the configured chart of accounts, and verification never overwrites "
+            "an existing chart to make this pass."
+        )
+
+    # The timezone and language the wizard was asked to carry are persisted by the wizard's own
+    # region stage into the System Settings (frappe@314dec4 update_system_settings), so the
+    # comparison is against those persisted values - frappe.is_setup_complete() says the wizard
+    # ran, never which values it left behind.
+    if timezone:
+        persisted_timezone = frappe.db.get_single_value("System Settings", "time_zone")
+        if str(persisted_timezone or "") != timezone:
+            raise RuntimeError(
+                f"the Site's persisted system time zone is {persisted_timezone!r}, not the "
+                f"configured {timezone!r}; activation never overwrites the Site's system "
+                "settings. Reconcile the Site or the configuration and rerun."
             )
     else:
-        fiscal_years = frappe.get_all(
-            "Fiscal Year", filters={"is_disabled": 0}, fields=["name"], limit=1
-        )
-        if not fiscal_years:
-            raise RuntimeError("the Site has no enabled fiscal year, so ERPNext's setup cannot be complete")
+        unverified.append("timezone")
+    if language:
+        persisted_language = frappe.db.get_single_value("System Settings", "language")
+        # The wizard stores the language CODE: get_language_code looks the requested name up in
+        # the Language doctype (frappe@314dec4), and the wizard falls back to "en" when the name
+        # maps to nothing.
+        expected_code = frappe.db.get_value("Language", {"language_name": language}) or "en"
+        if str(persisted_language or "") != str(expected_code):
+            raise RuntimeError(
+                f"the Site's persisted system language is {persisted_language!r}, not the "
+                f"configured {language!r} ({expected_code!r}); activation never overwrites the "
+                "Site's system settings. Reconcile the Site or the configuration and rerun."
+            )
+    else:
+        unverified.append("language")
+
     if expect_setup_complete and not frappe.is_setup_complete():
         raise RuntimeError("the Site reports its setup as incomplete after the wizard ran")
+    return unverified
 
 if setup_complete:
-    _verify_company(True)
-    print(
-        f"PASS ERPNext initial setup is complete and the Agency Company {company!r} is verified"
-    )
+    unverified = _verify_setup(True)
+    if unverified:
+        print(
+            f"PASS ERPNext initial setup is complete and the Agency Company {company!r} is "
+            "verified. Could NOT be independently verified because no expected value was "
+            f"supplied for: {', '.join(sorted(set(unverified)))}. Supply the matching "
+            "AGENCY_CHART_OF_ACCOUNTS, AGENCY_FY_START_DATE, AGENCY_FY_END_DATE, "
+            "AGENCY_TIMEZONE and AGENCY_LANGUAGE values to verify the complete wizard "
+            "configuration."
+        )
+    else:
+        print(
+            f"PASS ERPNext initial setup is complete and the Agency Company {company!r} is "
+            "verified with the complete wizard configuration: Company fields, fiscal year "
+            "period, chart of accounts structure, system time zone and system language."
+        )
 elif companies:
     raise RuntimeError(
         f"ERPNext's setup wizard is incomplete while the Company {companies[0]!r} already "
@@ -524,10 +617,17 @@ else:
             f"ERPNext's setup wizard did not report success: {result!r}"
         )
     companies = [str(row.get("name")) for row in frappe.get_all("Company", fields=["name"])]
-    _verify_company(True)
+    unverified = _verify_setup(True)
+    if unverified:
+        raise RuntimeError(
+            "the wizard reported success but left values the verification cannot re-read: "
+            f"{', '.join(sorted(set(unverified)))}. The activation is not reported as verified."
+        )
     print(
         f"PASS ERPNext's setup wizard completed through the framework's own completion API and "
-        f"the Agency Company {company!r} is verified"
+        f"the Agency Company {company!r} is verified with the complete wizard configuration: "
+        "Company fields, fiscal year period, chart of accounts structure, system time zone and "
+        "system language."
     )
 PY
 }

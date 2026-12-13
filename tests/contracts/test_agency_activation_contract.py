@@ -108,16 +108,43 @@ def run_program(program: str, fake_frappe: types.ModuleType, environ: dict[str, 
 
 
 class FakeWizardFrappe:
+    """A scripted Frappe for the setup stage, carrying what the pinned wizard persists.
+
+    The wizard's own stage functions are what create the persisted state the verification then
+    re-reads: erpnext@316a03a install_company creates the Fiscal Year with the exact requested
+    dates and the Company carrying the selected chart_of_accounts template, and
+    frappe@314dec4 update_system_settings persists the time zone and the language code into the
+    System Settings. The fake models those writes when the scripted wizard completes, and answers
+    the verification's re-reads from its persisted rows.
+    """
+
     def __init__(
         self,
         *,
         setup_complete: bool,
         companies: dict[str, dict[str, str]],
-        fiscal_years: list[dict[str, str]],
+        fiscal_years: list[dict[str, str]] | None = None,
+        accounts: list[dict[str, str]] | None = None,
+        system_settings: dict[str, str] | None = None,
+        languages: dict[str, str] | None = None,
     ) -> None:
         self.setup_complete = setup_complete
         self.companies = companies
-        self.fiscal_years = fiscal_years
+        self.fiscal_years = fiscal_years if fiscal_years is not None else [
+            {
+                "name": "FY 2026",
+                "year_start_date": "2026-01-01",
+                "year_end_date": "2026-12-31",
+                "is_disabled": 0,
+            }
+        ]
+        self.accounts = accounts if accounts is not None else standard_root_accounts()
+        self.system_settings = {"time_zone": "Africa/Cairo", "language": "en"}
+        if system_settings:
+            self.system_settings.update(system_settings)
+        self.languages = {"English": "en"}
+        if languages:
+            self.languages.update(languages)
         self.ops: list[tuple[object, ...]] = []
         self.wizard_args: dict[str, object] | None = None
 
@@ -128,23 +155,53 @@ class FakeWizardFrappe:
             site.ops.append(("is_setup_complete",))
             return site.setup_complete
 
+        def _matches(row, filters):
+            for key, expected in (filters or {}).items():
+                actual = row.get(key)
+                if isinstance(expected, tuple):
+                    operator, operand = expected
+                    if operator == "is" and operand == "not set":
+                        if actual not in (None, ""):
+                            return False
+                    else:  # pragma: no cover - the scripted filters stay explicit
+                        return False
+                elif actual != expected:
+                    return False
+            return True
+
         def get_all(doctype, fields=None, filters=None, limit=None, **kw):
             site.ops.append(("get_all", doctype))
             if doctype == "Company":
-                return [{"name": name} for name in site.companies]
-            if doctype == "Fiscal Year":
-                return [{"name": "FY"}] if site.fiscal_years else []
-            raise AssertionError(f"unexpected get_all: {doctype}")
+                rows = [{"name": name} for name in site.companies]
+            elif doctype == "Fiscal Year":
+                rows = [{"name": row["name"]} for row in site.fiscal_years if _matches(row, filters)]
+            elif doctype == "Account":
+                rows = [{"root_type": row["root_type"]} for row in site.accounts if _matches(row, filters)]
+            else:
+                raise AssertionError(f"unexpected get_all: {doctype}")
+            return rows[: int(limit)] if limit is not None else rows
 
-        def get_value(doctype, name, field, as_dict=False):
-            site.ops.append(("get_value", doctype, name))
+        def get_value(doctype, name, field=None, as_dict=False):
+            site.ops.append(("get_value", doctype, name, field))
             if doctype == "Company":
                 if name not in site.companies:
                     return None
                 if as_dict:
                     return dict(site.companies[name])
                 return None
+            if doctype == "Language":
+                # get_language_code: the Language doctype's name (its primary key) is the code
+                # the System Settings store, so a lookup by language_name returns that code
+                # (frappe@314dec4 setup_wizard.get_language_code).
+                if isinstance(name, dict) and set(name) == {"language_name"}:
+                    return site.languages.get(str(name["language_name"]))
+                return None
             raise AssertionError(f"unexpected get_value: {doctype}, {name}")
+
+        def get_single_value(doctype, field):
+            site.ops.append(("get_single_value", doctype, field))
+            assert doctype == "System Settings", f"unexpected get_single_value: {doctype}"
+            return site.system_settings.get(field)
 
         def get_attr(path):
             site.ops.append(("get_attr", path))
@@ -156,15 +213,35 @@ class FakeWizardFrappe:
                     # The real wizard marks the installed apps' setup complete: the fake models
                     # that too, so the post-verification sees the state the wizard left.
                     site.setup_complete = True
-                    # The real wizard's company stage creates the Company: the fake models that
-                    # so the post-verification can fail on later facts (the fiscal year).
+                    # erpnext@316a03a install_company: the Fiscal Year with the exact dates and
+                    # the Company carrying the selected chart_of_accounts template.
+                    site.fiscal_years = [
+                        {
+                            "name": f"FY {args.get('fy_start_date', '')[:4]}",
+                            "year_start_date": str(args.get("fy_start_date")),
+                            "year_end_date": str(args.get("fy_end_date")),
+                            "is_disabled": 0,
+                        }
+                    ]
                     site.companies = {
                         str(args.get("company_name")): company_row(
                             abbr=str(args.get("company_abbr")),
                             default_currency=str(args.get("currency")),
                             country=str(args.get("country")),
+                            chart_of_accounts=str(args.get("chart_of_accounts")),
                         )
                     }
+                    # The Company's own controller generates the Account tree from the selected
+                    # template (erpnext@316a03a Company.on_update -> create_default_accounts).
+                    site.accounts = chart_accounts_for(str(args.get("chart_of_accounts")))
+                    # frappe@314dec4 update_system_settings: the time zone is stored as given,
+                    # the language is stored as its code.
+                    site.system_settings.update(
+                        {
+                            "time_zone": str(args.get("timezone")),
+                            "language": site.languages.get(str(args.get("language")), "en"),
+                        }
+                    )
                     return {"status": "ok"}
 
                 return complete_wizard
@@ -174,8 +251,33 @@ class FakeWizardFrappe:
         module.is_setup_complete = is_setup_complete
         module.get_all = get_all
         module.get_attr = get_attr
-        module.db = types.SimpleNamespace(commit=lambda: site.ops.append(("commit",)), get_value=get_value)
+        module.db = types.SimpleNamespace(
+            commit=lambda: site.ops.append(("commit",)),
+            get_value=get_value,
+            get_single_value=get_single_value,
+        )
         return module
+
+
+def standard_root_accounts(company: str = COMPANY) -> list[dict[str, str]]:
+    """The root Account rows erpnext's standard chart generates for a Company."""
+    return [
+        {"company": company, "parent_account": "", "is_group": 1, "root_type": root}
+        for root in ("Asset", "Liability", "Equity", "Income", "Expense")
+    ]
+
+
+def chart_accounts_for(chart: str, company: str = COMPANY) -> list[dict[str, str]]:
+    """The root Account rows the pinned chart template produces for a Company."""
+    roots = (
+        ("Asset", "Liability", "Equity", "Income", "Expense")
+        if chart == "Standard"
+        else ("Asset", "Liability", "Income", "Expense")
+    )
+    return [
+        {"company": company, "parent_account": "", "is_group": 1, "root_type": root}
+        for root in roots
+    ]
 
 
 def run_wizard(
@@ -183,28 +285,38 @@ def run_wizard(
     setup_complete: bool,
     companies: dict[str, dict[str, str]],
     fiscal_years: list[dict[str, str]] | None = None,
+    accounts: list[dict[str, str]] | None = None,
+    system_settings: dict[str, str] | None = None,
     environ: dict[str, str] | None = None,
-) -> tuple[list[tuple[object, ...]], BaseException | None, str]:
+) -> tuple[FakeWizardFrappe, BaseException | None, str]:
     frappe_site = FakeWizardFrappe(
         setup_complete=setup_complete,
         companies=companies,
-        fiscal_years=[{"year": "FY 2026"}] if fiscal_years is None else fiscal_years,
+        fiscal_years=fiscal_years,
+        accounts=accounts,
+        system_settings=system_settings,
     )
     output, error = run_program(
         WIZARD_PROGRAM, frappe_site.module(), dict(WIZARD_INPUTS) if environ is None else environ
     )
-    return frappe_site.ops, error, output
+    return frappe_site, error, output
 
 
 def company_row(**overrides: str) -> dict[str, str]:
-    row = {"abbr": "ASL", "default_currency": "EGP", "country": "Egypt"}
+    row = {
+        "abbr": "ASL",
+        "default_currency": "EGP",
+        "country": "Egypt",
+        "chart_of_accounts": "Standard",
+    }
     row.update(overrides)
     return row
 
 
 def test_the_wizard_completion_carries_exactly_the_operator_input() -> None:
-    ops, error, _output = run_wizard(setup_complete=False, companies={})
+    site, error, _output = run_wizard(setup_complete=False, companies={})
     assert error is None, error
+    ops = site.ops
     call = next(op for op in ops if op[0] == "setup_complete")
     assert call[1] == {
         "language": "English",
@@ -226,38 +338,39 @@ def test_a_missing_explicit_company_configuration_is_refused_before_the_wizard()
     environ = dict(WIZARD_INPUTS)
     environ.pop("AGENCY_COMPANY_ABBR")
     environ.pop("AGENCY_FY_END_DATE")
-    ops, error, _output = run_wizard(
+    site, error, _output = run_wizard(
         setup_complete=False, companies={}, environ=environ
     )
     assert error is not None
     assert "AGENCY_COMPANY_ABBR" in str(error) and "AGENCY_FY_END_DATE" in str(error)
     assert "No default is invented" in str(error)
-    assert all(op[0] != "setup_complete" for op in ops)
+    assert all(op[0] != "setup_complete" for op in site.ops)
 
 
 def test_an_invalid_fiscal_date_is_refused_before_the_wizard() -> None:
     environ = dict(WIZARD_INPUTS)
     environ["AGENCY_FY_START_DATE"] = "01-01-2026"
-    ops, error, _output = run_wizard(setup_complete=False, companies={}, environ=environ)
+    site, error, _output = run_wizard(setup_complete=False, companies={}, environ=environ)
     assert error is not None
     assert "YYYY-MM-DD" in str(error)
-    assert all(op[0] != "setup_complete" for op in ops)
+    assert all(op[0] != "setup_complete" for op in site.ops)
 
 
 def test_a_completed_site_with_the_correct_company_is_accepted_idempotently() -> None:
     for _ in range(2):
-        ops, error, output = run_wizard(
+        site, error, output = run_wizard(
             setup_complete=True, companies={COMPANY: company_row()}
         )
         assert error is None, error
         assert "PASS ERPNext initial setup is complete" in output
+        assert "complete wizard configuration" in output
         # Verification only: the wizard was never invoked.
-        assert all(op[0] != "setup_complete" for op in ops)
-        assert all(op[0] != "commit" for op in ops)
+        assert all(op[0] != "setup_complete" for op in site.ops)
+        assert all(op[0] != "commit" for op in site.ops)
 
 
 def test_a_completed_site_with_conflicting_company_settings_fails_without_overwrite() -> None:
-    ops, error, _output = run_wizard(
+    site, error, _output = run_wizard(
         setup_complete=True,
         companies={COMPANY: company_row(default_currency="USD")},
     )
@@ -265,42 +378,62 @@ def test_a_completed_site_with_conflicting_company_settings_fails_without_overwr
     assert "default_currency" in str(error)
     assert "never overwrites" in str(error)
     # Nothing was written at all: no wizard, no commit.
-    assert all(op[0] != "setup_complete" for op in ops)
-    assert all(op[0] != "commit" for op in ops)
+    assert all(op[0] != "setup_complete" for op in site.ops)
+    assert all(op[0] != "commit" for op in site.ops)
 
 
 def test_an_incomplete_setup_with_an_existing_company_never_receives_a_second_one() -> None:
-    ops, error, _output = run_wizard(
+    site, error, _output = run_wizard(
         setup_complete=False, companies={"Some Existing Company": company_row()}
     )
     assert error is not None
     assert "could create a second one" in str(error)
-    assert all(op[0] != "setup_complete" for op in ops)
+    assert all(op[0] != "setup_complete" for op in site.ops)
 
 
 def test_a_site_with_two_companies_is_refused_before_anything_runs() -> None:
-    ops, error, _output = run_wizard(
+    site, error, _output = run_wizard(
         setup_complete=True,
         companies={COMPANY: company_row(), "Another": company_row()},
     )
     assert error is not None
     assert "more than one Company" in str(error)
-    assert all(op[0] != "setup_complete" for op in ops)
+    assert all(op[0] != "setup_complete" for op in site.ops)
 
 
 def test_a_failed_post_setup_verification_blocks_activation() -> None:
-    # The wizard runs, creates the Company, but the Site answers no fiscal year afterwards:
-    # the post-verification refuses instead of reporting activation success.
-    environ = dict(WIZARD_INPUTS)
+    # The wizard runs and reports success, but the Site is left without the fiscal year the
+    # wizard claimed to create: the post-verification refuses instead of reporting activation
+    # success, so a later CRM activation stage is never reached on a setup this incomplete.
     frappe_site = FakeWizardFrappe(setup_complete=False, companies={}, fiscal_years=[])
-    output, error = run_program(WIZARD_PROGRAM, frappe_site.module(), environ)
+    module = frappe_site.module()
+
+    def company_only_wizard(args):
+        # A wizard that completes the Company and the chart but leaves no fiscal year behind.
+        frappe_site.setup_complete = True
+        frappe_site.companies = {
+            str(args.get("company_name")): company_row(
+                abbr=str(args.get("company_abbr")),
+                default_currency=str(args.get("currency")),
+                country=str(args.get("country")),
+                chart_of_accounts=str(args.get("chart_of_accounts")),
+            )
+        }
+        frappe_site.accounts = chart_accounts_for(str(args.get("chart_of_accounts")))
+        frappe_site.system_settings.update(
+            {"time_zone": str(args.get("timezone")), "language": "en"}
+        )
+        return {"status": "ok"}
+
+    module.get_attr = lambda path: company_only_wizard  # noqa: E731 - scripted state
+    output, error = run_program(WIZARD_PROGRAM, module, dict(WIZARD_INPUTS))
     assert error is not None
     assert "fiscal year" in str(error)
     assert "PASS" not in output
 
 
 def test_the_wizard_result_that_is_not_ok_is_refused() -> None:
-    frappe_site = FakeWizardFrappe(setup_complete=False, companies={}, fiscal_years=[{"year": "FY"}])
+    frappe_site = FakeWizardFrappe(setup_complete=False, companies={}, fiscal_years=[])
 
     module = frappe_site.module()
 
@@ -311,6 +444,192 @@ def test_the_wizard_result_that_is_not_ok_is_refused() -> None:
     output, error = run_program(WIZARD_PROGRAM, module, dict(WIZARD_INPUTS))
     assert error is not None
     assert "did not report success" in str(error)
+
+# -- the persisted wizard configuration is verified, value by value -------------------
+
+
+def test_an_incorrect_fiscal_year_end_date_is_refused() -> None:
+    # A fiscal year that merely covers the requested start date is not the configured
+    # accounting period: the exact end date is part of the configuration the Site must hold.
+    site, error, _output = run_wizard(
+        setup_complete=True,
+        companies={COMPANY: company_row()},
+        fiscal_years=[
+            {
+                "name": "FY 2026",
+                "year_start_date": "2026-01-01",
+                "year_end_date": "2026-06-30",
+                "is_disabled": 0,
+            }
+        ],
+    )
+    assert error is not None
+    assert "exact configured period" in str(error)
+    assert all(op[0] != "setup_complete" for op in site.ops)
+
+
+def test_a_disabled_fiscal_year_with_the_exact_dates_is_refused() -> None:
+    site, error, _output = run_wizard(
+        setup_complete=True,
+        companies={COMPANY: company_row()},
+        fiscal_years=[
+            {
+                "name": "FY 2026",
+                "year_start_date": "2026-01-01",
+                "year_end_date": "2026-12-31",
+                "is_disabled": 1,
+            }
+        ],
+    )
+    assert error is not None
+    assert "no enabled Fiscal Year" in str(error)
+
+
+def test_an_ambiguous_set_of_matching_fiscal_years_is_refused() -> None:
+    site, error, _output = run_wizard(
+        setup_complete=True,
+        companies={COMPANY: company_row()},
+        fiscal_years=[
+            {
+                "name": "FY 2026",
+                "year_start_date": "2026-01-01",
+                "year_end_date": "2026-12-31",
+                "is_disabled": 0,
+            },
+            {
+                "name": "FY 2026 (duplicate)",
+                "year_start_date": "2026-01-01",
+                "year_end_date": "2026-12-31",
+                "is_disabled": 0,
+            },
+        ],
+    )
+    assert error is not None
+    assert "reconciled by hand" in str(error)
+
+
+def test_an_incorrect_chart_of_accounts_structure_is_refused() -> None:
+    # The Company carries the right template name, but the Account tree the Site actually
+    # generated is not the one that template produces: the name alone proves nothing.
+    broken_roots = [
+        {"company": COMPANY, "parent_account": "", "is_group": 1, "root_type": "Asset"},
+        {"company": COMPANY, "parent_account": "", "is_group": 1, "root_type": "Liability"},
+        {"company": COMPANY, "parent_account": "", "is_group": 1, "root_type": "Income"},
+    ]
+    site, error, _output = run_wizard(
+        setup_complete=True,
+        companies={COMPANY: company_row()},
+        accounts=broken_roots,
+    )
+    assert error is not None
+    assert "chart of accounts was not generated from the configured template" in str(error)
+    assert "Equity" in str(error) and "Expense" in str(error)
+    assert all(op[0] != "setup_complete" for op in site.ops)
+
+
+def test_a_company_with_a_different_chart_template_is_a_conflict() -> None:
+    site, error, _output = run_wizard(
+        setup_complete=True,
+        companies={COMPANY: company_row(chart_of_accounts="Standard with Numbers")},
+    )
+    assert error is not None
+    assert "chart_of_accounts" in str(error)
+    assert "never overwrites" in str(error)
+
+
+def test_an_incorrect_timezone_is_refused() -> None:
+    site, error, _output = run_wizard(
+        setup_complete=True,
+        companies={COMPANY: company_row()},
+        system_settings={"time_zone": "Europe/Berlin", "language": "en"},
+    )
+    assert error is not None
+    assert "persisted system time zone" in str(error)
+    assert "Africa/Cairo" in str(error)
+
+
+def test_an_incorrect_language_is_refused() -> None:
+    site, error, _output = run_wizard(
+        setup_complete=True,
+        companies={COMPANY: company_row()},
+        system_settings={"time_zone": "Africa/Cairo", "language": "de"},
+    )
+    assert error is not None
+    assert "persisted system language" in str(error)
+    assert "English" in str(error)
+
+
+def test_the_complete_wizard_configuration_passses_with_every_value_verified() -> None:
+    site, error, output = run_wizard(
+        setup_complete=True,
+        companies={COMPANY: company_row()},
+    )
+    assert error is None, error
+    assert "complete wizard configuration" in output
+    assert "Could NOT be independently verified" not in output
+    # Verification only: the wizard itself was never invoked.
+    assert all(op[0] != "setup_complete" for op in site.ops)
+    assert all(op[0] != "commit" for op in site.ops)
+
+
+def test_a_manually_set_up_site_is_verified_only_for_what_can_be_established() -> None:
+    # An existing Site set up by hand, with no expected values supplied beyond the Company
+    # name: the persisted prerequisites are verified, and the PASS answer says exactly which
+    # configured values could NOT be independently established rather than claiming a complete
+    # verification that was never made.
+    environ = {"AGENCY_ERPNext_COMPANY": COMPANY}
+    site, error, output = run_wizard(
+        setup_complete=True,
+        companies={COMPANY: company_row()},
+        environ=environ,
+    )
+    assert error is None, error
+    assert "PASS ERPNext initial setup is complete" in output
+    assert "Could NOT be independently verified" in output
+    for name in ("chart of accounts", "fiscal year dates", "timezone", "language"):
+        assert name in output
+
+
+def test_a_manually_set_up_site_still_needs_its_accounting_prerequisites() -> None:
+    # Without expected values the persisted prerequisites are still requirements: no enabled
+    # fiscal year, or a Company with no generated chart, is a refusal - not an unverified pass.
+    environ = {"AGENCY_ERPNext_COMPANY": COMPANY}
+    _site, error, _output = run_wizard(
+        setup_complete=True,
+        companies={COMPANY: company_row()},
+        fiscal_years=[],
+        environ=environ,
+    )
+    assert error is not None
+    assert "no enabled fiscal year" in str(error)
+
+    _site, error, _output = run_wizard(
+        setup_complete=True,
+        companies={COMPANY: company_row()},
+        accounts=[],
+        environ=environ,
+    )
+    assert error is not None
+    assert "no root accounts" in str(error)
+
+
+def test_a_partial_expected_configuration_verifies_only_the_supplied_values() -> None:
+    # Supplying the fiscal year but not the timezone: the supplied values are verified, and
+    # the unsupplied ones are named as not independently verified.
+    environ = dict(WIZARD_INPUTS)
+    environ.pop("AGENCY_TIMEZONE")
+    environ.pop("AGENCY_LANGUAGE")
+    environ.pop("AGENCY_CHART_OF_ACCOUNTS")
+    site, error, output = run_wizard(
+        setup_complete=True,
+        companies={COMPANY: company_row()},
+        environ=environ,
+    )
+    assert error is None, error
+    assert "Could NOT be independently verified" in output
+    assert "timezone" in output and "language" in output and "chart of accounts" in output
+    assert "fiscal year dates" not in output
+
 
 
 # -- the scripted Frappe for the integration-account program ------------------------
