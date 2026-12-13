@@ -36,9 +36,9 @@
     },
     {
       "name": "finance_platform_staging",
-      "version": "0.4.0",
+      "version": "0.5.0",
       "source": "in-repository app package at deploy/site-extension; staged, checksum-verified and installed by deploy/agency-site/provision.sh",
-      "sha256": "25bed9d64284727a9c7deab83b334dd036ed39cc7235e4c894613eddccf813db",
+      "sha256": "5d6c340249c321487d0183e4de1c025cc9fe4528db9e41a33b36a7388dd5e4f5",
       "sha256_meaning": "sha256 over the sorted (posix relative path, sha256 of file bytes) pairs of every content file under deploy/site-extension, excluding .git, __pycache__ and bytecode caches; deploy/agency-site/extension_digest.py is the one implementation",
       "frappe_dependency": ">=15.0.0,<17.0.0",
       "python_requirement": ">=3.10",
