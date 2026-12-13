@@ -57,7 +57,7 @@ allowlist; unknown targets and protected identities (`Administrator`, `Guest`, a
 refused.
 
 Every administrative read and mutation method requires an authenticated Desk user through the
-framework's own `frappe.permissions.is_system_user()` - present in both the Frappe 15 and Frappe 16
+framework's own `frappe.permissions.is_system_user()` - present in both the Frappe 15 and the Frappe 16
 sources this app declares - and then requires the Site-side deployment authority, so the configured
 principal is an enabled Desk/System User by construction. It does not need the generic `System Manager` role because the extension's narrowly scoped write
 path is guarded by the independent deployment-principal and integration-target lists. The
@@ -97,7 +97,7 @@ Callers must use these fully qualified method names and arguments:
 | `finance_platform_staging.api.apply_permissions` | `users` | Converges roles and Company User Permission rows. |
 | `finance_platform_staging.company_update.conditional_update` | `doctype`, `name`, `values`, `company` | POST-only, lock-first update of one allowlisted Company-scoped document; checks permission against the locked document and verifies Company with a locking current read. |
 | `finance_platform_staging.agency_reads.complete_read` | `doctype`, `filters`, `fields`, `company` | POST-only; exactly one permission-aware `frappe.get_list()` call with `start=0` and `page_length=501`; returns 0–500 visible rows or refuses overflow. |
-| `finance_platform_staging.customer_origin.claim_origin` | `customer`, `deal` | POST-only, lock-first conditional assignment of one field (`Customer.crm_deal`); checks write permission against the locked document, writes only when the locked row holds no origin, verifies the persisted value with a locking current read and answers with it. Changes nothing else, ever. |
+| `finance_platform_staging.customer_origin.claim_origin` | `customer`, `deal` | POST-only, lock-first conditional assignment of one field (`Customer.crm_deal`); callable only by a Site-side integration-account allowlist member; verifies the named Deal exists and is readable by the caller's own CRM permission; checks write permission against the locked document, writes only when the locked row holds no origin, verifies the persisted value with a locking current read and answers with it. Changes nothing else, ever. |
 | `finance_platform_staging.api.restore_state` | `state`, `expected_current` | POST-only compare-and-swap restore; returns `{restored}` or HTTP 409 without mutation. |
 
 The `users` value is a JSON list of structured objects with `user`, `roles` and `companies`. Every
@@ -147,16 +147,24 @@ back on an uncaught failure.
 The origin-claim endpoint exists because a pre-read followed by a plain REST PUT is not atomic: two
 provisioning requests for one legal identity would both read an empty `Customer.crm_deal` and each
 overwrite the other's originating Deal. `finance_platform_staging.customer_origin.claim_origin`
-applies the same locking discipline as the conditional update to that one field: it takes a row lock
-on the named Customer with `frappe.get_doc("Customer", customer, for_update=True)`, requires the
-`crm_deal` field to exist in the DocType's metadata, checks write permission against the locked
+applies the same locking discipline as the conditional update to that one field, with the extension's
+own site-side authority model in front of it: the caller must be one of the Site's configured
+integration accounts (`finance_platform_staging_integration_users`, the same allowlist the
+administrative methods use), so a user that merely happens to hold generic Customer write access
+cannot use the endpoint as a general-purpose Customer mutation mechanism; the framework's document
+permissions are still checked afterwards, against the locked document. The named Deal is verified,
+not trusted: it must exist as a CRM Deal (`frappe.db.exists`, a boolean the database answers) and the
+caller must hold the framework's own read permission for that Deal, so an origin never points at a
+nonexistent Deal and the verification never bypasses the CRM permission boundary. The endpoint then
+takes a row lock on the named Customer with `frappe.get_doc("Customer", customer, for_update=True)`,
+requires the `crm_deal` field to exist in the DocType's metadata, checks write permission against the locked
 document, and then writes the requested Deal **only when the locked row holds no origin**. An
 existing origin is returned and never replaced, whoever asks and whatever two concurrent requests
 send. The answer reports the persisted value and whether this request's Deal was the one written, so
 the platform's client adopts the winner of a concurrent race instead of failing or overwriting. A
 Customer that does not exist is a `DoesNotExistError` document refusal, distinct from the unknown-
-method 404 of a Site without the extension; the platform's client refuses the assignment outright in
-that case rather than falling back to a read-then-PUT.
+method 404 of a Site without the extension; a nonexistent Deal is refused the same way. In both
+cases the platform's client refuses the assignment outright rather than falling back to a read-then-PUT.
 
 These are code-level requirements and fail-closed checks, not a claim that a real Site has passed them.
 The complete-read, conditional-update and origin-claim methods must be exercised on a real

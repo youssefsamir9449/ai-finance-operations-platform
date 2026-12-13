@@ -14,10 +14,25 @@ it is empty, and the answer reports the persisted value - this request's Deal wh
 established it, or the Deal a concurrent request committed first. An existing origin is never
 replaced, whatever two requests send.
 
-What this file is not: it is not tested, and it has never run on a Site. No Frappe Site exists in
-the platform repository's environment, so the platform's client treats the endpoint as absent until
-a Site reports it installed and refuses the origin assignment rather than falling back to the
-non-atomic read-then-PUT. The Site-side evidence has to be produced on a real Agency Site.
+Authorization is the extension's own site-side boundary, not the generic Customer-write permission
+alone: the caller must be one of the Site's configured integration accounts
+(`finance_platform_staging_integration_users` in `site_config.json`, the same allowlist the
+administrative methods use), and the Customer write permission is still checked through the
+framework against the locked document. An account that merely happens to hold generic Customer
+write access is refused; the platform's integration account is the only caller this endpoint
+serves.
+
+The Deal is verified, not merely trusted: it must exist as a CRM Deal, and the caller must hold the
+framework's own read permission for that Deal, so the endpoint never writes an origin pointing at a
+nonexistent Deal and never reads a Deal the integration account is not permitted to see. The
+existence check answers a boolean through the database, it does not expose the document, and it does
+not replace the platform's own verification that the Deal belongs to the Customer's legal party -
+that verification is the caller's, on the answers this endpoint returns.
+
+What this file is not: it has never run on a Site in this repository's environment. The platform's
+client treats the endpoint as absent until a Site reports it installed and refuses the origin
+assignment rather than falling back to the non-atomic read-then-PUT. The Site-side evidence has to
+be produced on a real Agency Site.
 
 Storage: `frappe.get_doc(..., for_update=True)` takes a row lock on a transactional engine, and the
 lock lasts for the request's transaction. The storage verification is the one shared implementation
@@ -33,15 +48,68 @@ import frappe
 #: lock any of those cannot hold is a lock in name only.
 from finance_platform_staging.company_update import _require_transactional_storage
 
+#: The Site-side integration-account allowlist, imported rather than duplicated: the extension has
+#: one integration authority model, and this endpoint sits inside it exactly like the administrative
+#: methods do. The allowlist lives in the Site's `site_config.json`, never in the request.
+from finance_platform_staging.api import _integration_allowlist
+
 #: The single field this endpoint may write. It is the CRM app's own custom field on Customer; the
 #: platform completes it for the Customers it creates, because upstream sets it only when upstream
 #: creates the Customer.
 ORIGIN_FIELD = "crm_deal"
 
+#: The DocType the origin must point at: an existing CRM Deal. A Customer whose origin names a Deal
+#: that does not exist is a broken record, and an endpoint that wrote one would have manufactured it.
+ORIGIN_TARGET_DOCTYPE = "CRM Deal"
+
 
 def _refuse(message):
     """Refuse the request with a permanent error: the caller must not retry this unchanged."""
     frappe.throw(message, frappe.PermissionError)
+
+
+def _require_integration_caller():
+    """Refuse every caller outside the Site's integration-account allowlist.
+
+    The claim is the platform's own single Customer-origin authority. A generic Customer writer -
+    a salesperson, a script, an integration the Site never authorized - must not be able to
+    establish origins through it, so the caller must be one of the Site-configured integration
+    accounts, exactly the boundary the extension's administrative methods already use. The
+    framework's own document permissions are still enforced afterwards, against the locked
+    document: this boundary narrows who may call, it does not replace the permission check.
+    """
+    principal = str(getattr(frappe.session, "user", "") or "")
+    if not principal or principal == "Guest":
+        _refuse("an origin claim is available only to an authenticated Site integration account")
+    allowlist = _integration_allowlist()
+    if principal not in allowlist:
+        _refuse(
+            f"{principal} is not a Site-authorized integration account for this origin claim"
+        )
+    return principal
+
+
+def _require_deal_exists(deal):
+    """Refuse a Deal the Site cannot confirm, respecting the caller's own CRM permission.
+
+    Two questions, both fail-closed: does the CRM Deal exist (`frappe.db.exists` answers a boolean
+    through the database; it returns no document data), and may this caller read that Deal
+    (`frappe.has_permission`, the framework's own document-permission answer for the named doc)?
+    A nonexistent Deal is refused outright, and so is an existing Deal the integration account has
+    no read permission for: the endpoint never bypasses the CRM permission boundary to verify its
+    own argument, and never writes an origin pointing at a Deal it could not confirm.
+    """
+    if not frappe.db.exists(ORIGIN_TARGET_DOCTYPE, deal):
+        frappe.throw(
+            f"an origin claim must name an existing {ORIGIN_TARGET_DOCTYPE}: {deal!r} does not exist "
+            "on this Site, and a Customer origin must never point at a Deal that does not exist",
+            frappe.DoesNotExistError,
+        )
+    if not frappe.has_permission(ORIGIN_TARGET_DOCTYPE, "read", doc=deal):
+        _refuse(
+            f"this user may not read {ORIGIN_TARGET_DOCTYPE} {deal}, so it cannot be verified as "
+            "the originating Deal of a Customer"
+        )
 
 
 @frappe.whitelist(methods=["POST"])
@@ -59,6 +127,8 @@ def claim_origin(customer=None, deal=None):
     customer = customer.strip()
     deal = deal.strip()
 
+    _require_integration_caller()
+    _require_deal_exists(deal)
     _require_transactional_storage("Customer")
 
     # The locking read: frappe.get_doc with for_update loads the document after acquiring the row
