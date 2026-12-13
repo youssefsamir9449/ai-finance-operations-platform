@@ -175,8 +175,11 @@ Deal and the registry must name the same Customer, or nothing is written.
 What is not claimed: this is the platform's sequence against the fake Site in `tests/frappe_fake.py`,
 and the native-path semantics are pinned by transcribing `check_customer_for_deal` and
 `create_customer` from the named revisions - a transcription, not an execution of the installed hooks.
-The CRM's native paths have not been exercised on a real Agency Site, and no live Site has confirmed
-that `Customer.crm_deal` exists on it. That remains part of the disposable Bench/Site acceptance run.
+The extension that provides the origin claim is now a locked, checksum-verified component the Agency
+provisioning installs and the read-only validator verifies (see `deploy/agency-site/README.md`), but
+the CRM's native paths and the claim's row lock have still not been exercised on a real Agency Site
+in this environment. That is what the self-hosted MariaDB race test and the disposable Bench/Site
+acceptance run exist to close.
 
 ## What was verified, and how
 

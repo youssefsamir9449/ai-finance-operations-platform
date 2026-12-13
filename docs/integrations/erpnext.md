@@ -713,10 +713,14 @@ origin can never be replaced. The endpoint is one of the three named RPC paths t
 may send, and it takes exactly a customer name and a Deal name - it cannot write any other field,
 DocType or document. A Site without the staging extension refuses the assignment outright: the
 platform never falls back to a pre-read followed by a PUT, because that is the race the endpoint
-exists to close. A timeout is reconciled by reading the persisted field first; only a field the read
-proved still empty is claimed once more, which cannot double-assign because the operation itself
-refuses to overwrite. The endpoint has not run on a real Site; that is part of the disposable
-Agency Site acceptance run, as it is for the conditional update.
+exists to close - and a Site whose Customer lacks the `crm_deal` field, or whose capability probe
+cannot be taken, is refused before a single record is changed, so no Customer is created that the
+platform could never link to its origin. A timeout is reconciled by reading the persisted field
+first; only a field the read proved still empty is claimed once more, which cannot double-assign
+because the operation itself refuses to overwrite. The extension is a locked, checksum-verified
+component of the Agency Site (see `deploy/agency-site/README.md`); the claim itself has not run on
+a real Site in this environment. That is the self-hosted MariaDB race test's job, dispatched
+through the `site-extension` workflow as the acceptance path in that README describes.
 
 The create failure handling is deliberately narrow. Only the Site's validation refusal (HTTP 417, the
 class a unique-index violation raises) is even considered as the other attempt winning the
