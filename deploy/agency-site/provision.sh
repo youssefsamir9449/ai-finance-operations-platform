@@ -181,6 +181,50 @@ configure_crm_settings() {
 import os
 import frappe
 
+# Phase A: close ERPNext's native CRM Customer-creation gate, and commit it on its own.
+#
+# Every native CRM path funnels into erpnext.crm.frappe_crm_api.create_customer, whose first
+# statement is validate_frappe_crm_sync(): it throws while CRM Settings
+# .enable_frappe_crm_data_synchronization is clear (pinned erpnext@316a03a, before the same-site
+# shortcut). The gate must therefore be closed, committed and re-read as exactly zero BEFORE the
+# CRM integration below is enabled and committed: on a Site where the gate was enabled, enabling
+# the CRM integration first would leave an interval in which the Sales Order hook can create a
+# native Customer - the duplicate this deployment exists to prevent.
+
+if not frappe.db.exists("DocType", "CRM Settings"):
+    raise RuntimeError(
+        "ERPNext's CRM Settings DocType does not exist on this Site; the native "
+        "Customer-creation gate cannot be closed. Refusing to enable the CRM integration."
+    )
+if not frappe.get_meta("CRM Settings").has_field("enable_frappe_crm_data_synchronization"):
+    raise RuntimeError(
+        "ERPNext's CRM Settings has no enable_frappe_crm_data_synchronization field; the "
+        "pinned ERPNext defines it, and a Site without it is refused rather than assumed safe. "
+        "Refusing to enable the CRM integration."
+    )
+
+erpnext_sync = frappe.get_single("CRM Settings")
+erpnext_sync.enable_frappe_crm_data_synchronization = 0
+erpnext_sync.save(ignore_permissions=True)
+frappe.db.commit()
+
+# Re-read the persisted value from the Site - not the document already held in memory - so the
+# verification is the database's answer about what was committed. The persisted value must be
+# exactly zero: a value that is missing, unreadable or still enabled aborts the run before the
+# CRM integration is touched.
+persisted_gate = frappe.db.get_value(
+    "CRM Settings", "CRM Settings", "enable_frappe_crm_data_synchronization"
+)
+if persisted_gate is None or int(persisted_gate) != 0:
+    raise RuntimeError(
+        "ERPNext's CRM Settings.enable_frappe_crm_data_synchronization is not exactly zero "
+        f"(read {persisted_gate!r}) after being written and committed; it is the gate that "
+        "stops the CRM's native Sales Order and Quotation paths from creating an ERPNext "
+        "Customer of their own. The CRM integration is not enabled on this Site."
+    )
+
+# Phase B: only now, with the native gate confirmed closed, enable the CRM integration.
+
 company = os.environ["AGENCY_ERPNext_COMPANY"]
 if not frappe.db.exists("Company", company):
     raise RuntimeError(
@@ -195,24 +239,27 @@ settings.is_erpnext_in_different_site = 0
 settings.save(ignore_permissions=True)
 frappe.db.commit()
 
-# ERPNext's own CRM Settings carries the gate that actually closes the CRM's native Sales Order and
-# Quotation Customer-creation paths: erpnext.crm.frappe_crm_api.create_customer runs
-# validate_frappe_crm_sync() first, which throws while enable_frappe_crm_data_synchronization is
-# clear. The CRM app's checkbox above does not gate those paths (pinned crm@b625726a,
-# erpnext@316a03a). The gate's pinned default is already clear; it is written explicitly so the
-# recorded state is deliberate, and asserted so a Site that cannot hold it is refused here rather
-# than silently able to create a second Customer.
-erpnext_sync = frappe.get_single("CRM Settings")
-erpnext_sync.enable_frappe_crm_data_synchronization = 0
-erpnext_sync.save(ignore_permissions=True)
-frappe.db.commit()
-
-erpnext_sync = frappe.get_single("CRM Settings")
-if int(erpnext_sync.enable_frappe_crm_data_synchronization or 0) != 0:
+# Re-read the persisted settings and abort unless every one of them took.
+persisted_settings = frappe.db.get_value(
+    "ERPNext CRM Settings",
+    "ERPNext CRM Settings",
+    ("enabled", "create_customer_on_status_change", "is_erpnext_in_different_site", "erpnext_company"),
+    as_dict=True,
+)
+refused = []
+if int(persisted_settings.get("enabled") or 0) != 1:
+    refused.append("enabled")
+if int(persisted_settings.get("create_customer_on_status_change") or 0) != 0:
+    refused.append("create_customer_on_status_change")
+if int(persisted_settings.get("is_erpnext_in_different_site") or 0) != 0:
+    refused.append("is_erpnext_in_different_site")
+if str(persisted_settings.get("erpnext_company") or "") != company:
+    refused.append("erpnext_company")
+if refused:
     raise RuntimeError(
-        "ERPNext's CRM Settings.enable_frappe_crm_data_synchronization must stay clear: "
-        "it is the gate that stops the CRM's native Sales Order and Quotation paths from "
-        "creating an ERPNext Customer of their own."
+        "The Site did not keep the CRM integration settings after they were written and "
+        f"committed: {', '.join(refused)}. The native gate stays closed; reconcile the ERPNext "
+        "CRM Settings by hand before retrying."
     )
 PY
 }

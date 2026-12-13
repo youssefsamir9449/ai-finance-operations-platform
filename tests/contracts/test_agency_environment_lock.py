@@ -796,3 +796,314 @@ def test_new_site_crm_settings_remain_pending_without_explicit_opt_in() -> None:
     assert opt_in in new_site
     assert new_site.index(opt_in) < new_site.index("configure_crm_settings")
     assert "CRM integration settings remain pending" in new_site
+
+
+# -- the CRM settings console program: gate first, integration second --------------
+CRM_SETTINGS_PROGRAM = re.compile(
+    r"bench --site \"\$AGENCY_SITE\" console <<'PY'\n(?P<body>.*?)\nPY\n\}",
+    re.DOTALL,
+)
+
+
+def crm_settings_program() -> str:
+    """The inline Python the deployment runs to apply the CRM integration settings.
+
+    The provisioning script's safety lives in this program's order of operations, so the tests
+    execute the program itself against a scripted `frappe` module rather than asserting that
+    certain strings appear in the script.
+    """
+    script = (AGENCY / "provision.sh").read_text(encoding="utf-8")
+    match = CRM_SETTINGS_PROGRAM.search(script)
+    assert match is not None, "provisioning must apply its CRM settings through one console program"
+    return match.group("body")
+
+
+class _SingleDocument:
+    """A Frappe single as the console program sees it: attributes, save, and a committed store."""
+
+    def __init__(
+        self,
+        doctype: str,
+        committed: dict[str, object],
+        ops: list[tuple[object, ...]],
+        *,
+        drop_fields: frozenset[str] = frozenset(),
+        refuse_save: bool = False,
+    ) -> None:
+        object.__setattr__(self, "_doctype", doctype)
+        object.__setattr__(self, "_committed", committed)
+        object.__setattr__(self, "_dirty", {})
+        object.__setattr__(self, "_ops", ops)
+        object.__setattr__(self, "_drop_fields", drop_fields)
+        object.__setattr__(self, "_refuse_save", refuse_save)
+
+    def __getattr__(self, name: str) -> object:
+        if name.startswith("_"):
+            raise AttributeError(name)
+        if name == "save":
+            return self._save
+        if name == "meta":
+            raise AttributeError(name)
+        dirty: dict[str, object] = object.__getattribute__(self, "_dirty")
+        if name in dirty:
+            return dirty[name]
+        committed: dict[str, object] = object.__getattribute__(self, "_committed")
+        return committed.get(name)
+
+    def __setattr__(self, name: str, value: object) -> None:
+        if name.startswith("_"):
+            object.__setattr__(self, name, value)
+            return
+        object.__getattribute__(self, "_dirty")[name] = value
+
+    def _save(self, ignore_permissions: bool = False) -> None:  # noqa: ARG002 - the program passes it
+        ops: list[tuple[object, ...]] = object.__getattribute__(self, "_ops")
+        ops.append(("save", object.__getattribute__(self, "_doctype"), "ignore_permissions=True"))
+        if object.__getattribute__(self, "_refuse_save"):
+            raise RuntimeError("the Site rejected the save")
+        committed: dict[str, object] = object.__getattribute__(self, "_committed")
+        for field, value in object.__getattribute__(self, "_dirty").items():
+            if field in object.__getattribute__(self, "_drop_fields"):
+                continue
+            committed[field] = value
+        object.__setattr__(self, "_dirty", {})
+
+
+class _Meta:
+    def __init__(self, fields: frozenset[str]) -> None:
+        self._fields = fields
+
+    def has_field(self, name: str) -> bool:
+        return name in self._fields
+
+
+def run_crm_settings_program(
+    *,
+    crm_settings: dict[str, object] | None = None,
+    erpnext_crm_settings: dict[str, object] | None = None,
+    companies: set[str] | None = None,
+    gate_drop_fields: frozenset[str] = frozenset(),
+    refuse_save: frozenset[str] = frozenset(),
+    gate_read: object = ...,
+    company: str = "Agency Studio LLC",
+) -> tuple[list[tuple[object, ...]], BaseException | None]:
+    """Execute the deployment's console program against a scripted frappe module.
+
+    The script records every operation the program performs, in order. `gate_drop_fields` models a
+    Site that silently refuses to persist a written field, `refuse_save` a Site that rejects the
+    save outright, and `gate_read` overrides the persisted gate read-back.
+    """
+    import types
+
+    ops: list[tuple[object, ...]] = []
+    gate_doc = _SingleDocument(
+        "CRM Settings",
+        dict(crm_settings or {}),
+        ops,
+        drop_fields=gate_drop_fields,
+        refuse_save="CRM Settings" in refuse_save,
+    )
+    crm_doc = _SingleDocument(
+        "ERPNext CRM Settings",
+        dict(erpnext_crm_settings or {}),
+        ops,
+        drop_fields=frozenset(),
+        refuse_save="ERPNext CRM Settings" in refuse_save,
+    )
+    singles = {"CRM Settings": gate_doc, "ERPNext CRM Settings": crm_doc}
+    companies_present = {"Agency Studio LLC"} if companies is None else companies
+
+    def get_value(doctype, name, field, as_dict=False):  # noqa: ANN001 - mirrors frappe's loose API
+        ops.append(("get_value", doctype, field))
+        if doctype == "CRM Settings" and gate_read is not ...:
+            return gate_read
+        doc = singles[doctype]
+        committed: dict[str, object] = object.__getattribute__(doc, "_committed")
+        if isinstance(field, tuple):
+            return {key: committed.get(key) for key in field}
+        return committed.get(field)
+
+    def exists(doctype: str, name: object) -> bool:
+        ops.append(("exists", doctype, name))
+        return (doctype == "DocType" and name in singles) or (
+            doctype == "Company" and name in companies_present
+        )
+
+    module = types.ModuleType("frappe")
+    module.db = types.SimpleNamespace(
+        exists=exists,
+        commit=lambda: ops.append(("commit",)),
+        get_value=get_value,
+    )
+    module.get_single = lambda name: (
+        ops.append(("get_single", name)), singles[name]
+    )[1]
+    module.get_meta = lambda name: (
+        ops.append(("get_meta", name)),
+        _Meta(
+            frozenset({"enable_frappe_crm_data_synchronization"})
+            if name == "CRM Settings"
+            else frozenset(
+                {"enabled", "create_customer_on_status_change", "is_erpnext_in_different_site"}
+            )
+        ),
+    )[1]
+
+    import os
+
+    environ_backup = dict(os.environ)
+    os.environ["AGENCY_ERPNext_COMPANY"] = company
+    namespace: dict[str, object] = {"__name__": "crm_settings_program"}
+    previous_frappe = sys.modules.get("frappe")
+    sys.modules["frappe"] = module
+    try:
+        code = compile(crm_settings_program(), "<crm settings program>", "exec")
+        exec(code, namespace)  # noqa: S102 - executing the deployment's own program is the test
+    except BaseException as exc:  # noqa: BLE001 - the test reports the refusal it produced
+        return ops, exc
+    finally:
+        if previous_frappe is None:
+            sys.modules.pop("frappe", None)
+        else:
+            sys.modules["frappe"] = previous_frappe
+        os.environ.clear()
+        os.environ.update(environ_backup)
+    return ops, None
+
+
+def _index(ops: list[tuple[object, ...]], operation: tuple[object, ...]) -> int:
+    for position, recorded in enumerate(ops):
+        if recorded[: len(operation)] == operation:
+            return position
+    raise AssertionError(f"{operation} was never performed; recorded: {ops}")
+
+
+def test_the_native_gate_is_closed_committed_and_verified_before_the_crm_integration_is_enabled():
+    """The order of operations, executed from the deployment's own program."""
+    ops, error = run_crm_settings_program(
+        crm_settings={"enable_frappe_crm_data_synchronization": 1},
+    )
+    assert error is None, error
+
+    gate_write = _index(ops, ("save", "CRM Settings"))
+    gate_commit = _index(ops, ("commit",))
+    gate_read = _index(ops, ("get_value", "CRM Settings", "enable_frappe_crm_data_synchronization"))
+    crm_write = _index(ops, ("save", "ERPNext CRM Settings"))
+    assert gate_write < gate_commit < gate_read < crm_write, ops
+    # The gate and the CRM integration are two separate commits, gate first.
+    commits = [position for position, recorded in enumerate(ops) if recorded == ("commit",)]
+    assert len(commits) == 2, ops
+    assert commits[0] < crm_write, ops
+    # The Company is validated in Phase B, after the gate is verified, and the settings are
+    # re-read from the persisted store after they are committed.
+    company_check = _index(ops, ("exists", "Company", "Agency Studio LLC"))
+    assert gate_read < company_check < crm_write, ops
+    settings_read = _index(
+        ops,
+        ("get_value", "ERPNext CRM Settings", ("enabled", "create_customer_on_status_change", "is_erpnext_in_different_site", "erpnext_company")),
+    )
+    assert crm_write < settings_read, ops
+
+
+def test_a_native_gate_that_refuses_to_close_never_enables_the_crm_integration():
+    """Failure injection: the Site keeps the gate enabled after the write and the commit."""
+    ops, error = run_crm_settings_program(
+        crm_settings={"enable_frappe_crm_data_synchronization": 1},
+        gate_drop_fields=frozenset({"enable_frappe_crm_data_synchronization"}),
+    )
+    assert isinstance(error, RuntimeError), error
+    assert "not exactly zero" in str(error)
+    # The CRM integration was never written, let alone enabled.
+    assert all(op[:2] != ("save", "ERPNext CRM Settings") for op in ops), ops
+    assert not any(op[0] == "get_single" and op[1] == "ERPNext CRM Settings" for op in ops), ops
+    # The gate's own commit happened exactly once, and nothing was committed after the failure.
+    assert ops.count(("commit",)) == 1, ops
+
+
+def test_a_rejected_gate_save_never_enables_the_crm_integration():
+    """Failure injection: the Site refuses the gate's save outright."""
+    ops, error = run_crm_settings_program(
+        crm_settings={"enable_frappe_crm_data_synchronization": 1},
+        refuse_save=frozenset({"CRM Settings"}),
+    )
+    assert isinstance(error, RuntimeError), error
+    assert "rejected the save" in str(error)
+    assert all(op[:2] != ("save", "ERPNext CRM Settings") for op in ops), ops
+    assert ops.count(("commit",)) == 0, ops
+
+
+def test_a_gate_readback_that_answers_nothing_never_enables_the_crm_integration():
+    """Failure injection: the persisted read-back is missing, so the gate cannot be confirmed closed."""
+    ops, error = run_crm_settings_program(
+        crm_settings={"enable_frappe_crm_data_synchronization": 0},
+        gate_read=None,
+    )
+    assert isinstance(error, RuntimeError), error
+    assert "not exactly zero" in str(error)
+    assert all(op[:2] != ("save", "ERPNext CRM Settings") for op in ops), ops
+
+
+def test_a_site_without_the_gate_doctype_or_field_never_enables_the_crm_integration():
+    """The gate is refused as missing before anything is written."""
+    program = crm_settings_program()
+    assert 'frappe.db.exists("DocType", "CRM Settings")' in program
+    assert 'frappe.get_meta("CRM Settings").has_field' in program
+
+    import types
+
+    ops: list[tuple[object, ...]] = []
+    module = types.ModuleType("frappe")
+    module.db = types.SimpleNamespace(
+        exists=lambda doctype, name: False,
+        commit=lambda: ops.append(("commit",)),
+        get_value=lambda *args, **kwargs: None,
+    )
+    module.get_meta = lambda name: _Meta(frozenset())
+    module.get_single = lambda name: None
+    sys.modules["frappe"] = module
+    try:
+        exec(compile(program, "<crm settings program>", "exec"), {"__name__": "test"})
+    except BaseException as exc:  # noqa: BLE001
+        ops_error = exc
+    else:  # pragma: no cover - the program must refuse
+        ops_error = None
+    finally:
+        sys.modules.pop("frappe", None)
+    assert isinstance(ops_error, RuntimeError), ops_error
+    assert "Customer-creation gate" in str(ops_error) or "has no" in str(ops_error)
+    assert ops == [], ops
+
+
+def test_rerunning_a_correctly_configured_site_changes_nothing():
+    """A Site whose gate is closed and whose settings are correct takes the same path again."""
+    configured = {
+        "crm_settings": {"enable_frappe_crm_data_synchronization": 0},
+        "erpnext_crm_settings": {
+            "enabled": 1,
+            "create_customer_on_status_change": 0,
+            "is_erpnext_in_different_site": 0,
+            "erpnext_company": "Agency Studio LLC",
+        },
+    }
+    first_ops, first_error = run_crm_settings_program(**configured)
+    assert first_error is None, first_error
+    second_ops, second_error = run_crm_settings_program(**configured)
+    assert second_error is None, second_error
+    # The second run writes the same values in the same order; nothing diverges and nothing doubles.
+    assert [op for op in first_ops if op[0] == "save"] == [
+        op for op in second_ops if op[0] == "save"
+    ]
+
+
+def test_both_provisioning_paths_call_the_same_safe_configure_function():
+    """The existing-Site branch and the new-Site branch call the same configure_crm_settings."""
+    script = (AGENCY / "provision.sh").read_text(encoding="utf-8")
+    function = script.split("configure_crm_settings() {", 1)[1].split("\n}", 1)[0]
+    # The gate's commit and verification live inside the shared function, before the CRM settings.
+    assert function.index("erpnext_sync.save") < function.index("settings.save")
+    assert function.index('frappe.db.get_value(\n    "CRM Settings"') < function.index(
+        'settings.enabled = 1'
+    )
+    calls = script.count("configure_crm_settings\n") + script.count("  configure_crm_settings")
+    # One definition plus both call sites: the existing-Site branch and the new-Site branch.
+    assert script.count("configure_crm_settings") >= 3, "both provisioning paths must apply it"
