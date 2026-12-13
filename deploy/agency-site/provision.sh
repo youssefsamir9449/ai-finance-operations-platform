@@ -1,0 +1,256 @@
+#!/usr/bin/env bash
+# Provision the one Agency Bench/Site from the repository's immutable app lock.
+# This script never provisions or changes a customer Site.
+set -Eeuo pipefail
+set +x
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+REPO_ROOT="$(cd -- "$SCRIPT_DIR/../.." && pwd -P)"
+APP_LOCK="$SCRIPT_DIR/apps.lock.json"
+ENV_LOCK="$SCRIPT_DIR/environment.lock.json"
+RUNTIME_VALIDATOR="$SCRIPT_DIR/runtime_validation.py"
+
+: "${AGENCY_BENCH_PATH:?Set AGENCY_BENCH_PATH to an absolute path outside this repository}"
+: "${AGENCY_SITE:?Set AGENCY_SITE to the new Agency Site hostname}"
+
+if [[ "$AGENCY_BENCH_PATH" != /* || "$AGENCY_BENCH_PATH" == "$REPO_ROOT"/* ]]; then
+  printf 'AGENCY_BENCH_PATH must be absolute and outside the platform repository.\n' >&2
+  exit 2
+fi
+if [[ ! "$AGENCY_SITE" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*[A-Za-z0-9]$ ]]; then
+  printf 'AGENCY_SITE must be a valid hostname without a scheme or path.\n' >&2
+  exit 2
+fi
+if [[ ! -f "$APP_LOCK" || ! -f "$ENV_LOCK" || ! -f "$RUNTIME_VALIDATOR" ]]; then
+  printf 'Agency lock files or runtime validator are missing.\n' >&2
+  exit 2
+fi
+
+require_command() {
+  command -v "$1" >/dev/null 2>&1 || {
+    printf 'Required command is missing: %s\n' "$1" >&2
+    exit 2
+  }
+}
+
+for command_name in python3.14 bench git node yarn mariadb redis-server; do
+  require_command "$command_name"
+done
+
+# Reject unsupported hosts before any Bench creation or host mutation.
+python3.14 "$RUNTIME_VALIDATOR" platform
+
+# Read every app ref and SHA from the committed lock; do not duplicate pins in this script.
+mapfile -t LOCK_VALUES < <(python3.14 - "$APP_LOCK" "$ENV_LOCK" <<'PY'
+import json
+import sys
+
+apps = json.load(open(sys.argv[1], encoding="utf-8"))
+env = json.load(open(sys.argv[2], encoding="utf-8"))
+frappe = apps["bench"]["frappe"]
+by_name = {item["name"]: item for item in apps["apps"]}
+print(frappe["ref"])
+print(frappe["sha"])
+print(by_name["erpnext"]["ref"])
+print(by_name["erpnext"]["sha"])
+print(by_name["crm"]["ref"])
+print(by_name["crm"]["sha"])
+print(env["bench_runtime"]["python"]["version"])
+print(env["bench_runtime"]["bench_cli"]["version"])
+print(env["services"]["database"]["version"])
+print(env["services"]["cache"]["version"])
+print(env["node"]["version"])
+print(env["javascript_package_manager"]["version"])
+PY
+)
+
+if [[ "${#LOCK_VALUES[@]}" -ne 12 ]]; then
+  printf 'Could not read the complete Agency application/environment lock.\n' >&2
+  exit 2
+fi
+FRAPPE_REF="${LOCK_VALUES[0]}" FRAPPE_SHA="${LOCK_VALUES[1]}"
+ERPNEXT_REF="${LOCK_VALUES[2]}" ERPNEXT_SHA="${LOCK_VALUES[3]}"
+CRM_REF="${LOCK_VALUES[4]}" CRM_SHA="${LOCK_VALUES[5]}"
+PYTHON_VERSION="${LOCK_VALUES[6]}" BENCH_VERSION="${LOCK_VALUES[7]}"
+MARIADB_VERSION="${LOCK_VALUES[8]}" REDIS_VERSION="${LOCK_VALUES[9]}"
+NODE_VERSION="${LOCK_VALUES[10]}" YARN_VERSION="${LOCK_VALUES[11]}"
+
+assert_version() {
+  local actual="$1" expected="$2" label="$3"
+  if [[ "$actual" != "$expected" ]]; then
+    printf '%s version mismatch: expected %s, found %s\n' "$label" "$expected" "$actual" >&2
+    exit 2
+  fi
+}
+
+assert_version "$(python3.14 --version | awk '{print $2}')" "$PYTHON_VERSION" "Python"
+assert_version "$(bench --version | awk '{print $NF}')" "$BENCH_VERSION" "Frappe Bench"
+assert_version "$(node --version | sed 's/^v//')" "$NODE_VERSION" "Node.js"
+assert_version "$(yarn --version)" "$YARN_VERSION" "Yarn"
+if ! mariadb --version | grep -Fq "$MARIADB_VERSION"; then
+  printf 'MariaDB client must report version %s.\n' "$MARIADB_VERSION" >&2
+  exit 2
+fi
+: "${FRAPPE_DB_ROOT_PASSWORD:?Set FRAPPE_DB_ROOT_PASSWORD to validate the MariaDB server and create the Site}"
+DB_HOST="${FRAPPE_DB_HOST:-127.0.0.1}"
+DB_USER="${FRAPPE_DB_ROOT_USERNAME:-root}"
+DB_FACTS="$(MYSQL_PWD="$FRAPPE_DB_ROOT_PASSWORD" mariadb --host="$DB_HOST" --user="$DB_USER" --batch --skip-column-names --execute='SELECT VERSION(), @@character_set_server, @@collation_server, @@skip_character_set_client_handshake, @@innodb_snapshot_isolation')"
+IFS=$'\t' read -r DB_SERVER_VERSION DB_CHARSET DB_COLLATION DB_SKIP_HANDSHAKE DB_SNAPSHOT_ISOLATION <<<"$DB_FACTS"
+MARIADB_VERSION_PATTERN="${MARIADB_VERSION//./\\.}"
+if [[ ! "$DB_SERVER_VERSION" =~ ^${MARIADB_VERSION_PATTERN}([.-]|$) || "$DB_CHARSET" != "utf8mb4" || "$DB_COLLATION" != "utf8mb4_unicode_ci" || "$DB_SKIP_HANDSHAKE" != "1" || "$DB_SNAPSHOT_ISOLATION" != "OFF" ]]; then
+  printf 'MariaDB server does not match the Agency lock (expected %s, utf8mb4, utf8mb4_unicode_ci, skip_character_set_client_handshake=ON, innodb_snapshot_isolation=OFF).\n' "$MARIADB_VERSION" >&2
+  exit 2
+fi
+
+BENCH_PATH="$AGENCY_BENCH_PATH"
+CREATED_BENCH=0
+if [[ ! -e "$BENCH_PATH" ]]; then
+  bench init --python python3.14 --frappe-branch "$FRAPPE_REF" "$BENCH_PATH"
+  CREATED_BENCH=1
+elif [[ ! -d "$BENCH_PATH/apps/frappe" || ! -d "$BENCH_PATH/sites" ]]; then
+  printf 'Refusing to use an existing path that is not a complete Frappe Bench: %s\n' "$BENCH_PATH" >&2
+  exit 2
+fi
+
+verify_app() {
+  local app="$1" expected_sha="$2"
+  local app_path="$BENCH_PATH/apps/$app"
+  if [[ ! -d "$app_path/.git" ]]; then
+    printf 'Required app checkout is missing: %s\n' "$app_path" >&2
+    exit 2
+  fi
+  local actual_sha
+  actual_sha="$(git -C "$app_path" rev-parse HEAD)"
+  if [[ "$actual_sha" != "$expected_sha" ]]; then
+    printf 'Refusing mismatched %s checkout: expected %s, found %s\n' "$app" "$expected_sha" "$actual_sha" >&2
+    exit 2
+  fi
+}
+
+cd "$BENCH_PATH"
+if [[ "$CREATED_BENCH" -eq 1 ]]; then
+  git -C apps/frappe checkout --detach "$FRAPPE_SHA"
+fi
+if [[ ! -d apps/erpnext ]]; then
+  if [[ "$CREATED_BENCH" -ne 1 ]]; then
+    printf 'ERPNext is missing from the existing Bench; refusing to modify it. Create a fresh Agency Bench.\n' >&2
+    exit 2
+  fi
+  bench get-app --branch "$ERPNEXT_REF" https://github.com/frappe/erpnext.git
+  git -C apps/erpnext checkout --detach "$ERPNEXT_SHA"
+fi
+if [[ ! -d apps/crm ]]; then
+  if [[ "$CREATED_BENCH" -ne 1 ]]; then
+    printf 'CRM is missing from the existing Bench; refusing to modify it. Create a fresh Agency Bench.\n' >&2
+    exit 2
+  fi
+  bench get-app --branch "$CRM_REF" https://github.com/frappe/crm.git
+  git -C apps/crm checkout --detach "$CRM_SHA"
+fi
+
+verify_app frappe "$FRAPPE_SHA"
+verify_app erpnext "$ERPNEXT_SHA"
+verify_app crm "$CRM_SHA"
+
+# Bench init writes Redis configuration but does not start the Redis processes.
+REDIS_SITE_ARGS=()
+if [[ -f "$BENCH_PATH/sites/$AGENCY_SITE/site_config.json" ]]; then
+  REDIS_SITE_ARGS+=(--site "$AGENCY_SITE")
+fi
+if ! python3.14 "$RUNTIME_VALIDATOR" redis --bench-path "$BENCH_PATH" \
+  --environment-lock "$ENV_LOCK" --expected-version "$REDIS_VERSION" "${REDIS_SITE_ARGS[@]}"; then
+  if [[ "$CREATED_BENCH" -eq 1 ]]; then
+    printf 'The new Bench is initialized, but its Redis processes are not healthy yet. Start the configured redis_cache and redis_queue services, then rerun with AGENCY_RESUME_BENCH=1.\n' >&2
+  else
+    printf 'Agency provisioning stopped because the existing Bench Redis runtime did not pass validation. No Site changes were made.\n' >&2
+  fi
+  exit 3
+fi
+
+configure_crm_settings() {
+  if [[ "${AGENCY_APPLY_CRM_SETTINGS:-0}" != "1" ]]; then
+    printf 'CRM settings were not changed. After completing ERPNext setup, explicitly set AGENCY_APPLY_CRM_SETTINGS=1.\n' >&2
+    return 3
+  fi
+  if [[ -z "${AGENCY_ERPNext_COMPANY:-}" ]]; then
+    printf 'The Bench and Site are provisioned, but CRM integration is pending. Complete ERPNext setup, then set AGENCY_APPLY_CRM_SETTINGS=1 and AGENCY_ERPNext_COMPANY.\\n' >&2
+    return 3
+  fi
+  export AGENCY_ERPNext_COMPANY
+  bench --site "$AGENCY_SITE" console <<'PY'
+import os
+import frappe
+
+company = os.environ["AGENCY_ERPNext_COMPANY"]
+if not frappe.db.exists("Company", company):
+    raise RuntimeError(
+        f"Agency Company does not exist: {company}. Complete ERPNext's setup wizard first."
+    )
+
+settings = frappe.get_single("ERPNext CRM Settings")
+settings.erpnext_company = company
+settings.enabled = 1
+settings.create_customer_on_status_change = 0
+settings.is_erpnext_in_different_site = 0
+settings.save(ignore_permissions=True)
+frappe.db.commit()
+PY
+}
+
+SITE_CONFIG="$BENCH_PATH/sites/$AGENCY_SITE/site_config.json"
+if [[ -e "$SITE_CONFIG" ]]; then
+  printf 'Agency Site already exists. No app installation or migration will be attempted on this path.\n'
+  APP_LIST="$(bench --site "$AGENCY_SITE" list-apps)"
+  for required_app in frappe erpnext crm; do
+    if ! grep -Eq "^$required_app([[:space:]]|$)" <<<"$APP_LIST"; then
+      printf 'Existing Agency Site is missing required app %s; refusing to mutate it.\n' "$required_app" >&2
+      exit 2
+    fi
+  done
+  if [[ "${AGENCY_APPLY_CRM_SETTINGS:-0}" == "1" ]]; then
+    configure_crm_settings
+    printf 'CRM settings applied to the existing Agency Site by explicit request.\n'
+  else
+    printf 'Apps are present, but CRM settings are not yet confirmed. Set AGENCY_APPLY_CRM_SETTINGS=1 and AGENCY_ERPNext_COMPANY after completing ERPNext setup.\n' >&2
+    exit 3
+  fi
+  exit 0
+fi
+
+if [[ -e "$BENCH_PATH/sites/$AGENCY_SITE" ]]; then
+  printf 'A partial Site directory exists without site_config.json. Refusing to overwrite or repair it automatically.\n' >&2
+  exit 2
+fi
+if [[ "$CREATED_BENCH" -ne 1 && "${AGENCY_RESUME_BENCH:-0}" != "1" ]]; then
+  printf 'Refusing to modify an existing Bench. Set AGENCY_RESUME_BENCH=1 only after reviewing its state and starting its configured Redis services.\n' >&2
+  exit 2
+fi
+: "${FRAPPE_ADMIN_PASSWORD:?Set FRAPPE_ADMIN_PASSWORD for first-time Site creation}"
+
+# Dependencies are resolved only after all three immutable app commits have been verified.
+bench setup requirements
+for app in frappe erpnext crm; do
+  (cd "apps/$app" && yarn install --frozen-lockfile)
+done
+bench build
+
+# The credentials are supplied through the caller's environment and are never written to this repo.
+bench set-config -g db_host "$DB_HOST"
+bench new-site "$AGENCY_SITE" \
+  --db-root-username "$DB_USER" \
+  --db-root-password "$FRAPPE_DB_ROOT_PASSWORD" \
+  --admin-password "$FRAPPE_ADMIN_PASSWORD"
+bench --site "$AGENCY_SITE" install-app erpnext
+bench --site "$AGENCY_SITE" install-app crm
+bench --site "$AGENCY_SITE" migrate
+
+# ERPNext's setup wizard must create the real Agency Company before CRM integration is enabled.
+# The script never invents or creates a Company. CRM settings remain pending until explicit opt-in.
+if [[ "${AGENCY_APPLY_CRM_SETTINGS:-0}" == "1" ]]; then
+  configure_crm_settings
+  printf 'CRM integration settings applied to the new Agency Site by explicit request.\n'
+else
+  printf 'Agency Site and apps were provisioned. CRM integration settings remain pending until ERPNext setup creates the Company and AGENCY_APPLY_CRM_SETTINGS=1 is explicitly set.\n'
+fi
+
+printf 'Agency Bench and Site provisioning commands completed. Run validate.sh against this Site before accepting it.\n'

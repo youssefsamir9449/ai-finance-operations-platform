@@ -2,7 +2,7 @@
   "schema_version": 1,
   "scope": "agency-site-only",
   "applies_to": "the one Agency Bench and Agency Site; never a customer Site",
-  "checked_at": "2026-12-12",
+  "checked_at": "2026-12-13",
   "reproducibility": "partially_locked",
   "companion": "apps.lock.json pins the three applications; this file pins the environment they are installed into. Neither file is complete on its own.",
   "bench_runtime": {
@@ -65,11 +65,18 @@
     "database": {
       "engine": "MariaDB",
       "version": "11.8.10",
-      "image": "docker.io/library/mariadb:11.8.10",
-      "digest": "sha256:f9c8e1499321d4fef75cd16828bfa6e64a108710ab50c27a27e27812f22afc24",
-      "platform_digests": {
-        "linux/amd64": "sha256:18a884978dccdcf201eafc7a38d0ca86fec6d37000abf68da951337e1abb4529",
-        "linux/arm64": "sha256:84449b541683ad2a9a5c79000aa7b83cc72b075fd8216f6aef18b8622430ef3d"
+      "deployment": {
+        "model": "standalone Linux host service",
+        "note": "the Agency host runs its own MariaDB server; provisioning and validation require the mariadb client on the Bench host and check the running server version and settings, and no container is part of this deployment"
+      },
+      "upstream_reference": {
+        "image": "docker.io/library/mariadb:11.8.10",
+        "digest": "sha256:f9c8e1499321d4fef75cd16828bfa6e64a108710ab50c27a27e27812f22afc24",
+        "platform_digests": {
+          "linux/amd64": "sha256:18a884978dccdcf201eafc7a38d0ca86fec6d37000abf68da951337e1abb4529",
+          "linux/arm64": "sha256:84449b541683ad2a9a5c79000aa7b83cc72b075fd8216f6aef18b8622430ef3d"
+        },
+        "note": "reference only: the upstream image the pinned Frappe source tests against and the source of the 11.8 line. The Agency host does not run this container"
       },
       "supported_range": "the 11.8 line: the pinned Frappe 16 source tests against mariadb:11.8 and frappe_docker pins the same line. No wider range is claimed here.",
       "supported_range_source": "frappe@314dec450f578db4f4cd1987b152563648b32010 .github/workflows/_base-server-tests.yml (image mariadb:11.8); frappe_docker overrides/compose.mariadb.yaml",
@@ -87,23 +94,92 @@
     "cache": {
       "engine": "Redis",
       "version": "8.6.10",
-      "image": "docker.io/library/redis:8.6.10-alpine",
-      "digest": "sha256:5624857f9a20b7d187dcf8d14b2aa7a5e4bf853ffb8658ceb83b6dfa74d6ab22",
-      "supported_range": "the 8.6 line: frappe_docker pins redis:8.6-alpine for both cache and queue",
-      "supported_range_source": "frappe_docker overrides/compose.redis.yaml",
-      "services": [
-        "redis-cache",
-        "redis-queue"
-      ],
-      "required_config": {
-        "redis_cache": "redis://redis-cache:6379",
-        "redis_queue": "redis://redis-queue:6379",
-        "redis_socketio": "redis://redis-queue:6379",
-        "persistence": "the queue instance keeps a data volume; the cache instance does not",
-        "port": 6379
+      "deployment": {
+        "model": "standalone Bench-managed host runtime",
+        "managed_by": "bench",
+        "redis_processes": 2,
+        "start": "bench start runs the Procfile redis_cache and redis_queue entries; the systemd units bench generates (<bench>-redis.target wanting <bench>-redis-cache.service and <bench>-redis-queue.service) each run redis-server with the generated config",
+        "note": "no container runtime, container image or Compose service is part of this deployment"
       },
-      "verified_at": "2026-12-12",
-      "verification": "Docker Hub tag metadata for library/redis:8.6.10-alpine (published 2026-12-11) plus frappe_docker overrides/compose.redis.yaml"
+      "processes": {
+        "cache": {
+          "bench_config": "config/redis_cache.conf",
+          "endpoint_setting": "redis_cache",
+          "procfile_process": "redis_cache",
+          "bind": "127.0.0.1",
+          "separate_process": false,
+          "aof_enabled": false,
+          "rdb_enabled": false,
+          "rdb_filename": "redis_cache.rdb",
+          "rdb_dir": "config/pids",
+          "eviction_policy": "allkeys-lru",
+          "maxmemory": {
+            "informational": true,
+            "source": "sites/common_site_config.json cache_maxmemory, otherwise 5% of host RAM with a 50 MB floor (bench.config.redis.get_max_redis_memory)",
+            "note": "informational only: bench derives this value from host memory at bench init, so it differs per host and is not a stable deployment invariant. The enforced cache property is the allkeys-lru eviction policy"
+          }
+        },
+        "queue": {
+          "bench_config": "config/redis_queue.conf",
+          "endpoint_setting": "redis_queue",
+          "procfile_process": "redis_queue",
+          "bind": "127.0.0.1",
+          "separate_process": true,
+          "aof_enabled": false,
+          "rdb_enabled": true,
+          "rdb_save": [
+            3600,
+            1,
+            300,
+            100,
+            60,
+            10000
+          ],
+          "rdb_save_source": "Redis 8.6 default snapshot points: bench writes no save directive into config/redis_queue.conf, so redis-server applies these. The validator requires this exact schedule on the running queue",
+          "rdb_filename": "redis_queue.rdb",
+          "rdb_dir": "config/pids"
+        },
+        "socketio": {
+          "endpoint_setting": "redis_socketio",
+          "shares": "cache",
+          "redis_processes": 0,
+          "note": "Socket.IO uses the cache endpoint; bench starts no third Redis process for it"
+        }
+      },
+      "endpoints": {
+        "source": "sites/common_site_config.json redis_cache, redis_queue and redis_socketio, written by bench.config.common_site_config.update_config_for_frappe from the effective Bench configuration",
+        "default_ports": {
+          "redis_cache": 13000,
+          "redis_queue": 11000,
+          "redis_socketio": 13000
+        },
+        "note": "bench derives the ports per host and always keeps redis_socketio on the redis_cache port; validation reads the effective endpoints and never requires these defaults"
+      },
+      "supported_range": "the 8.6 line: bench requires Redis 6.0 or newer for its generated ACL files, and the cache and queue templates in the pinned bench source are the configuration this contract describes",
+      "supported_range_source": "bench 5.31.1 bench/config/redis.py and bench/config/templates/redis_cache.conf, redis_queue.conf; frappe_docker overrides/compose.redis.yaml is a reference only and is not this deployment",
+      "upstream_reference": {
+        "repository": "https://github.com/frappe/bench.git",
+        "tag": "v5.31.1",
+        "commit": "660bc2898500dc33828056c1228e5a1d538573b1",
+        "files": [
+          "bench/config/redis.py",
+          "bench/config/common_site_config.py",
+          "bench/config/templates/redis_cache.conf",
+          "bench/config/templates/redis_queue.conf",
+          "bench/config/templates/Procfile",
+          "bench/config/templates/systemd/frappe-bench-redis-cache.service",
+          "bench/config/templates/systemd/frappe-bench-redis-queue.service",
+          "bench/config/templates/systemd/frappe-bench-redis.target"
+        ],
+        "note": "the pinned standalone Bench source is the authority for this contract; the Redis version is installed on the host and is not chosen by bench"
+      },
+      "docker_reference": {
+        "image": "docker.io/library/redis:8.6.10-alpine",
+        "digest": "sha256:5624857f9a20b7d187dcf8d14b2aa7a5e4bf853ffb8658ceb83b6dfa74d6ab22",
+        "note": "reference only: the upstream image tag that carries the same version. The Agency host runs its own redis-server 8.6.10 processes; this image is not the deployed artifact and no Compose service is used"
+      },
+      "verified_at": "2026-12-13",
+      "verification": "read from the pinned bench source at 660bc2898500dc33828056c1228e5a1d538573b1 (redis.py, common_site_config.py, both Redis config templates, the Procfile template and the systemd unit templates); Docker Hub tag metadata for library/redis:8.6.10-alpine kept as version evidence only"
     }
   },
   "node": {
@@ -151,10 +227,8 @@
     "verification": "npm registry dist-tags (latest 1.22.22, published 2024-03-09) and the yarn.lock headers at the three pinned commits"
   },
   "operating_system": {
-    "distribution": "Debian 13 (trixie), slim",
+    "distribution": "Debian 13 (trixie)",
     "architecture": "linux/amd64",
-    "base_image": "docker.io/library/debian:trixie-slim",
-    "base_image_digest": null,
     "external_packages": [
       "mariadb-client",
       "git",
@@ -174,8 +248,18 @@
       "chromium-headless-shell (installed by the upstream image)"
     ],
     "source": "frappe_docker images/bench/Dockerfile (DEBIAN_BASE=trixie, WKHTMLTOPDF_VERSION=0.12.6.1-3)",
-    "verified_at": "2026-12-12",
-    "verification": "frappe_docker images/bench/Dockerfile at the date checked. This is upstream's own container recipe, not a pin this repository controls."
+    "verified_at": "2026-12-13",
+    "verification": "frappe_docker images/bench/Dockerfile at the date checked. This is upstream's own container recipe, not a pin this repository controls.",
+    "deployment_model": "standalone Linux host; not a container image requirement",
+    "upstream_image_reference": "docker.io/library/debian:trixie-slim",
+    "external_packages_note": "Names referenced by the upstream Bench image recipe; this lock does not install them or pin their Debian package versions on the host.",
+    "id": "debian",
+    "version_id": "13",
+    "version_codename": "trixie",
+    "dpkg_architecture": "amd64",
+    "uname_machine": "x86_64",
+    "kernel": "Linux",
+    "enforced": true
   },
   "unresolved": [
     {
@@ -197,21 +281,15 @@
       "effect": "any installation that follows upstream's recipe instead of this lock can get a different yarn."
     },
     {
-      "id": "base-image-digest",
-      "what": "the Debian base image is named by tag (debian:trixie-slim) with no digest recorded here.",
-      "why": "the upstream recipe does not pin a digest, and recording one would pin a point-in-time image that upstream's own builds do not use.",
-      "effect": "two builds of the container base can differ in system packages even with identical app and service pins."
-    },
-    {
       "id": "system-package-versions",
-      "what": "the Debian packages listed under operating_system are named without versions, apart from wkhtmltopdf.",
-      "why": "their versions come from the distribution's repositories at build time.",
-      "effect": "system library versions are not reproducible from this lock; only their names are."
+      "what": "The Debian system packages referenced by the upstream Bench host/image recipe are named without exact package versions.",
+      "why": "Their versions are resolved from Debian 13 repositories at host setup time; this project does not manage host package installation.",
+      "effect": "Different host setup dates can result in different system-library and utility versions even when application and service locks are unchanged."
     }
   ],
   "notes": [
     "Every entry records what was verified and when. A version that could not be verified from an upstream source is not recorded as a pin.",
-    "The container digests above are the multi-architecture index digests published by Docker Hub, with the two architectures we would deploy named separately.",
+    "The MariaDB digest above is the multi-architecture index digest published by Docker Hub, with selected platform digests recorded separately. Redis is a standalone Bench-managed host runtime and has no Docker image digest in this lock.",
     "A real disposable Bench/Site installation remains a separate acceptance requirement. This lock does not prove one has been provisioned."
   ]
 }
