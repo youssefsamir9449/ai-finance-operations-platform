@@ -2354,3 +2354,179 @@ def test_a_claim_for_a_customer_that_does_not_exist_is_a_missing_record(tmp_path
         if method in {"POST", "PUT"} and path.startswith("/api/resource/")
     ]
     assert resource_writes == []
+
+
+# -- 18: the invariants together -----------------------------------------------
+def test_one_provisioning_history_holds_every_invariant_at_once(tmp_path):
+    """The combined lifecycle: gate, identities, origin, concurrency, partial failure, recovery.
+
+    One Site, one history. A Company Customer is provisioned through a partial failure and its
+    replay, a second Deal reuses it, an Individual Customer is provisioned by two concurrent
+    requests, the two identities never mix, and with the ERPNext gate open no further provisioning
+    is allowed at all. The final state is asserted as persisted records, not as returned objects.
+    """
+    fake = _RacyCustomerUpdateSite(threading.Barrier(2))
+    _populate(fake)
+    # An individual engagement exists too: the same CRM, a different legal party.
+    fake.rows[CRM_CONTACT] = [
+        {"name": CONTACT, "first_name": "Nadia", "last_name": "Person"}
+    ]
+    fake.rows[CRM_DEAL].extend(
+        [
+            {
+                "name": PERSON_DEAL,
+                "organization": "",
+                "status": "New",
+                "contacts": [{"contact": CONTACT, "full_name": "Nadia Person", "is_primary": 1}],
+            },
+            {
+                "name": OTHER_PERSON_DEAL,
+                "organization": "",
+                "status": "New",
+                "contacts": [{"contact": CONTACT, "full_name": "Nadia Person", "is_primary": 1}],
+            },
+        ]
+    )
+    registry = registry_with_customer(tmp_path)
+    (tmp_path / "person").mkdir()
+    person_registry = registry_with_customer(tmp_path / "person", customer_id="cust-person")
+    deal_path = f"/api/resource/{CRM_DEAL}/{DEAL}"
+
+    # 1. A partial failure after the origin was claimed: the Deal link is refused once.
+    def refuse_only_the_deal_write(request: Any) -> Any:
+        if request.method == "PUT":
+            return httpx.Response(500, json={"exc_type": "ServerError", "exception": "boom"})
+        name = request.url.path.rstrip("/").split("/")[-1]
+        row = next(row for row in fake.rows[CRM_DEAL] if row["name"] == name)
+        return httpx.Response(200, json={"data": row})
+
+    fake.overrides[deal_path] = refuse_only_the_deal_write
+    with pytest.raises(Exception):
+        provision(fake, registry)
+    # The Customer exists, its origin is claimed, and the registry records nothing yet.
+    [company_row] = customer_rows(fake)
+    company = str(company_row["name"])
+    assert company_row["crm_deal"] == DEAL
+    assert registry.get(CUSTOMER_ID).agency.erpnext_customer == ""
+
+    # 2. The replay completes the interrupted run without a second Customer or a new origin.
+    del fake.overrides[deal_path]
+    first = provision(fake, registry)
+    assert first.agency.erpnext_customer == company
+    assert first.agency.crm_deal == DEAL
+
+    # 3. A second Deal of the same Organization reuses the Customer and keeps the origin.
+    second = provision(fake, registry, deal=OTHER_DEAL)
+    assert second.agency.erpnext_customer == company
+    assert second.agency.crm_deal == DEAL
+    assert deal_row(fake, OTHER_DEAL)[ERP_NEXT_CUSTOMER_FIELD] == company
+
+    # 4. An Individual Customer is provisioned by two concurrent requests for one Contact.
+    person_results, person_failures = _run_threads(
+        lambda: provision_individual(fake, person_registry, customer_id="cust-person", deal=PERSON_DEAL),
+        lambda: provision_individual(
+            fake, person_registry, customer_id="cust-person", deal=OTHER_PERSON_DEAL
+        ),
+    )
+    assert not person_failures, person_failures
+
+    # 5. The two identities never mix: the Company Deal is not onboarded as an Individual, and
+    #    the Individual's registry cannot adopt the Company's Customer.
+    with pytest.raises(CustomerLinkConflict):
+        provision_individual(fake, registry, deal=PERSON_DEAL)
+    (tmp_path / "person-mixed").mkdir()
+    mixed_registry = registry_with_customer(tmp_path / "person-mixed", customer_id="cust-person")
+    mixed_registry.add(
+        replace(
+            mixed_registry.get("cust-person"),
+            agency=AgencyReferences(erpnext_customer=company),
+        )
+    )
+    with pytest.raises(CustomerLinkConflict):
+        provision_individual(fake, mixed_registry, customer_id="cust-person")
+
+    # 6. With ERPNext's own gate open, provisioning is refused before anything is written.
+    fake.rows[ERPNEXT_CRM_SYNC_SETTINGS][0][ERPNEXT_CRM_SYNC_FIELD] = 1
+    writes_before = len(fake.requests)
+    with pytest.raises(CustomerLifecycleBlocked):
+        provision(fake, registry)
+    assert len(fake.requests) == writes_before + 2  # the settings and gate reads, nothing else
+
+    # -- the persisted state holds every invariant --------------------------------
+    rows = customer_rows(fake)
+    assert len(rows) == 2
+    by_type = {str(row["customer_type"]): row for row in rows}
+    company_row = by_type["Company"]
+    person_row = by_type["Individual"]
+
+    # 1. One CRM Organization maps to exactly one Company Customer.
+    assert company_row[CUSTOMER_ORGANIZATION_FIELD] == ORGANIZATION
+    assert len(customer_rows(fake)) == 2  # the Company and the Individual, nothing else
+    # 2. One CRM Contact maps to at most one Individual Customer.
+    assert person_row[CUSTOMER_CONTACT_FIELD] == CONTACT
+    # 3. A Company Customer cannot also be an Individual Customer, and neither carries the
+    #    other kind's identity.
+    assert company_row.get(CUSTOMER_CONTACT_FIELD) in (None, "")
+    assert person_row.get(CUSTOMER_ORGANIZATION_FIELD) in (None, "")
+    # 4 and 5. One immutable originating Deal per Customer; the second Deal reused it.
+    assert company_row["crm_deal"] == DEAL
+    assert person_row["crm_deal"] in {PERSON_DEAL, OTHER_PERSON_DEAL}
+    # 6. Every Deal references the Customer it belongs to.
+    assert deal_row(fake, DEAL)[ERP_NEXT_CUSTOMER_FIELD] == company
+    assert deal_row(fake, OTHER_DEAL)[ERP_NEXT_CUSTOMER_FIELD] == company
+    assert str(deal_row(fake, PERSON_DEAL)[ERP_NEXT_CUSTOMER_FIELD]) == str(person_row["name"])
+    assert str(deal_row(fake, OTHER_PERSON_DEAL)[ERP_NEXT_CUSTOMER_FIELD]) == str(
+        person_row["name"]
+    )
+    # 7. The originating Deal references the same Customer.
+    origin = str(company_row["crm_deal"])
+    assert str(deal_row(fake, origin)[ERP_NEXT_CUSTOMER_FIELD]) == company
+    # 8. Native CRM code cannot create another Customer: for every platform-provisioned Deal the
+    #    transcribed native lookup resolves the platform's Customer, and an unmapped Deal fails
+    #    closed while the gate is shut.
+    fake.rows[ERPNEXT_CRM_SYNC_SETTINGS][0][ERPNEXT_CRM_SYNC_FIELD] = 0
+    for deal_name in (DEAL, OTHER_DEAL, PERSON_DEAL, OTHER_PERSON_DEAL):
+        resolved = upstream_check_customer_for_deal(
+            fake, deal_name, sync_enabled=sync_gate_is_open(fake)
+        )
+        assert resolved != "", "the platform's Customer is what the native lookup finds"
+        assert resolved in {company, str(person_row["name"])}
+    fake.rows[CRM_DEAL].append(
+        {"name": "CRM-DEAL-UNMAPPED", "organization": "Unmapped Org", "status": "New"}
+    )
+    with pytest.raises(NativeCreateRefused):
+        upstream_check_customer_for_deal(
+            fake, "CRM-DEAL-UNMAPPED", sync_enabled=sync_gate_is_open(fake)
+        )
+    # 9. Nothing ambiguous was adopted: the registry bindings name the persisted Customers.
+    recorded = registry.get(CUSTOMER_ID).agency
+    assert recorded.erpnext_customer == company
+    assert recorded.crm_organization == ORGANIZATION
+    assert recorded.crm_deal == DEAL
+    person_recorded = person_registry.get("cust-person").agency
+    assert person_recorded.erpnext_customer == str(person_row["name"])
+    assert person_recorded.crm_contact == CONTACT
+    assert person_recorded.crm_deal == str(person_row["crm_deal"])
+    # 10. The interrupted first run was recovered by reconciliation and one replay, never by a
+    #     repeated uncertain write: the Customer set is exactly the two legal identities.
+    assert len(customer_rows(fake)) == 2
+
+
+def test_an_open_erpnext_gate_blocks_provisioning_before_any_write_or_registry_change(tmp_path):
+    """The gate is the first check, so an open gate leaves the whole Site untouched."""
+    fake = site()
+    fake.rows[ERPNEXT_CRM_SYNC_SETTINGS][0][ERPNEXT_CRM_SYNC_FIELD] = 1
+    registry = registry_with_customer(tmp_path)
+
+    with pytest.raises(CustomerLifecycleBlocked) as refused:
+        provision(fake, registry)
+
+    assert "enable_frappe_crm_data_synchronization" in str(refused.value)
+    assert customer_rows(fake) == []
+    assert fake.writes() == []
+    assert deal_row(fake).get(ERP_NEXT_CUSTOMER_FIELD) in (None, "")
+    assert registry.get(CUSTOMER_ID).agency.erpnext_customer == ""
+    # Closing the gate is what allows the same run to proceed.
+    fake.rows[ERPNEXT_CRM_SYNC_SETTINGS][0][ERPNEXT_CRM_SYNC_FIELD] = 0
+    returned = provision(fake, registry)
+    assert returned.agency.erpnext_customer != ""

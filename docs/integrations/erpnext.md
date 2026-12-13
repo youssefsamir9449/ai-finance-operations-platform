@@ -674,7 +674,8 @@ creation path (`CRM Deal.on_update`, `Sales Order.before_validate`, and the whit
 form lookup) funnels into `erpnext.crm.frappe_crm_api.create_customer`, whose first statement is
 `validate_frappe_crm_sync()`: it throws while `CRM Settings.enable_frappe_crm_data_synchronization`
 is clear, before the same-site shortcut, so it governs the Agency Site too. The gate's pinned default
-is clear; `deploy/agency-site/provision.sh` writes it explicitly and asserts it, and
+is clear; `deploy/agency-site/provision.sh` closes it, commits it, re-reads the persisted value and
+refuses to enable the CRM integration unless it is exactly zero, and
 `deploy/agency-site/validate.sh` fails a Site where it is set.
 
 The platform reads the gate at runtime through the agency transport's resource route
@@ -689,11 +690,33 @@ refused rather than assumed safe.
 
 `AgencyErpNext.ensure_customer` is the platform's one Customer creation authority. It takes exactly
 one legal CRM identity - `crm_organization` for a Company Customer or `crm_contact` for an Individual -
-and derives the Customer type from it, so the type can never disagree with the identity. Creation is
+and derives the Customer type from it, so the type can never disagree with the identity. A Customer is
+exactly one kind of legal party: every verification of an adopted Customer requires the identity field
+of the other kind to be empty, and a record carrying both is refused rather than adopted with its
+conflict still on it. Creation is
 keyed on the identity (`agency:customer:organization:<name>`, `agency:customer:contact:<name>`) and
 runs through the durable writer; every adopted Customer is verified against its own record (identity
 field and Customer type) before it is returned, including a reference the durable writer replayed or
 reconciled.
+
+### The originating Deal and its atomic claim
+
+`Customer.crm_deal` - the CRM app's own custom field for the Deal a customer came from - names an
+immutable origin once it is written. The platform establishes it through
+`AgencyErpNext.claim_customer_origin(customer, deal)`, which sends one POST to the staging
+extension's `finance_platform_staging.customer_origin.claim_origin` endpoint: a Site-side transaction
+that row-locks the Customer, checks the integration user's write permission against the locked
+document, writes the field only when the locked row holds no origin, and answers with the persisted
+value. Two concurrent provisioning requests for one legal identity therefore produce one origin and
+one winner; the loser adopts the winner after independently verifying its legal identity, and an
+origin can never be replaced. The endpoint is one of the three named RPC paths the agency transport
+may send, and it takes exactly a customer name and a Deal name - it cannot write any other field,
+DocType or document. A Site without the staging extension refuses the assignment outright: the
+platform never falls back to a pre-read followed by a PUT, because that is the race the endpoint
+exists to close. A timeout is reconciled by reading the persisted field first; only a field the read
+proved still empty is claimed once more, which cannot double-assign because the operation itself
+refuses to overwrite. The endpoint has not run on a real Site; that is part of the disposable
+Agency Site acceptance run, as it is for the conditional update.
 
 The create failure handling is deliberately narrow. Only the Site's validation refusal (HTTP 417, the
 class a unique-index violation raises) is even considered as the other attempt winning the

@@ -102,15 +102,18 @@ the pinned semantics.
 **The platform is the one creation authority.** `onboarding/customer_lifecycle.py` runs one sequence:
 read the Deal and decide its legal identity, create or adopt the Customer through
 `AgencyErpNext.ensure_customer` (durable idempotency keys `agency:customer:organization:<name>` and
-`agency:customer:contact:<name>`), write `CRM Deal.erpnext_customer`, record `Customer.crm_deal` when
-the Site has the field and it is empty, and only then store the references in the customer registry.
+`agency:customer:contact:<name>`), claim the originating Deal on the Customer in one Site-side
+operation (below), complete a legacy Customer's missing identity reference, write
+`CRM Deal.erpnext_customer`, and only then store the references in the customer registry.
 Every step reads before it writes, refuses a conflict rather than overwriting, and reads back after
 writing. A create refused by the Site is only treated as a lost unique-identity race when the refusal
 is the Site's validation class (HTTP 417); authentication, authorization, not-found and malformed
 answers propagate untouched, and a winner is adopted only after its own record verifies the identity
 and Customer type. A create whose outcome is unknown is recorded `uncertain` and reconciled by the
 operation key or the legal identity before any further create is attempted; when neither can establish
-the outcome the operation stays blocked.
+the outcome the operation stays blocked. An interrupted run is resumed by the same sequence against
+what the Site holds: the Customer is found by its identity, the origin claim returns the already
+established origin without writing, and the missing link is completed.
 
 **The Customer's legal identity is a CRM record, not a name.** The Deal decides which record:
 
@@ -132,11 +135,39 @@ same Customer and leaves `Customer.crm_deal` naming the Deal that created it. A 
 Organization (or of another Contact) is never treated as the same customer: the recorded Deal is read
 from the CRM and compared, and a mismatch is refused.
 
+**The originating Deal is immutable, and its assignment is one atomic operation.** `Customer.crm_deal`
+names the Deal the Customer came from, and it is written once. A pre-read followed by a plain PUT cannot
+implement that: two provisioning requests for one legal identity would both read an empty field and
+each overwrite the other's origin. The assignment therefore goes through one narrowly scoped
+Site-side endpoint of the staging extension,
+`finance_platform_staging.customer_origin.claim_origin`, which takes a row lock on the Customer,
+checks the integration user's write permission against the locked document, writes `crm_deal` only
+when the locked row holds no origin, verifies the persisted value and answers with it - this
+request's Deal, the Deal a concurrent request committed first, or the origin an earlier run already
+established. The losing request reads the winning Deal from the CRM, proves it belongs to the same
+legal party, keeps it as the Customer's origin and links its own Deal to the same Customer; a winning
+Deal of another legal party is refused before any identity write. The platform's transport reaches
+the endpoint as its third named RPC path, POST-only with exactly a customer and a Deal name, and a
+Site without the endpoint refuses the assignment outright rather than falling back to the unlocked
+PUT - deploy the staging extension before provisioning. A timeout is the one outcome whose answer was
+lost rather than decided: it is reconciled by reading the persisted field, and only a field the read
+proved still empty is claimed once more, which is safe because the operation itself cannot overwrite.
+
+**One Customer, one identity kind.** A Customer is a Company of exactly one CRM Organization or an
+Individual of exactly one CRM Contact, never both. Verification reads the Customer's own record and
+requires the identity field of the other kind to be empty, so a record carrying both - or the wrong
+one for its `customer_type` - is refused rather than adopted with its conflict still on it, and the
+conflicting field is never erased. A Customer that predates the identity fields is adopted only
+through its full proof: its type, its originating Deal's existence and actual legal identity, that
+Deal's reciprocal reference, and the opposite field being empty; only then is the missing identity
+reference completed.
+
 **Both directions of the CRM relationship are verified before anything is adopted.** `CRM Deal
 .erpnext_customer` and `Customer.crm_deal` are Data fields, so a non-empty string is not evidence of a
 link. Before a Customer is adopted, the lifecycle reads the Customer's own record (its
 `customer_type` and identity fields must match the Deal's legal identity), reads the Deal it records as
-its origin (it must exist in the CRM and belong to the same legal party), and checks that Deal's
+its origin (it must exist in the CRM, name no Organization when the Customer is an Individual, and
+belong to the same legal party), and checks that Deal's
 `erpnext_customer` back-reference: missing is repaired only after the identity and the relationship
 are verified, and a reference naming a different Customer is a refusal that overwrites nothing. The
 Deal and the registry must name the same Customer, or nothing is written.

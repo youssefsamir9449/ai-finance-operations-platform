@@ -757,6 +757,9 @@ def test_agency_real_site_validator_checks_crm_runtime_and_http_route() -> None:
         "platform_crm_organization",
         "platform_crm_contact",
         "platform_operation_key",
+        # The staging extension's origin claim is a provisioning prerequisite: the Site must carry
+        # it, and the validator must check for it without calling it.
+        "finance_platform_staging.customer_origin.claim_origin",
         "curl",
         "HTTP_STATUS",
         "REPO_ROOT",

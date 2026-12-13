@@ -192,8 +192,20 @@ CRM hooks or implement Customer Lifecycle logic. On an existing Site, the settin
 the explicit `AGENCY_APPLY_CRM_SETTINGS=1` opt-in. No database is dropped, overwritten, or
 recreated.
 
-The same opt-in step also clears ERPNext's own `CRM Settings
-.enable_frappe_crm_data_synchronization` and asserts it is clear. That setting is the control that
+The same opt-in step runs in two phases, in a fixed order. **Phase A closes ERPNext's native
+Customer-creation gate first**: it reads ERPNext's own `CRM Settings`, refuses a Site whose DocType
+or `enable_frappe_crm_data_synchronization` field is missing, clears the gate, saves and commits it
+on its own, re-reads the persisted value from the database and aborts unless it is exactly zero.
+**Phase B enables the CRM integration only after that confirmation**: it validates the Agency Company,
+saves `ERPNext CRM Settings` with `enabled=1`, `create_customer_on_status_change=0` and
+`is_erpnext_in_different_site=0`, commits, re-reads every persisted field and aborts on any
+mismatch. The order is the control: on an existing Site whose gate was enabled, committing the CRM
+integration before the gate would leave an interval in which a Sales Order hook could create a
+native Customer - the duplicate this deployment exists to prevent - so the gate is closed, committed
+and verified first, and a Site that refuses, drops or loses the gate write never has its CRM
+integration enabled at all.
+
+That gate is the control that
 actually closes the CRM's native Sales Order and Quotation Customer-creation paths at the pinned
 revisions: every native create funnels into `erpnext.crm.frappe_crm_api.create_customer`, whose
 `validate_frappe_crm_sync()` throws while the gate is clear, whereas
@@ -202,7 +214,8 @@ default is already clear; it is written explicitly so the recorded state is deli
 run refuses to continue if a Site cannot hold it. The operational cost is intentional and
 documented: a Sales Order for a Deal the platform never provisioned is refused by the Site
 instead of silently creating a Customer, so the operator picks an existing Customer or the
-platform provisions one first.
+platform provisions one first. The step is idempotent: rerunning it on a correctly configured
+Site writes the same values in the same order and changes nothing.
 
 ### Real Site validation
 

@@ -188,6 +188,24 @@ if not any(
 ):
     raise RuntimeError("Frappe CRM /crm route rule is not registered")
 
+# The staging extension's origin claim must be installed: provisioning refuses to assign a
+# Customer's originating Deal without it rather than falling back to the non-atomic
+# read-then-PUT it exists to replace. Its presence is checked without calling it, so the
+# validation mutates nothing.
+try:
+    claim = frappe.get_attr("finance_platform_staging.customer_origin.claim_origin")
+except Exception as exc:
+    raise RuntimeError(
+        "the staging extension's customer-origin endpoint "
+        f"(finance_platform_staging.customer_origin.claim_origin) is not installed on this Site: "
+        f"{exc}. Install the finance_platform_staging app before accepting provisioning."
+    )
+if not callable(claim):
+    raise RuntimeError(
+        "finance_platform_staging.customer_origin.claim_origin is not callable; the staging "
+        "extension on this Site does not provide the origin claim."
+    )
+
 settings = frappe.get_single("ERPNext CRM Settings")
 expected_company = os.environ["AGENCY_ERPNext_COMPANY"]
 actual = {
