@@ -1143,60 +1143,138 @@ PY
 
 SITE_CONFIG="$BENCH_PATH/sites/$AGENCY_SITE/site_config.json"
 
+# The one activation state model both provisioning paths report. Provisioning success (the Bench
+# and Site exist), Site activation (every Site-side stage verified) and an authenticated platform
+# connection (the connection check's CONNECTED answer) are three different states, and a pending
+# or refused stage is never allowed to masquerade as an earlier one.
+#
+# Stage states: passed | pending | refused. A stage that was never attempted because an earlier
+# mandatory stage was refused or pending is reported as pending, and the stage that refused is
+# reported as refused. Stages 9 and 10 run where the platform itself is configured, not on the
+# provisioning host, so this script can only report them as operator actions - never as done.
+#
+# Exit codes (the whole script's contract):
+#   0  every Site-side activation stage passed (stages 9+10 remain operator actions)
+#   2  refusal before any activation stage ran: unsupported host, lock mismatch, bad input
+#   3  the Bench or its runtime is not healthy yet; nothing Site-side was activated
+#   4  Site activation is incomplete: at least one stage is pending or refused
+STAGE_SETUP_STATE=pending
+STAGE_CRM_STATE=pending
+STAGE_USER_STATE=pending
+STAGE_CREDENTIALS_STATE=pending
+STAGE_ALLOWLIST_STATE=pending
+
+report_agency_activation_state() {
+  if [[ "$STAGE_SETUP_STATE" == "passed" && "$STAGE_CRM_STATE" == "passed" && "$STAGE_USER_STATE" == "passed" && "$STAGE_CREDENTIALS_STATE" == "passed" && "$STAGE_ALLOWLIST_STATE" == "passed" ]]; then
+    printf 'ACTIVATION bench_site=passed erpnext_setup_company=%s crm_gate_integration=%s integration_user=%s credentials=%s allowlist=%s platform_connection=pending-operator-action authenticated_connection=pending-operator-action\n' \
+      "$STAGE_SETUP_STATE" "$STAGE_CRM_STATE" "$STAGE_USER_STATE" "$STAGE_CREDENTIALS_STATE" "$STAGE_ALLOWLIST_STATE"
+    printf 'AGENCY_ACTIVATION SITE_ACTIVATION_COMPLETE (stages 9 and 10 are operator actions: configure the platform Agency connection and run agency_connection_check.py)\n'
+    return 0
+  fi
+  printf 'ACTIVATION bench_site=passed erpnext_setup_company=%s crm_gate_integration=%s integration_user=%s credentials=%s allowlist=%s platform_connection=pending-operator-action authenticated_connection=pending-operator-action\n' \
+    "$STAGE_SETUP_STATE" "$STAGE_CRM_STATE" "$STAGE_USER_STATE" "$STAGE_CREDENTIALS_STATE" "$STAGE_ALLOWLIST_STATE"
+  printf 'AGENCY_ACTIVATION SITE_ACTIVATION_INCOMPLETE\n' >&2
+  return 4
+}
+
 # The one activation stage sequence both paths share: an existing Site and a freshly provisioned
 # one run exactly the same stages in the same order, so a rerun resumes without duplicating a
 # Company, a user, a role or a credential. Stage 1 (Bench and Site provisioned) is established by
-# the path that reaches this runner.
+# the path that reaches this runner. A refused stage stops the sequence (the stages that depend
+# on it stay pending), the final report names every stage's state, and the runner returns 0 only
+# when every Site-side stage passed.
 run_agency_activation_stages() {
   # Stage 2+3: ERPNext initial setup completed and the Agency Company verified.
   if [[ -n "${AGENCY_ERPNext_COMPANY:-}" ]]; then
-    complete_agency_setup
-    printf 'STAGE 2 ERPNext initial setup completed. STAGE 3 Agency Company verified.\n'
+    if complete_agency_setup; then
+      STAGE_SETUP_STATE=passed
+      printf 'STAGE 2 ERPNext initial setup completed. STAGE 3 Agency Company verified.\n'
+    else
+      STAGE_SETUP_STATE=refused
+      printf 'STAGE 2+3 ERPNext setup verification REFUSED: the Site did not verify against the explicit configuration. The later stages stay pending.\n' >&2
+      report_agency_activation_state
+      return 4
+    fi
   else
     printf 'STAGE 2+3 ERPNext initial setup and the Agency Company are pending: set AGENCY_ERPNext_COMPANY with the approved Company configuration and rerun.\n' >&2
   fi
 
   # Stages 4+5: ERPNext's native Customer-creation gate closed first, then the CRM integration
-  # enabled and verified - in that order, through the one shared implementation.
+  # enabled and verified - in that order, through the one shared implementation. The integration
+  # account and everything after it stay pending until the gate is closed and the CRM integration
+  # is verified.
   if [[ "${AGENCY_APPLY_CRM_SETTINGS:-0}" == "1" ]]; then
-    configure_crm_settings
-    printf 'STAGE 4 native CRM Customer-creation gate closed and persisted. STAGE 5 ERPNext CRM integration enabled and verified.\n'
+    if configure_crm_settings; then
+      STAGE_CRM_STATE=passed
+      printf 'STAGE 4 native CRM Customer-creation gate closed and persisted. STAGE 5 ERPNext CRM integration enabled and verified.\n'
+    else
+      STAGE_CRM_STATE=refused
+      printf 'STAGE 4+5 the CRM gate/integration stage REFUSED. The later stages stay pending.\n' >&2
+      report_agency_activation_state
+      return 4
+    fi
   else
     printf 'STAGE 4+5 the native CRM gate and the CRM integration settings are pending: set AGENCY_APPLY_CRM_SETTINGS=1 (with AGENCY_ERPNext_COMPANY) after ERPNext setup to apply and verify them.\n' >&2
-    return 3
+    report_agency_activation_state
+    return 4
   fi
 
   # Stage 6: the dedicated integration account, created or adopted and permission-checked.
   if [[ -n "${AGENCY_INTEGRATION_USER:-}" ]]; then
-    configure_integration_user
-    printf 'STAGE 6 dedicated integration account created/adopted and permission-checked.\n'
+    if configure_integration_user; then
+      STAGE_USER_STATE=passed
+      printf 'STAGE 6 dedicated integration account created/adopted and permission-checked.\n'
+    else
+      STAGE_USER_STATE=refused
+      printf 'STAGE 6 the integration-account stage REFUSED. The credentials and the allowlist stay pending.\n' >&2
+      report_agency_activation_state
+      return 4
+    fi
   else
     printf 'STAGE 6 the dedicated integration account is pending: set AGENCY_INTEGRATION_USER and AGENCY_INTEGRATION_USER_FIRST_NAME and rerun.\n' >&2
   fi
 
   # Stage 7: the account's API credentials, generated once and handed off through the restricted
   # file, never rotated silently on a rerun.
-  if [[ -n "${AGENCY_INTEGRATION_USER:-}" ]]; then
-    configure_integration_credentials
-    printf 'STAGE 7 integration API credentials generated or already configured, handed off through the restricted file.\n'
+  if [[ "$STAGE_USER_STATE" == "passed" ]]; then
+    if configure_integration_credentials; then
+      STAGE_CREDENTIALS_STATE=passed
+      printf 'STAGE 7 integration API credentials generated or already configured, handed off through the restricted file.\n'
+    else
+      STAGE_CREDENTIALS_STATE=refused
+      printf 'STAGE 7 the credential stage REFUSED. The allowlist stays pending.\n' >&2
+      report_agency_activation_state
+      return 4
+    fi
   else
     printf 'STAGE 7 integration API credentials are pending: the integration account must exist first.\n' >&2
   fi
 
   # Stage 8: the Site-side integration-account allowlist, registered and verified through the
   # supported set-config path.
-  if [[ -n "${AGENCY_INTEGRATION_USER:-}" ]]; then
-    configure_integration_allowlist
-    printf 'STAGE 8 Site-side integration-account allowlist configured and verified.\n'
+  if [[ "$STAGE_CREDENTIALS_STATE" == "passed" ]]; then
+    if configure_integration_allowlist; then
+      STAGE_ALLOWLIST_STATE=passed
+      printf 'STAGE 8 Site-side integration-account allowlist configured and verified.\n'
+    else
+      STAGE_ALLOWLIST_STATE=refused
+      printf 'STAGE 8 the integration-allowlist stage REFUSED.\n' >&2
+      report_agency_activation_state
+      return 4
+    fi
   else
-    printf 'STAGE 8 the Site-side integration-account allowlist is pending: the integration account must exist first.\n' >&2
+    printf 'STAGE 8 the Site-side integration-account allowlist is pending: the integration credential must be established first.\n' >&2
   fi
 
   # Stages 9+10 run where the platform itself is configured, not on the provisioning host: the
   # operator stores the handed-off credential in the platform's secret store, sets the Agency
-  # connection settings, and runs the authenticated read-only verification command.
-  printf 'STAGE 9 OPERATOR ACTION REQUIRED: configure the Finance Operations Platform Agency connection (FINPLAT_AGENCY_FRAPPE__BASE_URL, FINPLAT_AGENCY_FRAPPE__INTEGRATION_USER, FINPLAT_AGENCY_FRAPPE__COMPANY, and the credential pair through the platform secret store - never in a committed file).\n'
-  printf 'STAGE 10 OPERATOR ACTION REQUIRED: run deploy/agency-site/agency_connection_check.py against the running Site to verify the authenticated, read-only connection.\n'
+  # connection settings, and runs the authenticated read-only verification command. A completed
+  # Site-side activation is NOT a verified platform connection; only the connection check's
+  # CONNECTED answer is, and this script never claims it.
+  printf 'STAGE 9 OPERATOR ACTION REQUIRED: configure the Finance Operations Platform Agency connection (FINPLAT_AGENCY_FRAPPE__BASE_URL, FINPLAT_AGENCY_FRAPPE__INTEGRATION_USER, FINPLAT_AGENCY_FRAPPE__COMPANY, and the credential through the platform secret store - FINPLAT_AGENCY_FRAPPE__SECRET_PATH or a complete direct pair - never in a committed file).\n'
+  printf 'STAGE 10 OPERATOR ACTION REQUIRED: run deploy/agency-site/agency_connection_check.py against the running Site to verify the authenticated, read-only connection. Only its CONNECTED answer (exit 0) is a verified connection.\n'
+  report_agency_activation_state
+  return $?
 }
 
 if [[ -e "$SITE_CONFIG" ]]; then
@@ -1208,8 +1286,9 @@ if [[ -e "$SITE_CONFIG" ]]; then
       exit 2
     fi
   done
-  run_agency_activation_stages
-  exit 0
+  ACTIVATION_STATUS=0
+  run_agency_activation_stages || ACTIVATION_STATUS=$?
+  exit "$ACTIVATION_STATUS"
 fi
 
 if [[ -e "$BENCH_PATH/sites/$AGENCY_SITE" ]]; then
@@ -1290,6 +1369,8 @@ PY
 # The script never invents or creates a Company. The activation stages below run in the fixed
 # safe order through the same runner the existing-Site path uses, and CRM settings remain pending
 # until explicit opt-in.
-run_agency_activation_stages
+ACTIVATION_STATUS=0
+run_agency_activation_stages || ACTIVATION_STATUS=$?
 
 printf 'Agency Bench and Site provisioning commands completed. Run validate.sh against this Site before accepting it, and complete the operator stages the runner reports as pending.\n'
+exit "$ACTIVATION_STATUS"

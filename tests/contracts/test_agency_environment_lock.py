@@ -962,9 +962,11 @@ def test_activation_stages_keep_crm_settings_pending_without_explicit_opt_in() -
     assert opt_in in runner
     assert runner.index(opt_in) < runner.index("configure_crm_settings")
     # Without the explicit opt-in the stage runner stops with its pending status instead of
-    # running the CRM settings at all.
+    # running the CRM settings at all: it reports the activation state and exits incomplete (4),
+    # never the ordinary full-success result.
     stage_region = runner.split(opt_in, 1)[1].split("# Stage 6:", 1)[0]
-    assert "return 3" in stage_region
+    assert "report_agency_activation_state" in stage_region
+    assert "return 4" in stage_region
     assert "pending" in stage_region
 
 
@@ -974,7 +976,10 @@ def test_both_provisioning_paths_run_the_same_activation_stage_runner() -> None:
     # One definition of the runner, and exactly two call sites: the existing-Site branch and the
     # new-Site branch. A stage that exists twice would be a stage whose order can drift.
     assert script.count("run_agency_activation_stages() {") == 1
-    assert script.count("run_agency_activation_stages\n") >= 2
+    # Both call sites capture the runner's status and propagate it as the script's exit code:
+    # neither path may turn an incomplete activation into exit 0.
+    assert script.count("run_agency_activation_stages || ACTIVATION_STATUS=$?") == 2
+    assert script.count('exit "$ACTIVATION_STATUS"') == 2
     existing_site_branch = script.split('if [[ -e "$SITE_CONFIG" ]]; then', 1)[1].split(
         'if [[ -e "$BENCH_PATH/sites/$AGENCY_SITE" ]]; then', 1
     )[0]
@@ -1006,10 +1011,10 @@ def test_both_provisioning_paths_call_the_same_safe_configure_function():
     assert function.index('frappe.db.get_value(\n    "CRM Settings"') < function.index(
         'settings.enabled = 1'
     )
-    calls = script.count("configure_crm_settings\n") + script.count("  configure_crm_settings")
+    calls = script.count("if configure_crm_settings; then")
     # One definition plus the one call site in the shared stage runner, which both provisioning
     # paths run: there is no second path-specific call to drift from it.
-    assert calls >= 2, "the shared activation runner must apply it"
+    assert calls == 1, "the shared activation runner must apply it"
 
 
 # -- the CRM settings console program: gate first, integration second --------------
