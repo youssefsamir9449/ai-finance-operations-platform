@@ -739,15 +739,12 @@ def test_an_ambiguous_set_of_matching_fiscal_years_is_refused() -> None:
 def test_an_incorrect_chart_of_accounts_structure_is_refused() -> None:
     # The Company carries the right template name, but the Account tree the Site actually
     # generated is not the one that template produces: the name alone proves nothing.
-    broken_roots = [
-        {"company": COMPANY, "parent_account": "", "is_group": 1, "root_type": "Asset"},
-        {"company": COMPANY, "parent_account": "", "is_group": 1, "root_type": "Liability"},
-        {"company": COMPANY, "parent_account": "", "is_group": 1, "root_type": "Income"},
-    ]
+    broken_tree = chart_accounts_for("Standard")
+    broken_tree.pop(next(i for i, row in enumerate(broken_tree) if row["account_name"] == "Cash"))
     site, error, _output = run_wizard(
         setup_complete=True,
         companies={COMPANY: company_row()},
-        accounts=broken_roots,
+        accounts=broken_tree,
     )
     assert error is not None
     assert "persisted Account tree does not match the exact ERPNext template" in str(error)
@@ -757,10 +754,13 @@ def test_an_incorrect_chart_of_accounts_structure_is_refused() -> None:
 
 @pytest.mark.parametrize("chart", ["Standard", "Standard with Numbers", "Egyptian Chart"])
 def test_the_complete_persisted_chart_matches_the_actual_selected_template(chart: str) -> None:
+    environ = dict(WIZARD_INPUTS)
+    environ["AGENCY_CHART_OF_ACCOUNTS"] = chart
     site, error, output = run_wizard(
         setup_complete=True,
         companies={COMPANY: company_row(chart_of_accounts=chart)},
         accounts=chart_accounts_for(chart),
+        environ=environ,
     )
     assert error is None, error
     assert "complete wizard configuration" in output
@@ -826,10 +826,13 @@ def test_a_material_account_tree_difference_is_refused(mutation: str, expected_f
         cash = next(row for row in rows if row["account_name"] == "Cash")
         cash["account_number"] = "1199"
 
+    environ = dict(WIZARD_INPUTS)
+    environ["AGENCY_CHART_OF_ACCOUNTS"] = chart
     site, error, _output = run_wizard(
         setup_complete=True,
         companies={COMPANY: company_row(chart_of_accounts=chart)},
         accounts=rows,
+        environ=environ,
     )
     assert error is not None
     assert expected_fact in str(error)
@@ -837,10 +840,13 @@ def test_a_material_account_tree_difference_is_refused(mutation: str, expected_f
 
 
 def test_an_unresolvable_persisted_chart_name_is_not_treated_as_standard() -> None:
+    environ = dict(WIZARD_INPUTS)
+    environ["AGENCY_CHART_OF_ACCOUNTS"] = "Unknown Chart"
     site, error, _output = run_wizard(
         setup_complete=True,
         companies={COMPANY: company_row(chart_of_accounts="Unknown Chart")},
         accounts=chart_accounts_for("Standard"),
+        environ=environ,
     )
     assert error is not None
     assert "cannot be resolved by the pinned ERPNext chart resolver" in str(error)
