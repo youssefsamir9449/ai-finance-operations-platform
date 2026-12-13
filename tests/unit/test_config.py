@@ -144,6 +144,102 @@ def test_env_prefix_and_nesting(monkeypatch):
     assert settings.integration_states()["agency_frappe"] is IntegrationState.CONFIGURED
 
 
+@pytest.mark.parametrize("environment", [Environment.STAGING, Environment.PRODUCTION])
+def test_deployed_agency_url_and_company_without_credentials_are_invalid(environment):
+    settings = Settings(
+        environment=environment,
+        agency_frappe={
+            "base_url": "https://agency.frappe.test",
+            "company": "Agency Studio LLC",
+            "integration_user": "finplat-agency@example.test",
+        },  # type: ignore[arg-type]
+    )
+    report = settings.readiness()
+    assert report.states["agency_frappe"] == "invalid"
+    assert "agency_frappe" in report.required_missing
+    with pytest.raises(ConfigurationError) as exc:
+        settings.validate_for_environment()
+    assert "explicit credential source" in str(exc.value)
+
+
+@pytest.mark.parametrize("environment", [Environment.STAGING, Environment.PRODUCTION])
+def test_deployed_agency_direct_credentials_require_explicit_policy_opt_in(environment):
+    values = {
+        "base_url": "https://agency.frappe.test",
+        "api_key": "integration-key",
+        "api_secret": "integration-secret",
+        "company": "Agency Studio LLC",
+        "integration_user": "finplat-agency@example.test",
+    }
+    settings = Settings(
+        environment=environment,
+        agency_frappe=values,  # type: ignore[arg-type]
+    )
+    assert settings.integration_states()["agency_frappe"] is IntegrationState.INVALID
+
+    permitted = Settings(
+        environment=environment,
+        agency_frappe={**values, "allow_direct_credentials": True},  # type: ignore[arg-type]
+    )
+    assert permitted.integration_states()["agency_frappe"] is IntegrationState.CONFIGURED
+
+
+@pytest.mark.parametrize("environment", [Environment.STAGING, Environment.PRODUCTION])
+def test_deployed_agency_secret_path_requires_a_configured_openbao_connection(environment):
+    settings = Settings(
+        environment=environment,
+        agency_frappe={
+            "base_url": "https://agency.frappe.test",
+            "secret_path": "platform/agency-frappe",
+            "company": "Agency Studio LLC",
+            "integration_user": "finplat-agency@example.test",
+        },  # type: ignore[arg-type]
+    )
+    assert settings.integration_states()["agency_frappe"] is IntegrationState.INVALID
+    assert "agency_frappe" in settings.readiness().required_missing
+
+
+@pytest.mark.parametrize("environment", [Environment.STAGING, Environment.PRODUCTION])
+def test_deployed_agency_secret_path_requires_a_designated_integration_identity(environment):
+    settings = Settings(
+        environment=environment,
+        agency_frappe={
+            "base_url": "https://agency.frappe.test",
+            "secret_path": "platform/agency-frappe",
+            "company": "Agency Studio LLC",
+        },  # type: ignore[arg-type]
+        openbao={"base_url": "https://bao.test", "token": "token"},
+    )
+    assert settings.integration_states()["agency_frappe"] is IntegrationState.INVALID
+
+
+def test_local_agency_without_a_credential_source_remains_optional():
+    settings = Settings(
+        environment=Environment.LOCAL,
+        agency_frappe={
+            "base_url": "https://agency.frappe.test",
+            "company": "Agency Studio LLC",
+        },  # type: ignore[arg-type]
+    )
+    # Local composition stays flexible; the deployment policy is applied only in Staging/Production.
+    assert settings.integration_states()["agency_frappe"] is IntegrationState.CONFIGURED
+
+
+def test_an_empty_direct_secret_does_not_count_as_a_credential_source():
+    settings = Settings(
+        environment=Environment.PRODUCTION,
+        agency_frappe={
+            "base_url": "https://agency.frappe.test",
+            "api_key": "integration-key",
+            "api_secret": "   ",
+            "company": "Agency Studio LLC",
+            "integration_user": "finplat-agency@example.test",
+        },  # type: ignore[arg-type]
+        openbao={"base_url": "https://bao.test", "token": "token"},
+    )
+    assert settings.integration_states()["agency_frappe"] is IntegrationState.INVALID
+
+
 def test_production_requires_the_agency_frappe_connection():
     settings = Settings(environment=Environment.PRODUCTION)
     report = settings.readiness()
