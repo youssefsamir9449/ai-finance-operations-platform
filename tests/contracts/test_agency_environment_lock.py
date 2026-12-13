@@ -332,8 +332,8 @@ def test_provisioning_enforces_platform_and_live_redis_before_site_creation() ->
     assert script.index(platform) < script.index(init)
     assert redis in script
     assert script.index(redis) < script.index(site_create)
-    assert 'print(env["services"]["redis"]["version"])' in script
-    assert 'env["services"]["cache"]["version"]' not in script
+    assert 'print(env["services"]["cache"]["version"])' in script
+    assert 'env["services"]["redis"]["version"]' not in script
 
 
 def test_new_site_crm_settings_remain_pending_without_explicit_opt_in() -> None:
