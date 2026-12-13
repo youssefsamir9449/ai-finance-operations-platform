@@ -194,6 +194,26 @@ settings.create_customer_on_status_change = 0
 settings.is_erpnext_in_different_site = 0
 settings.save(ignore_permissions=True)
 frappe.db.commit()
+
+# ERPNext's own CRM Settings carries the gate that actually closes the CRM's native Sales Order and
+# Quotation Customer-creation paths: erpnext.crm.frappe_crm_api.create_customer runs
+# validate_frappe_crm_sync() first, which throws while enable_frappe_crm_data_synchronization is
+# clear. The CRM app's checkbox above does not gate those paths (pinned crm@b625726a,
+# erpnext@316a03a). The gate's pinned default is already clear; it is written explicitly so the
+# recorded state is deliberate, and asserted so a Site that cannot hold it is refused here rather
+# than silently able to create a second Customer.
+erpnext_sync = frappe.get_single("CRM Settings")
+erpnext_sync.enable_frappe_crm_data_synchronization = 0
+erpnext_sync.save(ignore_permissions=True)
+frappe.db.commit()
+
+erpnext_sync = frappe.get_single("CRM Settings")
+if int(erpnext_sync.enable_frappe_crm_data_synchronization or 0) != 0:
+    raise RuntimeError(
+        "ERPNext's CRM Settings.enable_frappe_crm_data_synchronization must stay clear: "
+        "it is the gate that stops the CRM's native Sales Order and Quotation paths from "
+        "creating an ERPNext Customer of their own."
+    )
 PY
 }
 

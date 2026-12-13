@@ -192,6 +192,18 @@ CRM hooks or implement Customer Lifecycle logic. On an existing Site, the settin
 the explicit `AGENCY_APPLY_CRM_SETTINGS=1` opt-in. No database is dropped, overwritten, or
 recreated.
 
+The same opt-in step also clears ERPNext's own `CRM Settings
+.enable_frappe_crm_data_synchronization` and asserts it is clear. That setting is the control that
+actually closes the CRM's native Sales Order and Quotation Customer-creation paths at the pinned
+revisions: every native create funnels into `erpnext.crm.frappe_crm_api.create_customer`, whose
+`validate_frappe_crm_sync()` throws while the gate is clear, whereas
+`create_customer_on_status_change=0` gates only the Deal status-change hook. The gate's pinned
+default is already clear; it is written explicitly so the recorded state is deliberate, and the
+run refuses to continue if a Site cannot hold it. The operational cost is intentional and
+documented: a Sales Order for a Deal the platform never provisioned is refused by the Site
+instead of silently creating a Customer, so the operator picks an existing Customer or the
+platform provisions one first.
+
 ### Real Site validation
 
 Start the Bench web server, then run [validate.sh](validate.sh) with the Site URL and Company:
@@ -210,8 +222,13 @@ definitions, checks cache/queue/Socket.IO topology, PINGs each required endpoint
 running Redis versions and live persistence settings, and only then verifies all three app Git
 SHAs and the Agency Site's installed-app list. Through the live Site database connection it also verifies the MariaDB server version and its
 required charset, collation and server settings. It then checks the required CRM DocTypes, Python
-imports, CRM Deal event registration, the `/crm` route rule, the exact approved `ERPNext CRM Settings`
-values, and an HTTP response from the running CRM route. It is read-only.
+imports, CRM Deal and Sales Order event registration, the `/crm` route rule, the exact approved
+`ERPNext CRM Settings` values, ERPNext's own `CRM Settings
+.enable_frappe_crm_data_synchronization` staying clear (the native Customer-creation gate), and the
+required CRM link and platform identity custom fields with their types and unique flags -
+`CRM Deal.erpnext_customer`, `Customer.crm_deal`, `Quotation.crm_deal`,
+`Customer.platform_crm_organization`, `Customer.platform_crm_contact` and the platform's operation-key
+fields - and an HTTP response from the running CRM route. It is read-only.
 It does not create CRM records or mutate customer data.
 
 ### What is not locked

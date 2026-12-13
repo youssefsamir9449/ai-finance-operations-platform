@@ -171,6 +171,14 @@ deal_updates = deal_hooks.get("on_update", [])
 if "crm.fcrm.doctype.erpnext_crm_settings.erpnext_crm_settings.create_customer_in_erpnext" not in deal_updates:
     raise RuntimeError("CRM Deal customer hook was not registered by the installed CRM app")
 
+# The Sales Order fallback hook is present too, and create_customer_on_status_change=0 does not
+# disable it (pinned crm@b625726a): its create is closed by ERPNext's own CRM Settings gate below,
+# and a Site where that hook is missing is a Site the expectation was not checked on.
+so_hooks = hooks.get("Sales Order", {})
+so_validators = so_hooks.get("before_validate", [])
+if "crm.fcrm.doctype.erpnext_crm_settings.erpnext_crm_settings.create_customer_on_sales_order" not in so_validators:
+    raise RuntimeError("Sales Order customer hook was not registered by the installed CRM app")
+
 routes = frappe.get_hooks("website_route_rules")
 if not any(
     isinstance(rule, dict)
@@ -197,7 +205,64 @@ expected = {
 if actual != expected:
     raise RuntimeError(f"Unexpected ERPNext CRM Settings: {actual!r}; expected {expected!r}")
 
-print("PASS CRM DocTypes, Python imports, registered hooks, /crm route and ERPNext CRM Settings")
+# ERPNext's own CRM Settings is the gate that closes the Sales Order and Quotation paths the CRM
+# checkbox cannot: erpnext.crm.frappe_crm_api.create_customer runs validate_frappe_crm_sync()
+# first, which throws while enable_frappe_crm_data_synchronization is clear. A Site with the gate
+# open fails validation here instead of provisioning silently-unsafe native Customer creation.
+if not frappe.db.exists("DocType", "CRM Settings"):
+    raise RuntimeError("ERPNext CRM Settings DocType is missing; ERPNext is not fully installed")
+erpnext_sync = frappe.get_single("CRM Settings")
+if int(erpnext_sync.enable_frappe_crm_data_synchronization or 0) != 0:
+    raise RuntimeError(
+        "ERPNext's CRM Settings.enable_frappe_crm_data_synchronization is enabled, so the CRM's "
+        "native Sales Order and Quotation paths can create an ERPNext Customer of their own; "
+        "clear it so the platform is the only creation authority"
+    )
+
+
+def require_custom_field(doctype, fieldname, *, unique=False):
+    rows = frappe.get_all(
+        "Custom Field",
+        filters={"dt": doctype, "fieldname": fieldname},
+        fields=["fieldtype", "unique"],
+        limit=2,
+    )
+    if not rows:
+        raise RuntimeError(
+            f"Required custom field {doctype}.{fieldname} is missing; see "
+            "docs/integrations/frappe-crm.md and docs/integrations/erpnext.md for the definitions "
+            "the platform depends on"
+        )
+    if len(rows) > 1:
+        raise RuntimeError(f"More than one {doctype}.{fieldname} custom field exists")
+    row = rows[0]
+    if row.fieldtype != "Data":
+        raise RuntimeError(
+            f"{doctype}.{fieldname} must be a Data field, not {row.fieldtype!r}: the CRM's own "
+            "crm_deal and erpnext_customer links are Data fields, and the platform's identity "
+            "fields match them"
+        )
+    if unique and not int(row.unique or 0):
+        raise RuntimeError(
+            f"{doctype}.{fieldname} must be unique: it is a legal-identity field, and the unique "
+            "index is the control that makes two Customers for one identity impossible"
+        )
+
+
+# The platform's Deal identity and reconciliation fields on the CRM side.
+require_custom_field("CRM Deal", "platform_opportunity_id", unique=True)
+require_custom_field("CRM Deal", "platform_operation_key")
+# The link fields the CRM app creates when its ERPNext integration is enabled, and which the
+# platform's reciprocal-verification reads and writes.
+require_custom_field("CRM Deal", "erpnext_customer")
+require_custom_field("Customer", "crm_deal")
+require_custom_field("Quotation", "crm_deal")
+# The platform's legal-identity and reconciliation fields on the ERPNext side.
+require_custom_field("Customer", "platform_crm_organization", unique=True)
+require_custom_field("Customer", "platform_crm_contact", unique=True)
+require_custom_field("Customer", "platform_operation_key", unique=True)
+
+print("PASS CRM DocTypes, Python imports, registered hooks, /crm route, ERPNext CRM Settings, the native Customer-creation gate and the custom fields the platform depends on")
 PY
 
 HTTP_STATUS="$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' --max-time 15 --header "Host: $AGENCY_SITE" "${AGENCY_BASE_URL%/}/crm")"
