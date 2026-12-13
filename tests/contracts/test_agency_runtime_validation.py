@@ -254,3 +254,25 @@ def test_configured_port_must_match_bench_redis_conf(tmp_path: Path) -> None:
               "redis_socketio": "redis://127.0.0.1:13300"}
     with pytest.raises(runtime.RuntimeValidationError, match="cache port"):
         check_redis(bench_fixture(tmp_path, values))
+
+def test_rediss_enforces_tls_1_2_or_newer(monkeypatch: pytest.MonkeyPatch) -> None:
+    class FakeTLSContext:
+        minimum_version = runtime.ssl.TLSVersion.MINIMUM_SUPPORTED
+
+        def wrap_socket(self, sock: object, *, server_hostname: str) -> object:
+            assert server_hostname == "127.0.0.1"
+            assert self.minimum_version == runtime.ssl.TLSVersion.TLSv1_2
+            return sock
+
+    context = FakeTLSContext()
+    monkeypatch.setattr(runtime.ssl, "create_default_context", lambda: context)
+    connection = object()
+
+    result = runtime._connect(
+        runtime._endpoint("rediss://127.0.0.1:16379", "redis_cache"),
+        lambda address, timeout: connection,
+    )
+
+    assert result is connection
+    assert context.minimum_version == runtime.ssl.TLSVersion.TLSv1_2
+
