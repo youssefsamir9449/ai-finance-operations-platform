@@ -40,7 +40,10 @@ the reverse link keeps naming the Deal that created it.
 **Everything is validated before anything is written.** The Deal's identity, the registry binding,
 any Customer the Deal or the registry already names, the Customer's own record (type and identity
 fields), its originating Deal, and that Deal's back-reference are all checked first, so a run that
-must fail fails before it has changed a single record. Then the writes happen in one order -
+must fail fails before it has changed a single record. The Site must also prove, before any write,
+that it can record and atomically claim an origin: a Customer whose `crm_deal` field or claim
+endpoint is missing cannot be provisioned, because there is no fallback that assumes the current
+Deal already is the persisted origin. Then the writes happen in one order -
 Customer, its links, the Deal's link, the registry last - and each one is read back, so a binding
 never claims a link the Site does not hold and a retry after a partial failure reconciles what
 exists instead of creating more. A missing reciprocal reference is repaired only after the identity
@@ -152,8 +155,10 @@ class CustomerLifecycle:
         organization_name = (organization or "").strip()
         requested_customer = (customer_name or "").strip()
 
-        # 0. The Site must be configured so no native CRM path can create a Customer of its own.
+        # 0. The Site must be configured so no native CRM path can create a Customer of its own,
+        #    and must be able to record and atomically claim the origin this run establishes.
         self._require_settings()
+        self._require_origin_capability()
 
         # 1. The Deal decides the legal identity, and every existing relationship is validated
         #    before anything is written.
@@ -198,6 +203,24 @@ class CustomerLifecycle:
                 "ERPNext's own CRM Settings has enable_frappe_crm_data_synchronization enabled, so "
                 "the CRM's Sales Order and Quotation paths can create an ERPNext Customer of their "
                 "own; clear that setting so the platform is the only creation authority"
+            )
+
+    def _require_origin_capability(self) -> None:
+        """Refuse before any write unless the Site can record and atomically claim an origin.
+
+        The originating Deal is established through the Site-side claim and nowhere else, so a
+        Site whose Customer carries no `crm_deal` field cannot onboard a customer at all:
+        proceeding would create a Customer the platform could never prove came from this Deal,
+        and assuming the current Deal already is the persisted origin is exactly the fallback
+        this refusal exists to make impossible. A capability probe that could not be taken
+        fails on its own and is never read as "the field is absent".
+        """
+        if not self._agency.customer_deal_link_supported():
+            raise CustomerLifecycleBlocked(
+                "this Site's Customer has no crm_deal field, so the originating Deal can be "
+                "neither recorded nor atomically claimed; the platform does not assume the "
+                "current Deal is the persisted origin, so no customer is provisioned - install "
+                "the CRM link fields and the staging extension the deployment documents require"
             )
 
     def _legal_identity(
@@ -457,7 +480,10 @@ class CustomerLifecycle:
         an empty `crm_deal` and each overwrite the other's origin. The claim answers with the
         persisted origin - this request's Deal, the Deal a concurrent request committed first, or
         the origin an earlier run established on a repeat - and it never replaces an origin that
-        exists.
+        exists. It is the sole origin assignment authority: a Site that cannot run it - a missing
+        `crm_deal` capability, a missing endpoint, a refusal - stops the operation here, and there
+        is no code path in this class that treats the current Deal as the origin without the
+        Site's confirmation.
 
         A claim that returns this request's Deal is done. A claim that returns another Deal is a
         concurrent winner of the same legal Customer, not a conflict: the winning Deal is read from
@@ -468,8 +494,6 @@ class CustomerLifecycle:
         identity is proven; a reference naming a different Customer is a refusal, because
         overwriting it would attach the Deal to a Customer it does not name.
         """
-        if not self._agency.customer_deal_link_supported():
-            return deal
         claim = self._agency.claim_customer_origin(customer, deal)
         if claim.origin == deal:
             return claim.origin

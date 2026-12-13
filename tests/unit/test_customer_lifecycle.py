@@ -723,7 +723,7 @@ class _RefusesTheDealProbe(FakeFrappeSite):
 
 
 def test_a_permission_refusal_on_the_deal_probe_stops_provisioning_before_any_write(tmp_path):
-    """The Organization lookup succeeds, the deal probe is refused, and nothing is written."""
+    """The origin-capability probe is taken first; a refusal of it stops everything."""
     fake = _populate(_RefusesTheDealProbe())
     fake.rows[CUSTOMER].append(
         {"customer_type": "Company", 
@@ -738,12 +738,12 @@ def test_a_permission_refusal_on_the_deal_probe_stops_provisioning_before_any_wr
     with pytest.raises(ForbiddenError):
         provision(fake, registry)
 
-    # The Organization identity lookup ran and returned the Customer.
-    reads = identity_reads(fake)
-    assert any(CUSTOMER_ORGANIZATION_FIELD in read for read in reads)
-    # The deal probe was attempted and answered 403; it was not read as "the field is absent".
+    # The capability probe was the first thing the lifecycle asked the Site, and it was answered
+    # 403: a probe that cannot be taken is never read as "the field is absent".
     assert fake.refused_probes
-    # Nothing was written, created or rewritten.
+    # No identity lookup, no write, nothing else happened: the gate is before every read that
+    # could have adopted a Customer and every write that could have changed one.
+    assert identity_reads(fake) == []
     assert customer_writes(fake) == []
     rows = customer_rows(fake)
     assert [str(row["name"]) for row in rows] == ["CUST-NEW"]
@@ -771,8 +771,14 @@ class _LacksTheDealField(FakeFrappeSite):
         return super().handle(request)
 
 
-def test_a_site_that_lacks_the_deal_field_still_onboards_by_organization_identity(tmp_path):
-    """An existing Customer is adopted when Frappe rejects only the crm_deal metadata field."""
+def test_a_site_that_lacks_the_deal_field_refuses_provisioning_without_a_fallback(tmp_path):
+    """No crm_deal capability means no onboarding: the current Deal is never assumed the origin.
+
+    The old behavior let a Site without the field onboard anyway and recorded the current Deal as
+    the origin in the registry without the Site ever confirming it. The atomic claim is now the
+    sole origin authority, so a Site that cannot run it is refused before a single record is
+    changed, and the registry never claims an origin the Site does not hold.
+    """
     fake = _populate(_LacksTheDealField())
     fake.rows[CUSTOMER].append(
         {"customer_type": "Company", 
@@ -783,27 +789,27 @@ def test_a_site_that_lacks_the_deal_field_still_onboards_by_organization_identit
     )
     registry = registry_with_customer(tmp_path)
 
-    returned = provision(fake, registry)
+    with pytest.raises(CustomerLifecycleBlocked) as refused:
+        provision(fake, registry)
 
-    rows = customer_rows(fake)
-    assert len(rows) == 1
-    assert rows[0]["name"] == "CUST-NEW"
-    assert rows[0][CUSTOMER_ORGANIZATION_FIELD] == ORGANIZATION
-    assert returned.agency.erpnext_customer == "CUST-NEW"
+    assert "crm_deal" in str(refused.value)
+    # The probe was taken and the Site positively said the field is not there.
     assert fake.missing_field_probes
     assert all(json.loads(fields) == ["name", "crm_deal"] for fields in fake.missing_field_probes)
-    assert any(CUSTOMER_ORGANIZATION_FIELD in read for read in identity_reads(fake))
-    # No reverse Customer.crm_deal field exists, so no Customer-side write is attempted.
-    assert rows[0].get("crm_deal") in (None, "")
+    # Nothing was written: the refusal happens before the Customer could be adopted, linked or
+    # created, so there is no orphan Customer and no half-linked Deal.
+    assert customer_writes(fake) == []
     assert not any(
-        method == "PUT" and path.startswith(f"/api/resource/{CUSTOMER}/")
-        for method, path, _params, _payload in fake.requests
+        method in {"POST", "PUT"} for method, path, _params, _payload in fake.requests
     )
-    assert deal_row(fake)[ERP_NEXT_CUSTOMER_FIELD] == "CUST-NEW"
-    # The Deal and persistent registry agree on the adopted Customer.
-    assert registry.get(CUSTOMER_ID) == returned
-    assert registry.get(CUSTOMER_ID).agency.erpnext_customer == "CUST-NEW"
-    assert registry.get(CUSTOMER_ID).agency.crm_deal == DEAL
+    rows = customer_rows(fake)
+    assert [str(row["name"]) for row in rows] == ["CUST-NEW"]
+    assert rows[0].get("crm_deal") in (None, "")
+    assert deal_row(fake).get(ERP_NEXT_CUSTOMER_FIELD) in (None, "")
+    # The registry records no binding for a relationship the Site cannot hold.
+    recorded = registry.get(CUSTOMER_ID).agency
+    assert recorded.erpnext_customer == ""
+    assert recorded.crm_deal == ""
 
 
 # -- 11: the competing CRM hook is refused -----------------------------
