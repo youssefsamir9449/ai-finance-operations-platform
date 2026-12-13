@@ -394,6 +394,7 @@ complete_agency_setup() {
 import os
 import re
 import sys
+from datetime import date
 
 import frappe
 
@@ -429,6 +430,16 @@ if timezone:
         raise RuntimeError(
             f"the requested timezone {timezone!r} is not in the pinned Frappe Setup Wizard options"
         )
+if chart:
+    chart_resolver = frappe.get_attr(
+        "erpnext.accounts.doctype.account.chart_of_accounts.chart_of_accounts.get_chart"
+    )
+    resolved_chart = chart_resolver(chart)
+    if not isinstance(resolved_chart, dict) or not resolved_chart:
+        raise RuntimeError(
+            f"the requested chart template {chart!r} cannot be resolved by the pinned ERPNext "
+            "chart resolver; the Setup Wizard will not be invoked"
+        )
 expected_language_code = None
 if language:
     language_row = frappe.db.get_value(
@@ -449,8 +460,15 @@ if language:
     expected_language_code = str(language_row["language_code"])
 
 for label, value in (("fy_start_date", fy_start), ("fy_end_date", fy_end)):
-    if value is not None and not re.match(r"^\d{4}-\d{2}-\d{2}$", value):
-        raise RuntimeError(f"{label} must be an explicit YYYY-MM-DD date, not {value!r}")
+    if value is not None:
+        try:
+            parsed_date = date.fromisoformat(value)
+        except ValueError:
+            raise RuntimeError(
+                f"{label} must be a real calendar date in YYYY-MM-DD format"
+            ) from None
+        if parsed_date.isoformat() != value:
+            raise RuntimeError(f"{label} must be an explicit YYYY-MM-DD date, not {value!r}")
 
 setup_complete = bool(frappe.is_setup_complete())
 companies = [str(row.get("name")) for row in frappe.get_all("Company", fields=["name"])]
@@ -512,10 +530,10 @@ def _verify_setup(expect_setup_complete):
     if fy_end:
         fy_filters["year_end_date"] = fy_end
     fiscal_years = frappe.get_all("Fiscal Year", filters=fy_filters, fields=["name"])
-    if len(fiscal_years) > 1:
+    if len(fiscal_years) > 1 and fy_start and fy_end:
         raise RuntimeError(
             f"more than one enabled Fiscal Year matches the configured period "
-            f"({fy_start or '...'} to {fy_end or '...'}): {sorted(str(r.get('name')) for r in fiscal_years)}. "
+            f"({fy_start} to {fy_end}): {sorted(str(r.get('name')) for r in fiscal_years)}. "
             "An ambiguous accounting period is reconciled by hand, never chosen between."
         )
     if not fiscal_years:
@@ -1429,9 +1447,10 @@ SITE_CONFIG="$BENCH_PATH/sites/$AGENCY_SITE/site_config.json"
 # connection (the connection check's CONNECTED answer) are three different states, and a pending
 # or refused stage is never allowed to masquerade as an earlier one.
 #
-# Stage states: passed | pending | refused. A stage that was never attempted because an earlier
-# mandatory stage was refused or pending is reported as pending, and the stage that refused is
-# reported as refused. Stages 9 and 10 run where the platform itself is configured, not on the
+# Stage states: passed | passed_with_unverified_configuration | pending | refused. A stage that
+# was only partially verified is preserved as its own state and blocks every dependent stage.
+# A stage never attempted because an earlier stage was partial, refused or pending stays pending.
+# Stages 9 and 10 run where the platform itself is configured, not on the
 # provisioning host, so this script can only report them as operator actions - never as done.
 #
 # Exit codes (the whole script's contract):
