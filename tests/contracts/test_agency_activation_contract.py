@@ -1020,8 +1020,11 @@ def test_a_generation_the_site_did_not_persist_is_never_reported_as_delivered(tm
     _output, error = run_credentials_program(site, handoff=str(handoff))
     assert error is not None
     assert "did not persist" in str(error)
-    # The handoff file was never written for a credential the Site did not keep.
-    assert not handoff.exists()
+    # No credential was delivered for a key the Site did not keep: the pre-opened handoff
+    # target stays empty (it was proven safe before the generation, and the secret never
+    # reached it).
+    assert handoff.read_text(encoding="utf-8") == ""
+    assert stat_mode(handoff) == 0o600
 
 
 def test_a_lingering_handoff_file_is_reported_as_an_operator_action(tmp_path: Path) -> None:
@@ -1031,6 +1034,87 @@ def test_a_lingering_handoff_file_is_reported_as_an_operator_action(tmp_path: Pa
     output, error = run_credentials_program(site, handoff=str(handoff))
     assert error is None, error
     assert "still present" in output
+
+
+# -- the handoff file is safe before any secret byte is written -----------------------
+
+
+def test_an_existing_handoff_file_with_mode_0644_is_refused_without_writing(tmp_path: Path) -> None:
+    site = FakeCredentialsFrappe(existing_key=None)
+    handoff = tmp_path / "agency-integration-credential.json"
+    handoff.write_text("operator evidence: previous content", encoding="utf-8")
+    handoff.chmod(0o644)
+    output, error = run_credentials_program(site, handoff=str(handoff))
+    assert error is not None
+    assert "0o644" in str(error)
+    assert "refused rather than written" in str(error)
+    # The refusal left the file untouched: no credential and no truncation.
+    assert handoff.read_text(encoding="utf-8") == "operator evidence: previous content"
+    assert stat_mode(handoff) == 0o644
+    assert "the-new-api-secret" not in output and "the-new-api-key" not in output
+
+
+def test_an_existing_handoff_file_with_mode_0666_is_refused_without_writing(tmp_path: Path) -> None:
+    site = FakeCredentialsFrappe(existing_key=None)
+    handoff = tmp_path / "agency-integration-credential.json"
+    handoff.write_text("operator evidence: previous content", encoding="utf-8")
+    handoff.chmod(0o666)
+    _output, error = run_credentials_program(site, handoff=str(handoff))
+    assert error is not None
+    assert "0o666" in str(error)
+    assert handoff.read_text(encoding="utf-8") == "operator evidence: previous content"
+
+
+def test_a_symlinked_handoff_path_is_refused_and_the_target_is_untouched(tmp_path: Path) -> None:
+    site = FakeCredentialsFrappe(existing_key=None)
+    target = tmp_path / "the-real-file"
+    target.write_text("operator evidence: target content", encoding="utf-8")
+    target.chmod(0o600)
+    link = tmp_path / "agency-integration-credential.json"
+    link.symlink_to(target)
+    _output, error = run_credentials_program(site, handoff=str(link))
+    assert error is not None
+    assert "symbolic link" in str(error)
+    # Neither the link nor the file it points at received a credential.
+    assert target.read_text(encoding="utf-8") == "operator evidence: target content"
+    assert site.generated_for == []
+
+
+def test_a_non_regular_handoff_file_is_refused_without_writing(tmp_path: Path) -> None:
+    site = FakeCredentialsFrappe(existing_key=None)
+    handoff = tmp_path / "agency-integration-credential.fifo"
+    os.mkfifo(handoff)
+    _output, error = run_credentials_program(site, handoff=str(handoff))
+    assert error is not None
+    assert "not a restricted regular file" in str(error)
+    assert site.generated_for == []
+
+
+def test_rotation_with_an_already_safe_handoff_file_rewrites_it_in_place(tmp_path: Path) -> None:
+    site = FakeCredentialsFrappe(existing_key="the-existing-api-key")
+    handoff = tmp_path / "agency-integration-credential.json"
+    handoff.write_text('{"api_key": "old", "api_secret": "old-secret"}', encoding="utf-8")
+    handoff.chmod(0o600)
+    output, error = run_credentials_program(site, handoff=str(handoff), rotate="1")
+    assert error is None, error
+    assert "existing file" in output
+    assert stat_mode(handoff) == 0o600
+    pair = json.loads(handoff.read_text(encoding="utf-8"))
+    assert pair == {"api_key": "the-new-api-key", "api_secret": "the-new-api-secret"}
+    # The credential never reached stdout or the failure surface.
+    assert "the-new-api-secret" not in output
+
+
+def test_no_handoff_refusal_message_carries_the_credential(tmp_path: Path) -> None:
+    for mode in (0o644, 0o666, 0o640):
+        site = FakeCredentialsFrappe(existing_key=None)
+        handoff = tmp_path / f"handoff-{oct(mode)}.json"
+        handoff.write_text("{}", encoding="utf-8")
+        handoff.chmod(mode)
+        _output, error = run_credentials_program(site, handoff=str(handoff))
+        assert error is not None
+        assert "the-new-api-key" not in str(error)
+        assert "the-new-api-secret" not in str(error)
 
 
 # -- the deployment script's own boundaries ------------------------------------------

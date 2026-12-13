@@ -796,6 +796,7 @@ configure_integration_credentials() {
   fi
   export AGENCY_INTEGRATION_USER AGENCY_CREDENTIAL_HANDOFF_FILE AGENCY_ROTATE_INTEGRATION_CREDENTIALS
   bench --site "$AGENCY_SITE" console <<'PY'
+import errno
 import json
 import os
 import stat
@@ -815,29 +816,114 @@ if not frappe.db.exists("User", user):
 existing_key = frappe.db.get_value("User", user, "api_key")
 
 
-def write_handoff(pair):
+def open_safe_handoff():
+    """Open the handoff target and prove it safe BEFORE any credential exists to write to it.
+
+    The open flags make the file itself safe before any credential byte is written: O_NOFOLLOW
+    refuses a symbolic link where the platform supports it, O_NONBLOCK keeps the open from
+    blocking on a FIFO that was raced into the handoff path, and a brand-new file is created
+    0600 by the open itself (O_CREAT|O_EXCL), so the restrictive mode is in force from the
+    moment the file exists rather than from a chmod after the secret is already in it. An
+    existing file is validated through its opened descriptor: os.open's mode cannot tighten an
+    existing file's permissions, so a file that does not already hold them is refused, not
+    written through. O_TRUNC is deliberately never passed on the validation open: an unsafe
+    file must not be truncated, because truncation destroys the operator's evidence before the
+    refusal is reported.
+    """
     if not handoff_path:
         raise RuntimeError(
             "generating the integration credential requires AGENCY_CREDENTIAL_HANDOFF_FILE: an "
             "absolute path outside the repository and the Bench, in an existing directory, where "
             "the pair is delivered to the operator with mode 0600"
         )
-    descriptor = os.open(
-        handoff_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600
-    )
-    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-        handle.write(json.dumps({"api_key": pair["api_key"], "api_secret": pair["api_secret"]}))
-    os.chmod(handoff_path, 0o600)
-    information = os.stat(handoff_path)
-    if stat.S_IMODE(information.st_mode) != 0o600:
-        raise RuntimeError(
-            f"the credential handoff file {handoff_path} has mode "
-            f"{oct(stat.S_IMODE(information.st_mode))}; it must be 0600"
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    nonblock = getattr(os, "O_NONBLOCK", 0)
+    try:
+        descriptor = os.open(
+            handoff_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow | nonblock, 0o600
         )
+        state = "created"
+    except FileExistsError:
+        if not nofollow and os.path.islink(handoff_path):
+            raise RuntimeError(
+                f"the credential handoff file {handoff_path} is a symbolic link; a credential "
+                "is never written through one"
+            )
+        try:
+            descriptor = os.open(handoff_path, os.O_WRONLY | nofollow | nonblock)
+        except OSError as exc:
+            raise _handoff_open_refusal(exc) from exc
+        state = "existing"
+    except OSError as exc:
+        raise _handoff_open_refusal(exc) from exc
+    information = os.fstat(descriptor)
+    problems = []
+    if not stat.S_ISREG(information.st_mode):
+        problems.append("is not a regular file")
+    if stat.S_IMODE(information.st_mode) != 0o600:
+        problems.append(f"has mode {oct(stat.S_IMODE(information.st_mode))}, not 0600")
+    if information.st_uid != os.getuid():
+        problems.append(
+            f"belongs to uid {information.st_uid}, not the provisioning uid {os.getuid()}"
+        )
+    if problems:
+        os.close(descriptor)
+        raise RuntimeError(
+            f"the credential handoff file {handoff_path} " + "; ".join(problems)
+            + "; an unsafe handoff target is refused rather than written"
+        )
+    return descriptor, state
+
+
+def _handoff_open_refusal(exc):
+    """A handoff target that cannot be opened for writing is a refusal, never a traceback."""
+    if getattr(exc, "errno", None) == errno.ELOOP:
+        return RuntimeError(
+            f"the credential handoff file {handoff_path} is a symbolic link; a credential is "
+            "never written through one"
+        )
+    if getattr(exc, "errno", None) == errno.EISDIR:
+        return RuntimeError(
+            f"the credential handoff file {handoff_path} is a directory, not a restricted file "
+            "a credential can be handed off through"
+        )
+    if getattr(exc, "errno", None) == errno.ENXIO:
+        return RuntimeError(
+            f"the credential handoff file {handoff_path} cannot be opened for writing; it is "
+            "not a restricted regular file a credential can be handed off through"
+        )
+    return RuntimeError(
+        f"the credential handoff file {handoff_path} could not be opened for writing: {exc}"
+    )
+
+
+def deliver_handoff(descriptor, payload, state):
+    """Write the credential through the descriptor that was already proven safe."""
+    # The file is proven safe on this descriptor. Truncation happens through the same descriptor
+    # so no second open can race the validation that was just made.
+    os.ftruncate(descriptor, 0)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+        handle.write(payload)
+        handle.flush()
+        os.fsync(handle.fileno())
+        # The final mode and shape are verified on the opened descriptor, not by re-statting the
+        # path: the descriptor is the file the credential was actually written to.
+        final = os.fstat(handle.fileno())
+        if not stat.S_ISREG(final.st_mode) or stat.S_IMODE(final.st_mode) != 0o600:
+            raise RuntimeError(
+                f"the credential handoff file {handoff_path} did not stay a regular file with "
+                "mode 0600 while the credential was written"
+            )
     print(
         f"PASS integration credential handoff written to {handoff_path} "
-        f"(mode 0600, owner uid {information.st_uid})"
+        f"({state} file, mode 0600, owner uid {final.st_uid})"
     )
+
+
+def write_handoff(pair):
+    descriptor, state = open_safe_handoff()
+    payload = json.dumps({"api_key": pair["api_key"], "api_secret": pair["api_secret"]})
+    deliver_handoff(descriptor, payload, state)
 
 
 if existing_key and not rotate_requested:
@@ -860,26 +946,32 @@ if existing_key and not rotate_requested:
         )
     print(f"PASS integration credential for {user} is {note}")
 else:
-    # A credential is only ever generated when it can be delivered: calling the pinned
-    # generate_keys without a handoff target would rotate a secret nobody has, so the handoff
-    # path is required before the generation, not after it.
-    if not handoff_path:
-        raise RuntimeError(
-            "generating the integration credential requires AGENCY_CREDENTIAL_HANDOFF_FILE: an "
-            "absolute path outside the repository and the Bench, in an existing directory, where "
-            "the pair is delivered to the operator with mode 0600"
-        )
-    action = "rotated" if existing_key else "generated"
-    generate = frappe.get_attr("frappe.core.doctype.user.user.generate_keys")
-    pair = generate(user)
-    frappe.db.commit()
-    persisted_key = frappe.db.get_value("User", user, "api_key")
-    if not persisted_key or persisted_key != pair["api_key"]:
-        raise RuntimeError(
-            "the Site did not persist the integration account's API key after generation; the "
-            "credential was not delivered"
-        )
-    write_handoff(pair)
+    # A credential is only ever generated when it can be delivered: the handoff target is opened
+    # and proven safe BEFORE the pinned generate_keys is called, so a target that would refuse
+    # the write never triggers a rotation whose secret nobody would ever receive.
+    descriptor, state = open_safe_handoff()
+    try:
+        action = "rotated" if existing_key else "generated"
+        generate = frappe.get_attr("frappe.core.doctype.user.user.generate_keys")
+        pair = generate(user)
+        frappe.db.commit()
+        persisted_key = frappe.db.get_value("User", user, "api_key")
+        if not persisted_key or persisted_key != pair["api_key"]:
+            raise RuntimeError(
+                "the Site did not persist the integration account's API key after generation; the "
+                "credential was not delivered"
+            )
+        payload = json.dumps({"api_key": pair["api_key"], "api_secret": pair["api_secret"]})
+        deliver_handoff(descriptor, payload, state)
+    except BaseException:
+        # deliver_handoff owns the descriptor once it starts writing; when anything failed
+        # before that, close the proven-safe descriptor rather than leaking it through a
+        # failure the operator is already reading.
+        try:
+            os.close(descriptor)
+        except OSError:
+            pass
+        raise
     print(
         f"PASS integration credential {action} for {user} through the pinned Frappe API; the "
         "API key is persisted on the account, the secret exists only in the handoff file, and "
