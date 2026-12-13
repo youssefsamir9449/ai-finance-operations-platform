@@ -393,6 +393,7 @@ complete_agency_setup() {
   bench --site "$AGENCY_SITE" console <<'PY'
 import os
 import re
+import sys
 
 import frappe
 
@@ -412,6 +413,40 @@ fy_start = _optional("AGENCY_FY_START_DATE")
 fy_end = _optional("AGENCY_FY_END_DATE")
 timezone = _optional("AGENCY_TIMEZONE")
 language = _optional("AGENCY_LANGUAGE")
+
+# Validate every explicitly supplied value against the same records/options the pinned Setup Wizard
+# exposes. Its language lookup returns None for an unknown name, but update_system_settings then
+# persists "en"; reject that fallback before the wizard can run.
+if country and not frappe.db.exists("Country", country):
+    raise RuntimeError(f"the requested country {country!r} is not a persisted Country record")
+if currency and not frappe.db.exists("Currency", currency):
+    raise RuntimeError(f"the requested currency {currency!r} is not a persisted Currency record")
+if timezone:
+    supported_timezones = frappe.get_attr(
+        "frappe.utils.momentjs.get_all_timezones"
+    )()
+    if timezone not in supported_timezones:
+        raise RuntimeError(
+            f"the requested timezone {timezone!r} is not in the pinned Frappe Setup Wizard options"
+        )
+expected_language_code = None
+if language:
+    language_row = frappe.db.get_value(
+        "Language",
+        {"language_name": language, "enabled": 1},
+        ["language_code", "enabled"],
+        as_dict=True,
+    )
+    if (
+        not isinstance(language_row, dict)
+        or int(language_row.get("enabled") or 0) != 1
+        or not str(language_row.get("language_code") or "").strip()
+    ):
+        raise RuntimeError(
+            f"the requested language {language!r} is not an enabled, code-mapped Language record; "
+            "the Setup Wizard's English fallback is refused"
+        )
+    expected_language_code = str(language_row["language_code"])
 
 for label, value in (("fy_start_date", fy_start), ("fy_end_date", fy_end)):
     if value is not None and not re.match(r"^\d{4}-\d{2}-\d{2}$", value):
@@ -456,6 +491,12 @@ def _verify_setup(expect_setup_complete):
             "existing Company's accounting settings. Reconcile the Company or the "
             "configuration and rerun."
         )
+    if not abbr:
+        unverified.append("company abbreviation")
+    if not country:
+        unverified.append("country")
+    if not currency:
+        unverified.append("company currency")
     if not chart:
         unverified.append("chart of accounts")
 
@@ -491,34 +532,159 @@ def _verify_setup(expect_setup_complete):
     if not (fy_start and fy_end):
         unverified.append("fiscal year dates")
 
-    # The chart of accounts: the wizard stores the selected template on the Company itself
-    # (erpnext@316a03a install_company) and the Company's own controller generates the Account
-    # tree from that template (Company.on_update -> create_default_accounts -> create_charts), so
-    # the verification proves both halves against the Site's persisted state: the stored template
-    # on the Company (compared above when an expected template was supplied) and the generated
-    # root accounts carrying the root types the template produces. Reading never overwrites an
-    # existing chart: an existing chart is evidence, never something to repair.
-    roots = frappe.get_all(
-        "Account",
-        filters={"company": company, "parent_account": ("is", "not set"), "is_group": 1},
-        fields=["root_type"],
-    )
-    root_types = {str(row.get("root_type") or "") for row in roots}
-    # The standard chart's five roots, from erpnext@316a03a standard_chart_of_accounts.get();
-    # every other template carries at least the four universal ones.
-    required_roots = (
-        {"Asset", "Liability", "Equity", "Income", "Expense"}
-        if (chart or "Standard") == "Standard"
-        else {"Asset", "Liability", "Income", "Expense"}
-    )
-    missing_roots = sorted(required_roots - root_types)
-    if missing_roots:
+    # Reconstruct the exact selected template using the pinned ERPNext read-only get_chart()
+    # resolver. The Company controller uses this same tree in create_charts(); only its insert
+    # side-effects are omitted here. identify_is_group() and add_suffix_if_duplicate() are also
+    # the framework's own helpers, so account groups and duplicate names follow ERPNext semantics.
+    selected_chart = str(row.get("chart_of_accounts") or "")
+    if not selected_chart:
         raise RuntimeError(
-            f"the Company's chart of accounts was not generated from the configured template "
-            f"{(chart or 'Standard')!r}: its root accounts do not cover {', '.join(missing_roots)} "
-            f"(found {sorted(root_types) or 'no root accounts'}). The Site's Account structure "
-            "does not match the configured chart of accounts, and verification never overwrites "
-            "an existing chart to make this pass."
+            "the Company has no persisted chart_of_accounts template; its Account hierarchy "
+            "cannot be verified against an accounting template"
+        )
+    chart_module = "erpnext.accounts.doctype.account.chart_of_accounts.chart_of_accounts"
+    get_chart = frappe.get_attr(chart_module + ".get_chart")
+    identify_is_group = frappe.get_attr(chart_module + ".identify_is_group")
+    get_chart_metadata_fields = frappe.get_attr(chart_module + ".get_chart_metadata_fields")
+    add_suffix_if_duplicate = frappe.get_attr(chart_module + ".add_suffix_if_duplicate")
+    template_tree = get_chart(selected_chart)
+    if not isinstance(template_tree, dict) or not template_tree:
+        raise RuntimeError(
+            f"the persisted chart template {selected_chart!r} cannot be resolved by the pinned "
+            "ERPNext chart resolver; no fallback chart is assumed"
+        )
+    metadata_fields = set(get_chart_metadata_fields())
+    company_currency = str(row.get("default_currency") or "")
+    if not company_currency:
+        raise RuntimeError("the Company has no persisted default currency for its generated Accounts")
+    expected_accounts = {}
+    used_template_names = []
+
+    def _normal_text(value):
+        if value in (None, ""):
+            return None
+        return str(value).strip() or None
+
+    def _account_key(account_number, account_name):
+        return (_normal_text(account_number), str(account_name).strip())
+
+    def _collect_template_accounts(children, parent_key=None, inherited_root_type=None, root=False):
+        for template_name, child in children.items():
+            if template_name in metadata_fields:
+                continue
+            if not isinstance(child, dict):
+                raise RuntimeError(
+                    f"the persisted ERPNext chart template {selected_chart!r} contains a malformed "
+                    "account node"
+                )
+            root_type = child.get("root_type") if root else inherited_root_type
+            if not root_type:
+                raise RuntimeError(
+                    f"the persisted ERPNext chart template {selected_chart!r} has an account "
+                    "without an inherited root type"
+                )
+            account_number = str(child.get("account_number") or "").strip()
+            expected_name, normalized_name = add_suffix_if_duplicate(
+                template_name, account_number, used_template_names
+            )
+            used_template_names.append(normalized_name)
+            key = _account_key(account_number, expected_name)
+            if key in expected_accounts:
+                raise RuntimeError(
+                    f"the persisted ERPNext chart template {selected_chart!r} resolves to "
+                    "duplicate normalized Account identities"
+                )
+            expected_accounts[key] = {
+                "parent": parent_key,
+                "root_type": str(root_type),
+                "report_type": (
+                    "Balance Sheet"
+                    if root_type in ("Asset", "Liability", "Equity")
+                    else "Profit and Loss"
+                ),
+                "account_type": _normal_text(child.get("account_type")),
+                "account_category": _normal_text(child.get("account_category")),
+                "is_group": int(bool(identify_is_group(child))),
+                "account_number": _normal_text(account_number),
+                "tax_rate": _normal_text(child.get("tax_rate")),
+                # create_charts() uses the Company's default currency for non-custom templates.
+                "account_currency": company_currency,
+            }
+            _collect_template_accounts(child, key, root_type)
+
+    _collect_template_accounts(template_tree, root=True)
+    account_fields = [
+        "name",
+        "account_name",
+        "parent_account",
+        "root_type",
+        "report_type",
+        "account_type",
+        "account_category",
+        "is_group",
+        "account_number",
+        "tax_rate",
+        "account_currency",
+    ]
+    persisted_accounts = frappe.get_all(
+        "Account", filters={"company": company}, fields=account_fields
+    )
+    persisted_by_link_name = {}
+    for account in persisted_accounts:
+        link_name = str(account.get("name") or "")
+        account_key = _account_key(account.get("account_number"), account.get("account_name"))
+        if not link_name or link_name in persisted_by_link_name:
+            raise RuntimeError("the persisted Account records contain a missing or duplicate link name")
+        persisted_by_link_name[link_name] = (account_key, account)
+
+    actual_accounts = {}
+    for link_name, (account_key, account) in persisted_by_link_name.items():
+        if account_key in actual_accounts:
+            raise RuntimeError(
+                "the persisted Account records contain duplicate account-number/name identities"
+            )
+        parent_link = _normal_text(account.get("parent_account"))
+        if parent_link:
+            parent_record = persisted_by_link_name.get(parent_link)
+            parent_key = parent_record[0] if parent_record else ("<missing-parent>", parent_link)
+        else:
+            parent_key = None
+        actual_accounts[account_key] = {
+            "parent": parent_key,
+            "root_type": _normal_text(account.get("root_type")),
+            "report_type": _normal_text(account.get("report_type")),
+            "account_type": _normal_text(account.get("account_type")),
+            "account_category": _normal_text(account.get("account_category")),
+            "is_group": int(account.get("is_group") or 0),
+            "account_number": _normal_text(account.get("account_number")),
+            "tax_rate": _normal_text(account.get("tax_rate")),
+            "account_currency": _normal_text(account.get("account_currency")),
+        }
+
+    missing_accounts = sorted(set(expected_accounts) - set(actual_accounts))
+    unexpected_accounts = sorted(set(actual_accounts) - set(expected_accounts))
+    changed_accounts = []
+    for account_key in sorted(set(expected_accounts) & set(actual_accounts)):
+        expected_facts = expected_accounts[account_key]
+        actual_facts = actual_accounts[account_key]
+        different = sorted(
+            field for field in expected_facts
+            if expected_facts[field] != actual_facts[field]
+        )
+        if different:
+            changed_accounts.append(
+                f"{account_key[1]} ({', '.join(different)})"
+            )
+    if missing_accounts or unexpected_accounts or changed_accounts:
+        def _names(keys):
+            return [f"{number + ' - ' if number else ''}{name}" for number, name in keys[:8]]
+
+        raise RuntimeError(
+            f"the Company's persisted Account tree does not match the exact ERPNext template "
+            f"{selected_chart!r}; missing accounts: {_names(missing_accounts) or 'none'}; "
+            f"unexpected accounts: {_names(unexpected_accounts) or 'none'}; accounts with "
+            f"incorrect hierarchy or attributes: {changed_accounts[:8] or 'none'}. The check is "
+            "read-only; reconcile the Account tree by hand rather than regenerating it."
         )
 
     # The timezone and language the wizard was asked to carry are persisted by the wizard's own
@@ -537,15 +703,11 @@ def _verify_setup(expect_setup_complete):
         unverified.append("timezone")
     if language:
         persisted_language = frappe.db.get_single_value("System Settings", "language")
-        # The wizard stores the language CODE: get_language_code looks the requested name up in
-        # the Language doctype (frappe@314dec4), and the wizard falls back to "en" when the name
-        # maps to nothing.
-        expected_code = frappe.db.get_value("Language", {"language_name": language}) or "en"
-        if str(persisted_language or "") != str(expected_code):
+        if str(persisted_language or "") != expected_language_code:
             raise RuntimeError(
                 f"the Site's persisted system language is {persisted_language!r}, not the "
-                f"configured {language!r} ({expected_code!r}); activation never overwrites the "
-                "Site's system settings. Reconcile the Site or the configuration and rerun."
+                f"configured {language!r} ({expected_language_code!r}); activation never "
+                "overwrites the Site's system settings. Reconcile the Site or configuration."
             )
     else:
         unverified.append("language")
@@ -558,13 +720,13 @@ if setup_complete:
     unverified = _verify_setup(True)
     if unverified:
         print(
-            f"PASS ERPNext initial setup is complete and the Agency Company {company!r} is "
-            "verified. Could NOT be independently verified because no expected value was "
-            f"supplied for: {', '.join(sorted(set(unverified)))}. Supply the matching "
-            "AGENCY_CHART_OF_ACCOUNTS, AGENCY_FY_START_DATE, AGENCY_FY_END_DATE, "
-            "AGENCY_TIMEZONE and AGENCY_LANGUAGE values to verify the complete wizard "
-            "configuration."
+            f"PARTIAL ERPNext setup prerequisites exist and the Agency Company {company!r} "
+            "was inspected, but full configuration verification is incomplete. Unverified "
+            f"expected values: {', '.join(sorted(set(unverified)))}. Supply all matching "
+            "Company, Chart of Accounts, Fiscal Year, timezone and language values before "
+            "downstream activation stages can run."
         )
+        raise SystemExit(3)
     else:
         print(
             f"PASS ERPNext initial setup is complete and the Agency Company {company!r} is "
@@ -792,59 +954,100 @@ frappe.clear_cache()
 account = frappe.get_doc("User", user)
 held_roles = sorted(str(row.role) for row in account.get("roles") or [])
 
-# Re-read the persisted permission records - the database's answer, not the in-memory objects the
-# writes produced - and refuse unless the role holds exactly the contract on every DocType:
-# every required ptype set, no ptype beyond the contract (a mutating ptype the workflow never
-# asked for), no second record, and no record on any other DocType.
-PERSISTED_TYPES = ("read", "write", "create", "delete", "submit", "cancel", "amend", "export")
+# Re-read every persisted permission record for this role using the Custom DocPerm's own pinned
+# metadata. Do not filter out nonzero permission levels or ownership rows: they are grants too.
+# The Fake Frappe in the contract tests deliberately returns only these requested fields.
+permission_meta = frappe.get_meta("Custom DocPerm")
+permission_flags = sorted(
+    {
+        str(field.fieldname)
+        for field in permission_meta.fields
+        if field.fieldtype == "Check" and field.fieldname != "if_owner"
+    }
+)
+if not permission_flags:
+    raise RuntimeError("the pinned Custom DocPerm metadata exposed no permission flags")
+identity_fields = ["parent", "role", "permlevel", "if_owner"]
+persisted_fields = identity_fields + permission_flags
 records = frappe.get_all(
     "Custom DocPerm",
-    filters={"role": ROLE, "permlevel": 0, "if_owner": 0},
-    fields=["parent"] + list(PERSISTED_TYPES),
+    filters={"role": ROLE},
+    fields=persisted_fields,
 )
-by_doctype = {}
-for row in records:
-    by_doctype.setdefault(str(row.parent), []).append(row)
 required_by_doctype = {}
 for doctype, ptype in REQUIRED_PERMISSIONS:
     required_by_doctype.setdefault(doctype, set()).add(ptype)
+extra_doctypes = set()
+by_doctype = {}
+seen_records = set()
 missing_records = []
 unintended = []
-extra_doctypes = sorted(set(by_doctype) - set(required_by_doctype))
-for doctype, required in sorted(required_by_doctype.items()):
-    rows = by_doctype.get(doctype, [])
-    if not rows:
-        missing_records.extend(f"{doctype}.{ptype}" for ptype in sorted(required))
-        continue
-    if len(rows) > 1:
+for row in records:
+    missing_facts = [field for field in persisted_fields if not hasattr(row, field)]
+    if missing_facts:
         raise RuntimeError(
-            f"the integration role {ROLE!r} holds {len(rows)} permission records on "
-            f"{doctype}: reconcile them to one record by hand before rerunning activation"
+            "the Custom DocPerm query did not return complete persisted permission facts: "
+            + ", ".join(missing_facts)
         )
-    row = rows[0]
-    for ptype in PERSISTED_TYPES:
-        present = int(getattr(row, ptype) or 0) == 1
+    doctype = str(row.parent or "").strip()
+    if not doctype or str(row.role or "") != ROLE:
+        raise RuntimeError("the Custom DocPerm query returned a malformed role/DocType identity")
+    try:
+        permlevel = int(row.permlevel)
+        if_owner = int(row.if_owner)
+    except (TypeError, ValueError):
+        raise RuntimeError(
+            f"the integration role has a malformed permission level or ownership flag on {doctype}"
+        ) from None
+    if permlevel != 0 or if_owner != 0:
+        raise RuntimeError(
+            f"the integration role {ROLE!r} has an unexpected permission record on {doctype} "
+            f"(permlevel={permlevel}, if_owner={if_owner}); reconcile it by hand"
+        )
+    identity = (doctype, permlevel, if_owner)
+    if identity in seen_records:
+        raise RuntimeError(
+            f"the integration role {ROLE!r} has duplicate permission records on {doctype}; "
+            "reconcile them to one record by hand before rerunning activation"
+        )
+    seen_records.add(identity)
+    by_doctype.setdefault(doctype, []).append(row)
+    if doctype not in required_by_doctype:
+        extra_doctypes.add(doctype)
+    required = required_by_doctype.get(doctype, set())
+    for ptype in permission_flags:
+        value = getattr(row, ptype)
+        if value not in (0, 1, False, True, "0", "1"):
+            raise RuntimeError(
+                f"the persisted permission flag {doctype}.{ptype} is missing or malformed"
+            )
+        present = int(value) == 1
         if ptype in required and not present:
             missing_records.append(f"{doctype}.{ptype}")
         elif ptype not in required and present:
             unintended.append(f"{doctype}.{ptype}")
+for doctype, required in sorted(required_by_doctype.items()):
+    if doctype not in by_doctype:
+        missing_records.extend(f"{doctype}.{ptype}" for ptype in sorted(required))
 if missing_records:
     raise RuntimeError(
         f"the persisted permission records for {ROLE!r} do not hold every required grant: "
-        f"{', '.join(missing_records)}. The integration account was not activated"
+        f"{', '.join(sorted(set(missing_records)))}. The integration account was not activated"
     )
 if unintended:
     raise RuntimeError(
         f"the integration role {ROLE!r} holds broader grants than the activation requires: "
-        f"{', '.join(unintended)}. Activation never widens a role; reconcile it by hand"
+        f"{', '.join(sorted(set(unintended)))}. Activation never widens a role; reconcile it by hand"
     )
 if extra_doctypes:
     raise RuntimeError(
         f"the integration role {ROLE!r} holds permission records on DocTypes it was never "
-        f"granted: {', '.join(extra_doctypes)}. Activation never widens a role; reconcile it "
+        f"granted: {', '.join(sorted(extra_doctypes))}. Activation never widens a role; reconcile it "
         "by hand"
     )
 
+# The persisted record check does not replace the framework's effective check: the actual
+# integration identity must observe every required grant after permission caches are cleared.
 missing = [
     f"{doctype}.{permission_type}"
     for doctype, permission_type in REQUIRED_PERMISSIONS
