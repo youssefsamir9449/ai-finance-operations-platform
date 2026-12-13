@@ -36,7 +36,7 @@ def test_required_secrets_and_exact_user_schema_are_validated() -> None:
 def test_site_url_and_extension_pin_are_validated() -> None:
     with pytest.raises(AcceptanceError, match="must use HTTPS"):
         validate_environment("read-only", dict(ENV, FINPLAT_FRAPPE_SITE_URL="http://staging.example.test"))
-    with pytest.raises(AcceptanceError, match="requires FINPLAT_STAGING_EXTENSION_VERSION=0.5.0"):
+    with pytest.raises(AcceptanceError, match="requires FINPLAT_STAGING_EXTENSION_VERSION=0.6.0"):
         validate_environment("read-only", dict(ENV, FINPLAT_STAGING_EXTENSION_VERSION="0.4.0"))
 
 

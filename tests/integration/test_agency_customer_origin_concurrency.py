@@ -271,7 +271,7 @@ def bench():
         if INTEGRATION_USER not in list(allowlist):
             pytest.skip(
                 f"the Site's site_config.json does not list {INTEGRATION_USER} in "
-                f"{INTEGRATION_ALLOWLIST_KEY}; the 0.5.0 claim endpoint refuses callers outside "
+                f"{INTEGRATION_ALLOWLIST_KEY}; the claim endpoint refuses callers outside "
                 "the integration allowlist. Configure the allowlist per deploy/agency-site/README.md"
             )
         yield []
