@@ -33,6 +33,18 @@
       "frappe_dependency": ">=16.0.0,<17.0.0",
       "python_requirement": ">=3.10",
       "license": "AGPL-3.0"
+    },
+    {
+      "name": "finance_platform_staging",
+      "version": "0.4.0",
+      "source": "in-repository app package at deploy/site-extension; staged, checksum-verified and installed by deploy/agency-site/provision.sh",
+      "sha256": "ad49ac92584a89c34e434f47c7601b65896a4d60e9de4552b77989e962d585a6",
+      "sha256_meaning": "sha256 over the sorted (posix relative path, sha256 of file bytes) pairs of every file under deploy/site-extension, excluding .git; deploy/agency-site/extension_digest.py is the one implementation",
+      "frappe_dependency": ">=15.0.0,<17.0.0",
+      "python_requirement": ">=3.10",
+      "required_apps": ["erpnext", "crm"],
+      "scope": "agency-site-only; the Frappe 15 staging deployment installs the same app by hand, and customer Sites never receive it",
+      "license": "proprietary; this repository's LICENSE file governs copying"
     }
   ],
   "customer_sites": {
@@ -41,6 +53,10 @@
     "site_extension_supported_frappe": ">=15.0.0,<17.0.0",
     "site_extension_supported_erpnext": ">=15.0.0,<17.0.0",
     "support_source": "site_extension/pyproject.toml"
+  },
+  "agency_site_extension": {
+    "install_order_note": "provision.sh installs erpnext, then crm, then this app, then migrates once; the app declares no required_apps hook because the same package also serves the ERPNext-less Frappe 15 staging deployment",
+    "no_silent_upgrade": "an existing Bench or Site is never given this app implicitly; provisioning refuses and names the lock"
   },
   "adapter_contracts": {
     "frappe_api": {

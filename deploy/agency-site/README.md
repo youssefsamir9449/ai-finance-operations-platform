@@ -13,10 +13,122 @@ The machine-readable source of truth is [apps.lock.json](apps.lock.json). The cu
 | Frappe | 16.65.0 | `version-16` | `314dec450f578db4f4cd1987b152563648b32010` |
 | ERPNext | 16.63.0 | `version-16` | `316a03a7b660b672b40f23c75c920128a924669e` |
 | Frappe CRM | 16.8.0 | `v16.8.0` | `b625726a5a02a1610c8e4d79ddc907a5a7220638` |
+| finance_platform_staging | 0.4.0 | in-repository package at `deploy/site-extension` | sha256 `ad49ac92584a89c34e434f47c7601b65896a4d60e9de4552b77989e962d585a6` |
 
 Frappe 16.65.0 satisfies the declared dependency ranges of ERPNext 16.63.0 and CRM 16.8.0.
 The shared Bench must use Python 3.14 because the pinned Frappe source requires
 `>=3.14,<3.15`.
+
+## The Agency extension: why it exists and how it is locked
+
+The Customer Lifecycle refuses to establish a Customer's originating Deal through a pre-read plus
+a REST PUT, because two concurrent provisioning requests would both read an empty `Customer
+.crm_deal` and each overwrite the other's origin. The only write path is the atomic Site-side
+claim `finance_platform_staging.customer_origin.claim_origin`, which the `finance_platform_staging`
+app provides, so that app is a hard runtime dependency of the Agency Site, not an optional extra.
+
+It is deployed on the Agency Site only. Customer Sites never receive it, and the Agency lock never
+applies to them; the same package also serves the separate Frappe 15 staging deployment by hand
+(see `deploy/site-extension/README.md`), which is why its hooks declare no `required_apps` and its
+declared Frappe range is `>=15.0.0,<17.0.0` - a range the pinned Frappe 16.65.0 satisfies and that
+`pyproject.toml` declares for bench to enforce at install time.
+
+Because the app's source lives inside this repository, the lock pins it by content rather than by a
+remote commit:
+
+- **Version**: `0.4.0`, from the one authoritative `__version__` in
+  `deploy/site-extension/finance_platform_staging/__init__.py`.
+- **Artifact identity**: a sha256 content digest over every file under `deploy/site-extension`
+  (excluding `.git`), computed by the one implementation,
+  [extension_digest.py](extension_digest.py). The lock records it, CI recomputes it on every run
+  (`tests/contracts/test_agency_environment_lock.py`), and a checkout that drifts from the lock
+  fails the suite.
+- **Compatibility**: `frappe_dependency >=15.0.0,<17.0.0` and `python_requirement >=3.10`; the
+  validator refuses a running Frappe outside the contract even if the app imports.
+
+There is deliberately no circular commit reference: the lock does not pin this repository's own
+HEAD (which would change on every platform commit); it pins the extension directory's content,
+which changes only when the app changes.
+
+### How provisioning installs it
+
+On a new Agency Bench, `provision.sh`:
+
+1. stages the locked app source into a temporary directory outside this repository and outside
+   the Bench,
+2. verifies the staged copy's sha256 against the lock and refuses on mismatch,
+3. turns the verified copy into a self-contained single-commit git repository - the artifact shape
+   bench 5.31.1's `get-app` can install - and registers it through
+   `bench get-app --skip-assets <staged-path>`, which clones it into `apps/`, editable-installs it
+   into the Bench environment and adds it to the Bench app registry,
+4. verifies the installed copy's digest, package identity and `__version__` against the lock,
+5. installs ERPNext, then CRM, then the extension on the new Site (`install-app` in that order,
+   one `migrate` afterwards), and
+6. verifies through the Site that the app is installed, that both its module `__version__` and its
+   installed distribution version equal the lock, and that
+   `finance_platform_staging.customer_origin.claim_origin` exists and is callable - without calling
+   it. Only then does the CRM settings step remain available under its existing explicit opt-in.
+
+An existing Bench or Site is never given or upgraded the app silently. A Bench that lacks it is
+refused with instructions (same policy as ERPNext and CRM); an existing Site missing it in
+`list-apps` is refused with instructions. Retries within a provisioning run are safe: the staged
+copy is re-verified against the lock, and an already-installed copy is digest-checked instead of
+reinstalled.
+
+### How validation verifies it
+
+`validate.sh` treats the extension as an installed runtime dependency, not an importable file:
+
+- it is a registered Bench app (`apps/finance_platform_staging`, `sites/apps.txt`),
+- it is installed on the Agency Site (`list-apps` and `frappe.get_installed_apps()`),
+- its content matches the locked sha256 (`extension_digest.py --verify`),
+- its installed version is exactly the lock's, in both the module and the distribution
+  (`importlib.metadata`),
+- the running Frappe is exactly the Agency pin and satisfies the declared `>=15.0.0,<17.0.0`
+  contract,
+- its modules import and `claim_origin` exists and is callable,
+- `Customer.crm_deal` exists as a custom field, `tabCustomer` uses InnoDB, and the live MariaDB
+  session reports autocommit disabled inside an active transaction - the state the row lock needs.
+
+The validator is read-only and never calls the endpoint. Its success does not claim the race was
+tested.
+
+### The real MariaDB race test
+
+The fake-Site tests prove the client and lifecycle handling; they cannot prove the row lock. The
+only evidence that closes the origin race is
+`tests/integration/test_agency_customer_origin_concurrency.py`, which runs on the self-hosted
+Agency bench host against the pinned Frappe 16 stack, the installed extension, the real Customer
+DocType and MariaDB: two claims for the same Customer, synchronized at a barrier immediately
+before the locking read, each in its own `frappe.connect()` connection with a distinct
+`CONNECTION_ID()`. Exactly one claim wins, the loser receives the persisted winner, an independent
+connection re-reads the row, the origin is never overwritten and no second Customer appears; a
+repeat claim is idempotent; a missing Customer, a malformed Deal, an unauthorized caller and an
+unverifiable storage engine are refused; and an interrupted request persists nothing.
+
+Dispatch it from the `site-extension` workflow with `run_agency_origin_concurrency` and the
+explicit `CONFIRM_DISPOSABLE_SITE` attestation (the job fails if the tests skip), or run it by hand
+on the disposable Agency host:
+
+```bash
+export FINPLAT_AGENCY_SITES_PATH=/srv/frappe/agency-bench/sites
+export FINPLAT_AGENCY_SITE=agency.example.test
+export FINPLAT_AGENCY_COMPANY='the-exact-existing-company-name'
+export FINPLAT_AGENCY_INTEGRATION_USER=finplat-agency@example.test
+export FINPLAT_STAGING_ALLOW_MUTATING_LIVE_TESTS=1
+export FINPLAT_STAGING_DISPOSABLE_SITE_CONFIRMED=1
+pytest tests/integration/test_agency_customer_origin_concurrency.py -m live -q
+```
+
+### What has actually been tested
+
+- Structure and packaging: the lock's extension entry, its sha256 against the real content, the
+  declared ranges, provisioning and validation contracts - machine-checked in CI.
+- Client behavior: payload validation, refusal handling, timeout reconciliation and race adoption -
+  fake-Site tests.
+- Live Frappe 16 / MariaDB: implemented end to end and wired into the self-hosted workflow, but
+  **not run in this environment** - no authorized disposable Agency Site or self-hosted runner was
+  available, so the live race remains reported as not executed and its gate stays open.
 
 ## The environment those apps are installed into
 
@@ -33,7 +145,7 @@ complete on its own, and the lock states what is still floating.
 | MariaDB | 11.8.10 | the 11.8 line the pinned Frappe source tests against; the upstream image digest is recorded in the lock as a reference, not as the deployed artifact |
 | Redis | 8.6.10 | standalone Bench-managed Redis runtime; two processes with exact endpoints and live health checks |
 | Node.js | 24.24.0 | the pinned Frappe `package.json` requires `>=24` |
-| Yarn | 1.22.22 (classic) | the three pinned apps ship a v1 `yarn.lock` |
+| Yarn | 1.22.22 (classic) | the three git-checkout apps ship a v1 `yarn.lock`; the extension package ships no JavaScript |
 | Operating system | Debian 13 (trixie), Linux x86_64 / dpkg amd64 | enforced by the Agency host preflight |
 
 The whole repository is on one Python line: the finance platform declares the same `>=3.14,<3.15` as
@@ -248,7 +360,8 @@ It does not create CRM records or mutate customer data.
 
 The environment is intentionally reported as `partially_locked`. Do not describe it as fully reproducible. Frappe,
 ERPNext and CRM the apps ship no lockfile for Python dependencies; Bench resolves declared ranges with a
-floating `uv~=0.13.5`. The upstream Bench container recipe installs Yarn without a version, and Debian system package versions float with the distribution repositories. The script
+floating `uv~=0.13.5`. The extension declares no Python dependencies at all, so its content digest
+is a complete pin for it. The upstream Bench container recipe installs Yarn without a version, and Debian system package versions float with the distribution repositories. The script
 uses the versions recorded in `environment.lock.json` and enforces the JavaScript lockfiles, but
 these remaining gaps prevent a claim of bit-for-bit reproducibility.
 
