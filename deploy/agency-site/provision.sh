@@ -1052,16 +1052,16 @@ if missing_records:
         f"the persisted permission records for {ROLE!r} do not hold every required grant: "
         f"{', '.join(sorted(set(missing_records)))}. The integration account was not activated"
     )
-if unintended:
-    raise RuntimeError(
-        f"the integration role {ROLE!r} holds broader grants than the activation requires: "
-        f"{', '.join(sorted(set(unintended)))}. Activation never widens a role; reconcile it by hand"
-    )
 if extra_doctypes:
     raise RuntimeError(
         f"the integration role {ROLE!r} holds permission records on DocTypes it was never "
         f"granted: {', '.join(sorted(extra_doctypes))}. Activation never widens a role; reconcile it "
         "by hand"
+    )
+if unintended:
+    raise RuntimeError(
+        f"the integration role {ROLE!r} holds broader grants than the activation requires: "
+        f"{', '.join(sorted(set(unintended)))}. Activation never widens a role; reconcile it by hand"
     )
 
 # The persisted record check does not replace the framework's effective check: the actual
