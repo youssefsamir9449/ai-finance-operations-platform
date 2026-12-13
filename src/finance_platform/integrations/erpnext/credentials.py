@@ -15,6 +15,7 @@ secrets in `SecretStr` so a repr, a log line or an evidence record cannot leak t
 
 from __future__ import annotations
 
+import ipaddress
 from dataclasses import dataclass
 from typing import Protocol
 from urllib.parse import urlparse
@@ -141,21 +142,66 @@ def resolve_customer_credentials(
     )
 
 
+def _site_authority(url: str) -> tuple[str, int | None]:
+    """One Site URL's authority, folded the way the Agency boundary compares it.
+
+    The comparison key is the host and a port that is only meaningful when it is not the URL's
+    own scheme default: `https://host` and `https://host:443` are the same Site, `http://host`
+    and `http://host:80` are the same Site, and because the policy is scheme-insensitive,
+    `https://host` and `http://host` are the same Site too. An explicitly configured non-default
+    port stays a distinct origin on purpose: it names a different Site.
+
+    The host is compared case-insensitively, without its DNS trailing dot, and an IPv6 literal is
+    compared as `urlsplit` normalises it (brackets and case). A URL that cannot be reduced to a
+    comparable authority is not "a different Site" - it is a URL the guard cannot judge, so it is
+    refused rather than compared ambiguously.
+    """
+
+    try:
+        parsed = urlparse((url or "").strip())
+        host = (parsed.hostname or "").lower().rstrip(".")
+        port = parsed.port
+    except ValueError as exc:
+        raise CustomerCredentialError(
+            f"{url!r} is not a usable Site URL: its authority is malformed, so it cannot be "
+            "compared with the Agency Site"
+        ) from exc
+    if not host:
+        raise CustomerCredentialError(
+            f"{url!r} names no Site host, so it cannot be compared with the Agency Site"
+        )
+    if ":" in host:
+        # An IPv6 literal must be compared in one canonical spelling, not as whatever mixture of
+        # case and zero padding each side happened to use: `2001:0DB8::1` and `2001:db8::1` are
+        # the same address.
+        try:
+            host = str(ipaddress.IPv6Address(host))
+        except ValueError as exc:
+            raise CustomerCredentialError(
+                f"{url!r} does not name a usable IPv6 Site host, so it cannot be compared with "
+                "the Agency Site"
+            ) from exc
+    scheme = parsed.scheme.lower()
+    if scheme not in ("https", "http"):
+        raise CustomerCredentialError(
+            f"{url!r} is not an http or https Site URL, so the port it would be reached on "
+            "cannot be established for the Agency Site comparison"
+        )
+    default_port = 443 if scheme == "https" else 80
+    return host, None if port in (None, default_port) else port
+
+
 def _is_the_agency_site(customer_url: str, agency_url: str) -> bool:
     """Whether two URLs name the same Site, comparing scheme-insensitively.
 
-    A trailing slash or an http/https difference must not let an Agency Site slip past the
-    boundary as a customer destination, and neither may a hostname spelled with different case.
+    A trailing slash, an http/https difference, a hostname spelled with different case, a DNS
+    trailing dot and a scheme-default port written out explicitly must not let an Agency Site slip
+    past the boundary as a customer destination. Neither side of the comparison may be malformed:
+    an unusable URL raises rather than comparing as merely "different", because a guard that
+    cannot judge is a guard that can be bypassed.
     """
 
-    def normalise(value: str) -> str:
-        parsed = urlparse((value or "").strip())
-        host = (parsed.hostname or "").lower()
-        port = parsed.port
-        target = f"{host}:{port}" if port else host
-        return target.rstrip("/")
-
-    return bool(normalise(customer_url)) and normalise(customer_url) == normalise(agency_url)
+    return _site_authority(customer_url) == _site_authority(agency_url)
 
 
 def assert_not_the_agency_credential(

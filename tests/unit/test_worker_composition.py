@@ -17,6 +17,7 @@ from finance_platform.domain.integration_mappings import (
     InMemoryClientRegistry,
     LegalEntity,
 )
+from finance_platform.integrations.erpnext.credentials import CustomerCredentialError
 from finance_platform.security.context import ActorKind
 from finance_platform.temporal.worker import build_activities
 from tests.slice_fixtures import registry
@@ -84,3 +85,80 @@ def test_a_registry_that_cannot_answer_denies_the_privileged_operation():
 
     acts = build_activities(settings(Environment.LOCAL), registry=Broken())
     assert acts._service_account_actor() is None
+
+
+# -- the Agency Site boundary reaches the worker's real client construction -----------------
+
+
+def agency_naming_registry() -> InMemoryClientRegistry:
+    """A customer binding whose Site URL names the Agency Site through its explicit default port."""
+    return InMemoryClientRegistry(
+        (
+            CustomerRecord(
+                customer_id="cust-a",
+                site=ErpNextSiteBinding(
+                    site_name="agency.frappe.test",
+                    base_url="https://agency.example.test:443",
+                    secret_path="customers/cust-a/erpnext",
+                    legal_entities=(LegalEntity("ATL", "Acme Trading LLC", "AE", "USD"),),
+                    company_currency="USD",
+                ),
+                euron=EuronBinding(project_id="proj-a", agent_ids=("client-finance-agent",)),
+            ),
+        )
+    )
+
+
+def test_the_worker_refuses_a_binding_that_names_the_agency_site_by_default_port() -> None:
+    # The configured Agency URL reaches the credential resolver, so this is the complete worker
+    # path, not only the private normalisation helper: the binding that names the Agency Site
+    # through its explicit :443 is refused before any Site client is constructed against it.
+    acts = build_activities(
+        settings(Environment.LOCAL, agency_frappe={"base_url": "https://agency.example.test"}),
+        registry=agency_naming_registry(),
+    )
+    binding = next_binding(acts)
+    with pytest.raises(CustomerCredentialError) as exc:
+        acts.erpnext_factory(binding)
+    assert "names the Agency Site" in str(exc.value)
+
+
+def test_the_worker_still_builds_a_customer_client_for_a_different_site(monkeypatch) -> None:
+    # The same worker, the same configured Agency Site, a customer binding on another host: the
+    # boundary refuses only the Agency Site, not every customer.
+    from pydantic import SecretStr
+
+    from finance_platform.integrations.openbao.client import OpenBaoClient, SecretRecord
+
+    monkeypatch.setattr(
+        OpenBaoClient,
+        "read_kv",
+        lambda self, path: SecretRecord(
+            path=path,
+            version=1,
+            values={
+                "api_key": SecretStr("customer-key"),
+                "api_secret": SecretStr("customer-secret"),
+            },
+        ),
+    )
+    acts = build_activities(
+        settings(Environment.LOCAL, agency_frappe={"base_url": "https://agency.example.test"}),
+        registry=registry(),
+    )
+    client = acts.erpnext_factory(next_binding(acts))
+    assert client is not None
+
+
+def next_binding(acts):  # type: ignore[no-untyped-def]
+    from finance_platform.domain.finance_processes.ap_invoice import SiteBindingInfo
+
+    return SiteBindingInfo(
+        customer_id="cust-a",
+        site="acme.frappe.test",
+        site_base_url="https://erp.example.test",
+        secret_path="customers/cust-a/erpnext",
+        legal_entity="ATL",
+        company="Acme Trading LLC",
+        company_currency="USD",
+    )
