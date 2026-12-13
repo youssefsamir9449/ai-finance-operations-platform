@@ -84,7 +84,7 @@ CURRENCY = os.environ.get("FINPLAT_FRAPPE_CURRENCY", "")
 VOUCHER_TYPE = os.environ.get("FINPLAT_FRAPPE_VOUCHER_TYPE", "Sales Invoice")
 VOUCHER = os.environ.get("FINPLAT_FRAPPE_VOUCHER", "")
 EXTENSION = "finance_platform_staging"
-EXTENSION_VERSION = os.environ.get("FINPLAT_STAGING_EXTENSION_VERSION", "0.4.0")
+EXTENSION_VERSION = os.environ.get("FINPLAT_STAGING_EXTENSION_VERSION", "0.5.0")
 try:
     INTEGRATION_USERS = json.loads(os.environ.get("FINPLAT_STAGING_USERS", "[]"))
 except ValueError:

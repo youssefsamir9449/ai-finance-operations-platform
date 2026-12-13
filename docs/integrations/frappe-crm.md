@@ -140,7 +140,11 @@ names the Deal the Customer came from, and it is written once. A pre-read follow
 implement that: two provisioning requests for one legal identity would both read an empty field and
 each overwrite the other's origin. The assignment therefore goes through one narrowly scoped
 Site-side endpoint of the staging extension,
-`finance_platform_staging.customer_origin.claim_origin`, which takes a row lock on the Customer,
+`finance_platform_staging.customer_origin.claim_origin`, whose caller must be one of the Site's
+configured integration accounts (`finance_platform_staging_integration_users` in `site_config.json`)
+- a user that merely holds generic Customer write access is refused - and whose named Deal is verified,
+not trusted: it must exist as a CRM Deal and be readable through the caller's own CRM permission, so an
+origin never points at a Deal that does not exist. The endpoint then takes a row lock on the Customer,
 checks the integration user's write permission against the locked document, writes `crm_deal` only
 when the locked row holds no origin, verifies the persisted value and answers with it - this
 request's Deal, the Deal a concurrent request committed first, or the origin an earlier run already
@@ -149,7 +153,8 @@ legal party, keeps it as the Customer's origin and links its own Deal to the sam
 Deal of another legal party is refused before any identity write. The platform's transport reaches
 the endpoint as its third named RPC path, POST-only with exactly a customer and a Deal name, and a
 Site without the endpoint refuses the assignment outright rather than falling back to the unlocked
-PUT - deploy the staging extension before provisioning. A timeout is the one outcome whose answer was
+PUT - deploy the staging extension and configure the integration account's allowlist entry before
+provisioning. A timeout is the one outcome whose answer was
 lost rather than decided: it is reconciled by reading the persisted field, and only a field the read
 proved still empty is claimed once more, which is safe because the operation itself cannot overwrite.
 

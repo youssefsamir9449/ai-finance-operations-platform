@@ -241,26 +241,59 @@ jobs:
             concurrency-evidence.json
           if-no-files-found: error
 
+  agency-origin-guard:
+    # The dispatch-input gate for the mutating Agency job, on the hosted runner where nothing can
+    # reach an Agency host. A requested race without the disposable-Site confirmation is a
+    # configuration failure of the dispatch, and it must fail here, loudly, before any
+    # self-hosted job starts - never a silently skipped job that looks like a clean run.
+    if: github.event_name == 'workflow_dispatch' && inputs.run_agency_origin_concurrency
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fail a requested Agency origin race whose disposable-Site confirmation is absent
+        env:
+          AGENCY_ORIGIN_REQUESTED: ${{ inputs.run_agency_origin_concurrency && '1' || '0' }}
+          AGENCY_ORIGIN_CONFIRMATION: ${{ inputs.agency_disposable_site_confirmation }}
+        run: python3 deploy/agency-site/agency_origin_guard.py
+
   agency-origin-concurrency:
     # The mutating Customer-origin race on the real Frappe 16 Agency stack: the installed
     # finance_platform_staging app, the real Customer DocType and crm_deal field, MariaDB InnoDB,
     # two racing claims through two proven-independent connections. Like the purchase-invoice
     # job above, it never runs on the hosted runner, it requires both an explicit request and an
     # explicit disposable-Site confirmation, and it fails when the tests skip instead of passing.
+    # It may start only after the guard has validated the request and the confirmation, and it
+    # fails closed on an incomplete configuration before any mutating test runs.
     if: >-
       github.event_name == 'workflow_dispatch'
       && inputs.run_agency_origin_concurrency
       && inputs.agency_disposable_site_confirmation == 'CONFIRM_DISPOSABLE_SITE'
+    needs: agency-origin-guard
     runs-on: [self-hosted, frappe-bench]
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+      - name: Fail closed before any mutating test runs
+        env:
+          FINPLAT_AGENCY_SITES_PATH: ${{ vars.FINPLAT_AGENCY_SITES_PATH }}
+          FINPLAT_AGENCY_SITE: ${{ vars.FINPLAT_AGENCY_SITE }}
+          FINPLAT_AGENCY_COMPANY: ${{ vars.FINPLAT_AGENCY_COMPANY }}
+          FINPLAT_AGENCY_INTEGRATION_USER: ${{ vars.FINPLAT_AGENCY_INTEGRATION_USER }}
+          FINPLAT_AGENCY_BASE_URL: ${{ vars.FINPLAT_AGENCY_BASE_URL }}
+          FINPLAT_AGENCY_INTEGRATION_TOKEN: ${{ secrets.FINPLAT_AGENCY_INTEGRATION_TOKEN }}
+          FINPLAT_STAGING_ALLOW_MUTATING_LIVE_TESTS: "1"
+          FINPLAT_STAGING_DISPOSABLE_SITE_CONFIRMED: "1"
+          GITHUB_SHA: ${{ github.sha }}
+        run: python3 deploy/agency-site/agency_origin_preflight.py
       - name: Run the mutating Agency origin race test
         env:
           FINPLAT_AGENCY_SITES_PATH: ${{ vars.FINPLAT_AGENCY_SITES_PATH }}
           FINPLAT_AGENCY_SITE: ${{ vars.FINPLAT_AGENCY_SITE }}
           FINPLAT_AGENCY_COMPANY: ${{ vars.FINPLAT_AGENCY_COMPANY }}
           FINPLAT_AGENCY_INTEGRATION_USER: ${{ vars.FINPLAT_AGENCY_INTEGRATION_USER }}
+          FINPLAT_AGENCY_BASE_URL: ${{ vars.FINPLAT_AGENCY_BASE_URL }}
+          FINPLAT_AGENCY_INTEGRATION_TOKEN: ${{ secrets.FINPLAT_AGENCY_INTEGRATION_TOKEN }}
           FINPLAT_EXPECTED_DB: mariadb
           FINPLAT_STAGING_ALLOW_MUTATING_LIVE_TESTS: "1"
           FINPLAT_STAGING_DISPOSABLE_SITE_CONFIRMED: "1"
@@ -271,85 +304,12 @@ jobs:
             -m live -q --junitxml=agency-origin.xml
       - name: Verify the race proved what it had to prove
         if: always()
+        env:
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_SHA: ${{ github.sha }}
         run: |
-          python - <<'PY'
-          import json
-          import sys
-          import xml.etree.ElementTree as ET
-          from pathlib import Path
-
-          evidence_path = Path("agency-origin-evidence.json")
-          if not evidence_path.is_file():
-              sys.exit("the requested Agency origin race produced no persisted evidence; it did not run")
-          evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
-          scenarios = evidence.get("scenarios") if isinstance(evidence, dict) else None
-          required = {
-              "two_concurrent_claims_one_winner",
-              "repeat_claims_are_idempotent_and_never_overwrite",
-              "missing_customer_refused",
-              "malformed_deal_refused",
-              "unauthorized_caller_refused",
-              "interrupted_request_rolls_back_no_persisted_claim",
-              "non_transactional_storage_refused",
-          }
-          if not isinstance(scenarios, list) or len(scenarios) != len(required):
-              sys.exit("Agency origin evidence must contain exactly seven scenario records")
-          observed = [item.get("scenario") if isinstance(item, dict) else None for item in scenarios]
-          if set(observed) != required or len(set(observed)) != len(required):
-              sys.exit("Agency origin evidence must contain each required scenario exactly once")
-          for item in scenarios:
-              name = item["scenario"]
-              if (
-                  item.get("workflow_run_id") != "${{ github.run_id }}"
-                  or item.get("commit_sha") != "${{ github.sha }}"
-              ):
-                  sys.exit(f"{name} evidence does not belong to this run")
-              if name == "two_concurrent_claims_one_winner":
-                  workers = item.get("workers") or []
-                  ids = [str(worker.get("connection_id") or "") for worker in workers]
-                  if len(ids) != 2 or len(set(ids)) != 2 or "" in ids:
-                      sys.exit(f"{name} must prove two independent MariaDB connections: {ids!r}")
-                  for worker in workers:
-                      if worker.get("database_engine") != "mariadb":
-                          sys.exit(f"{name} did not run against MariaDB")
-                      isolation = str(worker.get("transaction_isolation") or "")
-                      if isolation.replace("-", " ").strip().upper() != "REPEATABLE READ":
-                          sys.exit(f"{name} did not prove REPEATABLE READ: {isolation!r}")
-                      if worker.get("frappe_version") != "16.65.0":
-                          sys.exit(f"{name} did not run on the pinned Frappe 16.65.0")
-                  if item.get("customer_count_with_origin") != 1:
-                      sys.exit(f"{name} left more or fewer than exactly one Customer with the origin")
-                  if item.get("persisted_origin") != item.get("winner_deal"):
-                      sys.exit(f"{name} persisted origin is not the winning Deal")
-              if name == "interrupted_request_rolls_back_no_persisted_claim":
-                  if item.get("persisted_origin_after_interruption") != "":
-                      sys.exit(f"{name} persisted a claim despite the interrupted request")
-              if name == "repeat_claims_are_idempotent_and_never_overwrite":
-                  attempts = [str(value) for value in (item.get("attempts") or [])]
-                  if len(attempts) != 3 or attempts[0] != attempts[1] or attempts[1] == attempts[2]:
-                      sys.exit(f"{name} must record a same-Deal repeat and a different-Deal attempt")
-                  if item.get("persisted_origin") == "":
-                      sys.exit(f"{name} did not persist the first claim it verified")
-
-          report = Path("agency-origin.xml")
-          if not report.is_file():
-              sys.exit("the requested Agency origin race produced no JUnit report")
-          root = ET.parse(report).getroot()
-          suites = [root] if root.tag == "testsuite" else list(root.iter("testsuite"))
-          if not suites:
-              sys.exit("the requested Agency origin race produced an empty JUnit report")
-          tests = sum(int(suite.get("tests") or 0) for suite in suites)
-          skipped = sum(int(suite.get("skipped") or 0) for suite in suites)
-          failures = sum(int(suite.get("failures") or 0) + int(suite.get("errors") or 0) for suite in suites)
-          print(f"tests={tests} failures={failures} skipped={skipped}")
-          if failures:
-              sys.exit("the Agency origin race tests failed")
-          if skipped:
-              sys.exit(
-                  "the Agency origin race tests skipped: the requested mutating checks did not "
-                  "execute against the disposable Site. This gate stays open."
-              )
-          PY
+          python3 deploy/agency-site/agency_origin_evidence_gate.py \
+            --evidence agency-origin-evidence.json --report agency-origin.xml
       - name: Preserve real Agency origin evidence
         if: always()
         uses: actions/upload-artifact@v4

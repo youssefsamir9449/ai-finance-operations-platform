@@ -82,6 +82,10 @@ class FakeFrappeSite:
     #: `404` stands for a Site without the staging extension: the unknown-method answer that
     #: carries no `DoesNotExistError` document refusal.
     customer_origin_claim_status: int | None = None
+    #: When set, the Site-side origin claim enforces the 0.5.0 endpoint contract for Deals: a
+    #: claim naming a Deal outside this set is refused with a `DoesNotExistError` 404, exactly
+    #: as the real endpoint refuses an origin pointing at a Deal that does not exist.
+    customer_origin_known_deals: set[str] | None = None
     #: Recorded (method, path, params, json) tuples, in order.
     requests: list[tuple[str, str, dict[str, Any], Any]] = field(default_factory=list)
     _counter: int = 0
@@ -294,6 +298,14 @@ class FakeFrappeSite:
         if not customer or not deal:
             return httpx.Response(
                 400, json={"exc_type": "ValidationError", "exception": "malformed claim"}
+            )
+        if self.customer_origin_known_deals is not None and deal not in self.customer_origin_known_deals:
+            return httpx.Response(
+                404,
+                json={
+                    "exc_type": "DoesNotExistError",
+                    "exception": f"CRM Deal {deal} not found",
+                },
             )
         with self._claim_lock:
             for row in self.rows.get("Customer", []):

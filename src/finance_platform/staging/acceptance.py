@@ -18,7 +18,7 @@ from .config import ASSIGNABLE_ROLES
 
 ROOT = Path(__file__).resolve().parents[3]
 TEST_FILE = Path("tests/integration/test_frappe_site_contract.py")
-EXTENSION_VERSION = "0.4.0"
+EXTENSION_VERSION = "0.5.0"
 REQUIRED = ("FINPLAT_FRAPPE_SITE_URL", "FINPLAT_FRAPPE_API_KEY",
             "FINPLAT_FRAPPE_API_SECRET", "FINPLAT_STAGING_USERS")
 MUTATION = ("FINPLAT_STAGING_ALLOW_MUTATING_LIVE_TESTS",
@@ -178,7 +178,7 @@ def validate_environment(mode: str, env: Mapping[str, str]) -> list[dict[str, An
     if url.scheme != "https" and url.hostname not in {"localhost", "127.0.0.1", "::1"}:
         raise AcceptanceError("FINPLAT_FRAPPE_SITE_URL must use HTTPS except on loopback.")
     if str(env.get("FINPLAT_STAGING_EXTENSION_VERSION", EXTENSION_VERSION)) != EXTENSION_VERSION:
-        raise AcceptanceError("This runner requires FINPLAT_STAGING_EXTENSION_VERSION=0.4.0.")
+        raise AcceptanceError("This runner requires FINPLAT_STAGING_EXTENSION_VERSION=0.5.0.")
     users = parse_users(str(env["FINPLAT_STAGING_USERS"]))
     flags = [str(env.get(name, "")).strip() for name in MUTATION]
     if mode == "mutating":

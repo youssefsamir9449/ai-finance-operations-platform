@@ -2362,6 +2362,28 @@ def test_a_claim_for_a_customer_that_does_not_exist_is_a_missing_record(tmp_path
     assert resource_writes == []
 
 
+def test_a_claim_for_a_deal_that_does_not_exist_is_a_missing_record_not_a_missing_endpoint(tmp_path):
+    """The 0.5.0 endpoint refuses an origin naming a nonexistent Deal with a 404 that carries
+    `DoesNotExistError`; the transport must read it as a missing record - not as the bare 404 of
+    a Site without the extension, which is a different, operational refusal."""
+    fake = _RacyCustomerUpdateSite(threading.Barrier(2))
+    _populate(fake)
+    known = {row["name"] for row in fake.rows[CRM_DEAL]}
+    fake.customer_origin_known_deals = known
+    fake.rows[CUSTOMER] = [{"name": "CUST-1", "customer_type": "Company", "crm_deal": ""}]
+    bound = agency(fake)
+
+    with pytest.raises(NotFoundError):
+        bound.claim_customer_origin("CUST-1", "CRM-DEAL-NOT-THERE")
+
+    resource_writes = [
+        (method, path)
+        for method, path, _params, _payload in fake.requests
+        if method in {"POST", "PUT"} and path.startswith("/api/resource/")
+    ]
+    assert resource_writes == []
+
+
 # -- 18: the invariants together -----------------------------------------------
 def test_one_provisioning_history_holds_every_invariant_at_once(tmp_path):
     """The combined lifecycle: gate, identities, origin, concurrency, partial failure, recovery.

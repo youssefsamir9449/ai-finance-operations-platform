@@ -14,6 +14,8 @@ Run them on the self-hosted Agency bench host:
     export FINPLAT_AGENCY_SITE=agency.example.test
     export FINPLAT_AGENCY_COMPANY='the-exact-existing-company-name'
     export FINPLAT_AGENCY_INTEGRATION_USER=finplat-agency@example.test
+    export FINPLAT_AGENCY_BASE_URL=http://127.0.0.1:8000
+    export FINPLAT_AGENCY_INTEGRATION_TOKEN='api-key:api-secret'
     export FINPLAT_STAGING_ALLOW_MUTATING_LIVE_TESTS=1
     export FINPLAT_STAGING_DISPOSABLE_SITE_CONFIRMED=1
     pytest tests/integration/test_agency_customer_origin_concurrency.py -m live -q
@@ -23,13 +25,23 @@ requires them: the first authorizes mutating tests, the second is the operator's
 statement that this exact Site is isolated and disposable. A manual run against a production
 Agency Site or any customer Site is never acceptable.
 
-The race works like the Purchase Invoice race this repository already runs: two threads, each
-with its own `frappe.init`/`frappe.connect` (a genuinely independent MariaDB connection, proven
-by a distinct `CONNECTION_ID()`), synchronized at a barrier inside the claim immediately before
-the locking read, so both requests reach the row lock at the same moment. The winner commits; the
-loser waits on the row lock, then reads and returns the winner's origin. Direct Python invocation
-is not an HTTP request: each worker commits only after its whole operation succeeds and rolls back
-on failure, which is the request-transaction semantics the endpoint relies on.
+Two layers run against the real Site, and they prove different things:
+
+- Layer A (the race): two threads, each with its own `frappe.init`/`frappe.connect` (a genuinely
+  independent MariaDB connection, proven by a distinct `CONNECTION_ID()`), synchronized at a
+  barrier immediately before the locking read, so both requests reach the row lock at the same
+  moment. The winner commits; the loser waits on the row lock, then reads and returns the winner's
+  origin. Direct Python invocation is not an HTTP request: each worker commits only after its
+  whole operation succeeds and rolls back on failure, which is the request-transaction semantics
+  the endpoint relies on.
+- Layer B (the endpoint): the real HTTP method
+  `/api/method/finance_platform_staging.customer_origin.claim_origin` through Frappe's request
+  dispatcher, with the integration account's real credentials: authentication, argument
+  validation, the allowlist authorization boundary, the refused cases, the response shape, and
+  two racing HTTP claims whose outcome the row lock alone decides. The HTTP layer needs the Site
+  URL and the integration token; when the mutating attestations are present but either is
+  missing, these tests fail closed instead of skipping, because an authorized mutating run
+  without its complete configuration is a misconfiguration, not a lesser acceptance.
 """
 
 from __future__ import annotations
@@ -38,6 +50,8 @@ import json
 import os
 import threading
 import time
+import urllib.error
+import urllib.request
 import uuid
 from typing import Any
 
@@ -49,11 +63,15 @@ SITES_PATH = os.environ.get("FINPLAT_AGENCY_SITES_PATH", "")
 SITE = os.environ.get("FINPLAT_AGENCY_SITE", "")
 COMPANY = os.environ.get("FINPLAT_AGENCY_COMPANY", "")
 INTEGRATION_USER = os.environ.get("FINPLAT_AGENCY_INTEGRATION_USER", "")
+BASE_URL = os.environ.get("FINPLAT_AGENCY_BASE_URL", "").rstrip("/")
+INTEGRATION_TOKEN = os.environ.get("FINPLAT_AGENCY_INTEGRATION_TOKEN", "")
 MUTATION_ALLOWED = os.environ.get("FINPLAT_STAGING_ALLOW_MUTATING_LIVE_TESTS", "") == "1"
 DISPOSABLE_CONFIRMED = os.environ.get("FINPLAT_STAGING_DISPOSABLE_SITE_CONFIRMED", "") == "1"
 
 APP = "finance_platform_staging"
 CLAIM_METHOD = f"{APP}.customer_origin.claim_origin"
+CLAIM_PATH = f"/api/method/{CLAIM_METHOD}"
+INTEGRATION_ALLOWLIST_KEY = "finance_platform_staging_integration_users"
 
 needs_agency_site = pytest.mark.skipif(
     not (SITES_PATH and SITE and COMPANY and INTEGRATION_USER),
@@ -75,9 +93,12 @@ required_scenarios = {
     "repeat_claims_are_idempotent_and_never_overwrite",
     "missing_customer_refused",
     "malformed_deal_refused",
+    "nonexistent_deal_refused",
     "unauthorized_caller_refused",
     "interrupted_request_rolls_back_no_persisted_claim",
     "non_transactional_storage_refused",
+    "http_endpoint_claims_repeats_and_no_overwrite",
+    "http_two_concurrent_claims_one_winner",
 }
 
 
@@ -123,6 +144,78 @@ def _database_evidence(frappe) -> dict[str, Any]:
     }
 
 
+def _observe_environment() -> dict[str, Any]:
+    """Record what the runtime actually reports - never a value copied from the lock.
+
+    The workflow gate compares these observations against the repository's lock; this module
+    observes and does not compare, so the evidence is observation and the contract check is a
+    separate, independent step.
+    """
+    _init()
+    try:
+        import frappe
+
+        from finance_platform_staging import __version__ as extension_version
+
+        engine_rows = frappe.db.sql(
+            "select engine from information_schema.tables "
+            "where table_schema = database() and table_name = 'tabCustomer'",
+            as_dict=True,
+        )
+        if not engine_rows:
+            raise AssertionError("tabCustomer is missing from MariaDB; its engine is unknown")
+        observed = {
+            "workflow_run_id": os.environ.get("GITHUB_RUN_ID", "local"),
+            "commit_sha": os.environ.get("GITHUB_SHA", "local"),
+            "frappe_version": str(getattr(frappe, "__version__", "") or ""),
+            "erpnext_version": str(frappe.get_attr("erpnext.__version__") or ""),
+            "crm_version": str(frappe.get_attr("crm.__version__") or ""),
+            "extension_version": str(extension_version or ""),
+            "database_engine": str(getattr(frappe.db, "db_type", "") or ""),
+            "database_version": str(
+                frappe.db.sql("SELECT VERSION() AS v", as_dict=True)[0].get("v")
+            ),
+            "tabcustomer_engine": str((engine_rows[0] or {}).get("engine") or ""),
+        }
+        isolation_rows = frappe.db.sql(
+            "SELECT @@transaction_isolation AS isolation", as_dict=True
+        )
+        observed["transaction_isolation"] = str(
+            (isolation_rows[0] or {}).get("isolation") or ""
+        )
+        frappe.db.rollback()
+        return observed
+    finally:
+        _destroy()
+
+
+def _record_environment() -> dict[str, Any]:
+    """Persist the observed environment once; the workflow gate holds it against the lock."""
+    report_path = os.environ.get("FINPLAT_AGENCY_ORIGIN_EVIDENCE", "agency-origin-evidence.json")
+    observed = _observe_environment()
+    try:
+        if os.path.exists(report_path):
+            with open(report_path, encoding="utf-8") as stream:
+                previous = json.load(stream)
+            if not isinstance(previous, dict):
+                raise ValueError("existing evidence must be an object")
+        else:
+            previous = {"scenarios": [], "cleanup": []}
+        if "scenarios" not in previous or not isinstance(previous.get("scenarios"), list):
+            previous["scenarios"] = []
+        if "cleanup" not in previous or not isinstance(previous.get("cleanup"), list):
+            previous["cleanup"] = []
+        previous["environment"] = observed
+        temporary = f"{report_path}.tmp"
+        with open(temporary, "w", encoding="utf-8") as stream:
+            json.dump(previous, stream, indent=2, sort_keys=True)
+            stream.write("\n")
+        os.replace(temporary, report_path)
+    except (OSError, ValueError) as exc:
+        raise AssertionError(f"could not persist environment evidence: {exc}") from exc
+    return observed
+
+
 @pytest.fixture(scope="module", autouse=True)
 def _reset_origin_evidence():
     """Do not let a prior run contaminate this run's evidence."""
@@ -133,6 +226,22 @@ def _reset_origin_evidence():
     except OSError as exc:
         pytest.fail(f"could not reset Agency origin evidence file {report}: {exc}")
     yield
+    # The final cleanup outcome is evidence: every scenario's records must have been deleted by
+    # the end of the module, and the gate re-reads this summary.
+    if os.path.exists(report):
+        try:
+            with open(report, encoding="utf-8") as stream:
+                evidence = json.load(stream)
+            scenarios = [item.get("scenario") for item in evidence.get("scenarios", [])]
+            cleanups = {item.get("scenario") for item in evidence.get("cleanup", [])}
+            missing_cleanup = sorted(set(scenarios) - cleanups)
+            if missing_cleanup:
+                pytest.fail(
+                    "these scenarios left no verified cleanup record: "
+                    + ", ".join(str(name) for name in missing_cleanup)
+                )
+        except (OSError, ValueError) as exc:
+            pytest.fail(f"the Agency origin evidence could not be re-read for cleanup: {exc}")
 
 
 @pytest.fixture()
@@ -153,6 +262,18 @@ def bench():
         frappe.set_user(INTEGRATION_USER)
         if not frappe.has_permission("Customer", "write"):
             pytest.skip(f"the configured integration user {INTEGRATION_USER} cannot write Customer")
+        if not frappe.has_permission("CRM Deal", "read"):
+            pytest.skip(
+                f"the configured integration user {INTEGRATION_USER} cannot read CRM Deal, so "
+                "the claim's Deal verification would refuse every origin"
+            )
+        allowlist = frappe.conf.get(INTEGRATION_ALLOWLIST_KEY) or []
+        if INTEGRATION_USER not in list(allowlist):
+            pytest.skip(
+                f"the Site's site_config.json does not list {INTEGRATION_USER} in "
+                f"{INTEGRATION_ALLOWLIST_KEY}; the 0.5.0 claim endpoint refuses callers outside "
+                "the integration allowlist. Configure the allowlist per deploy/agency-site/README.md"
+            )
         yield []
     finally:
         try:
@@ -179,7 +300,7 @@ def _record_evidence(scenario: str, workers: list[dict[str, Any]], extra: dict[s
             if not isinstance(previous, dict) or not isinstance(previous.get("scenarios"), list):
                 raise ValueError("existing evidence must contain a scenarios list")
         else:
-            previous = {"scenarios": []}
+            previous = {"scenarios": [], "cleanup": []}
         if any(
             isinstance(item, dict) and item.get("scenario") == scenario
             for item in previous["scenarios"]
@@ -194,6 +315,59 @@ def _record_evidence(scenario: str, workers: list[dict[str, Any]], extra: dict[s
     except (OSError, ValueError) as exc:
         raise AssertionError(f"could not persist origin evidence to {report_path}: {exc}") from exc
     print(f"Agency origin evidence: {json.dumps(record, sort_keys=True)}")
+
+
+def _record_cleanup(scenario: str, records: dict[str, Any], *, extra: dict[str, Any] | None = None) -> None:
+    """Record that exactly the records this scenario created were deleted, after verifying it.
+
+    The cleanup evidence names what was deleted and by which scenario, so the gate can check that
+    a scenario only ever removed the records it created. Call this only after the deletion
+    succeeded; a failed deletion raises and fails the test without a cleanup record.
+    """
+    report_path = os.environ.get("FINPLAT_AGENCY_ORIGIN_EVIDENCE", "agency-origin-evidence.json")
+    entry = {
+        "scenario": scenario,
+        "created": {
+            "customer": str(records.get("customer", "")),
+            "deals": [str(deal) for deal in records.get("deals", [])],
+            "organization": str(records.get("organization", "")),
+        },
+        "deleted": True,
+    }
+    if extra:
+        entry.update(extra)
+    try:
+        if os.path.exists(report_path):
+            with open(report_path, encoding="utf-8") as stream:
+                previous = json.load(stream)
+            if not isinstance(previous, dict):
+                raise ValueError("existing evidence must be an object")
+        else:
+            previous = {"scenarios": [], "cleanup": []}
+        if "cleanup" not in previous or not isinstance(previous.get("cleanup"), list):
+            previous["cleanup"] = []
+        previous["cleanup"].append(entry)
+        temporary = f"{report_path}.tmp"
+        with open(temporary, "w", encoding="utf-8") as stream:
+            json.dump(previous, stream, indent=2, sort_keys=True)
+            stream.write("\n")
+        os.replace(temporary, report_path)
+    except (OSError, ValueError) as exc:
+        raise AssertionError(f"could not persist cleanup evidence to {report_path}: {exc}") from exc
+
+
+def _record_environment_once() -> None:
+    """The first connected scenario records the observed environment for this run."""
+    report_path = os.environ.get("FINPLAT_AGENCY_ORIGIN_EVIDENCE", "agency-origin-evidence.json")
+    try:
+        if os.path.exists(report_path):
+            with open(report_path, encoding="utf-8") as stream:
+                previous = json.load(stream)
+            if isinstance(previous, dict) and "environment" in previous:
+                return
+    except (OSError, ValueError):
+        pass
+    _record_environment()
 
 
 # -- unique test records and their cleanup -----------------------------
@@ -394,6 +568,7 @@ def _synchronize_claims_at_the_storage_check(barrier: threading.Barrier):
 @needs_mutation_authorization
 def test_two_independent_connections_race_to_claim_one_origin(bench):
     """Exactly one racing claim wins; the loser receives the persisted winner and nothing is lost."""
+    _record_environment_once()
     records = _create_race_records()
     restore = None
     try:
@@ -468,6 +643,10 @@ def test_two_independent_connections_race_to_claim_one_origin(bench):
                 "loser_deal": second if persisted == first else first,
                 "persisted_origin": persisted,
                 "customer_count_with_origin": 1,
+                "answers": [
+                    {key: answer[key] for key in ("claimed", "crm_deal", "customer")}
+                    for answer in answers
+                ],
                 "losing_answer": {k: losers[0][k] for k in ("claimed", "crm_deal")},
             },
         )
@@ -475,12 +654,14 @@ def test_two_independent_connections_race_to_claim_one_origin(bench):
         if restore is not None:
             restore()
         _delete_race_records(records)
+        _record_cleanup("two_concurrent_claims_one_winner", records)
 
 
 @needs_agency_site
 @needs_mutation_authorization
 def test_repeat_claims_are_idempotent_and_never_overwrite(bench):
     """A second claim - same Deal or the other one - returns the existing origin unchanged."""
+    _record_environment_once()
     records = _create_race_records()
     try:
         customer = records["customer"]
@@ -513,12 +694,14 @@ def test_repeat_claims_are_idempotent_and_never_overwrite(bench):
         )
     finally:
         _delete_race_records(records)
+        _record_cleanup("repeat_claims_are_idempotent_and_never_overwrite", records)
 
 
 @needs_agency_site
 @needs_mutation_authorization
 def test_a_missing_customer_and_a_malformed_deal_are_refused(bench):
     """The endpoint refuses a Customer that does not exist and a missing Deal argument."""
+    _record_environment_once()
     records = _create_race_records()
     try:
         _init()
@@ -550,12 +733,53 @@ def test_a_missing_customer_and_a_malformed_deal_are_refused(bench):
         )
     finally:
         _delete_race_records(records)
+        _record_cleanup("missing_customer_refused", records)
+        _record_cleanup("malformed_deal_refused", records)
+
+
+@needs_agency_site
+@needs_mutation_authorization
+def test_a_nonexistent_deal_is_refused_and_no_origin_is_written(bench):
+    """A well-formed but nonexistent Deal name is refused: the origin never points at nothing.
+
+    This is the malformed-Deal gap the endpoint's argument validation could not see: empty and
+    null Deals were refused, but a non-empty identifier for a Deal that does not exist would have
+    been written as the origin. The 0.5.0 endpoint verifies the Deal exists and that the caller
+    may read it, so the refusal here is the documented fail-closed behavior.
+    """
+    _record_environment_once()
+    records = _create_race_records()
+    try:
+        customer = records["customer"]
+        nonexistent = f"CRM-DEAL-NOT-EXIST-{_suffix()}"
+        _init()
+        import frappe
+
+        from finance_platform_staging import customer_origin
+
+        try:
+            frappe.set_user(INTEGRATION_USER)
+            with pytest.raises(frappe.DoesNotExistError):
+                customer_origin.claim_origin(customer=customer, deal=nonexistent)
+        finally:
+            frappe.db.rollback()
+            _destroy()
+        assert _persisted_origin(customer) == "", "a nonexistent Deal was persisted as an origin"
+        _record_evidence(
+            "nonexistent_deal_refused",
+            [],
+            {"refused_deal": nonexistent, "persisted_origin": ""},
+        )
+    finally:
+        _delete_race_records(records)
+        _record_cleanup("nonexistent_deal_refused", records)
 
 
 @needs_agency_site
 @needs_mutation_authorization
 def test_an_unauthorized_caller_cannot_change_the_customer(bench):
     """An authenticated account without Customer write permission is refused and changes nothing."""
+    _record_environment_once()
     records = _create_race_records()
     readonly_user = None
     _init()
@@ -598,6 +822,7 @@ def test_an_unauthorized_caller_cannot_change_the_customer(bench):
         _record_evidence("unauthorized_caller_refused", [], {"unauthorized_user": readonly_user})
     finally:
         _delete_race_records(records)
+        _record_cleanup("unauthorized_caller_refused", records)
         if readonly_user:
             _init()
             try:
@@ -618,6 +843,7 @@ def test_an_unauthorized_caller_cannot_change_the_customer(bench):
 @needs_mutation_authorization
 def test_an_interrupted_request_leaves_no_persisted_claim(bench):
     """A request whose transaction never commits persists nothing, and a clean retry claims once."""
+    _record_environment_once()
     records = _create_race_records()
     try:
         customer = records["customer"]
@@ -659,6 +885,7 @@ def test_an_interrupted_request_leaves_no_persisted_claim(bench):
         )
     finally:
         _delete_race_records(records)
+        _record_cleanup("interrupted_request_rolls_back_no_persisted_claim", records)
 
 
 @needs_agency_site
@@ -673,6 +900,7 @@ def test_unverifiable_transactional_storage_is_refused(bench):
     it would break the disposable Site's own operation mid-test, and the refusal branch is one
     `if` shared by both cases.
     """
+    _record_environment_once()
     records = _create_race_records()
     try:
         _init()
@@ -701,3 +929,224 @@ def test_unverifiable_transactional_storage_is_refused(bench):
         )
     finally:
         _delete_race_records(records)
+        _record_cleanup("non_transactional_storage_refused", records)
+
+
+# -- the HTTP endpoint -------------------------------------------------
+def _http_request(
+    method: str,
+    path: str,
+    *,
+    payload: dict[str, Any] | None = None,
+    token: str | None = None,
+    timeout: float = 35.0,
+) -> tuple[int, dict[str, Any] | None]:
+    """One real request through Frappe's HTTP dispatcher, with the Site's own Host header.
+
+    `token=None` sends no Authorization header at all, which is how an unauthenticated caller
+    reaches the endpoint; `token=_TOKEN` is the integration account's real credential, which is
+    sent to the Site and never printed.
+    """
+    url = f"{BASE_URL}{path}"
+    headers = {"Host": SITE, "Accept": "application/json"}
+    if token is not None:
+        headers["Authorization"] = f"token {token}"
+    data = None
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    request = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            body = response.read()
+    except urllib.error.HTTPError as exc:
+        body = exc.read()
+        status = int(exc.code)
+    else:
+        status = int(response.status)
+    parsed: dict[str, Any] | None = None
+    if body:
+        try:
+            parsed = json.loads(body.decode("utf-8"))
+        except ValueError:
+            parsed = None
+    return status, parsed
+
+
+def _claim_over_http(customer: str, deal: str, *, token: str | None = None) -> tuple[int, dict[str, Any] | None, dict[str, Any] | None]:
+    status, body = _http_request(
+        "POST", CLAIM_PATH, payload={"customer": customer, "deal": deal}, token=token
+    )
+    message = body.get("message") if isinstance(body, dict) else None
+    return status, message, body
+
+
+def _require_http_configuration() -> None:
+    """Fail closed when an authorized mutating run lacks its HTTP layer configuration.
+
+    A skip here would let an authorized mutating acceptance pass quietly without its HTTP layer,
+    which is exactly the silent-partial-pass this suite exists to prevent.
+    """
+    if not (BASE_URL and INTEGRATION_TOKEN):
+        pytest.fail(
+            "the mutating Agency origin acceptance is authorized, but its HTTP layer is not "
+            "configured: FINPLAT_AGENCY_BASE_URL and FINPLAT_AGENCY_INTEGRATION_TOKEN are "
+            "required, because Layer B exercises the real endpoint through Frappe's request "
+            "dispatcher. An authorized mutating run without its complete configuration is a "
+            "misconfiguration, not a lesser acceptance."
+        )
+
+
+@needs_agency_site
+@needs_mutation_authorization
+def test_the_http_endpoint_claims_repeats_and_never_overwrites(bench):
+    """Layer B: the real endpoint through Frappe's request dispatcher and authentication.
+
+    A valid first claim wins; repeating the same claim and attempting a different Deal both
+    return the established origin without overwriting it; a missing Customer, a malformed
+    argument, a nonexistent Deal and an unauthenticated caller are refused; a GET is refused
+    because the method is POST-only; and the response carries exactly the three documented
+    fields - never a database internal or a credential.
+    """
+    _require_http_configuration()
+    _record_environment_once()
+    records = _create_race_records()
+    try:
+        customer = records["customer"]
+        first, second = records["deals"]
+
+        status, message, _body = _claim_over_http(customer, first)
+        assert status == 200, f"the first HTTP claim was not accepted: {status}"
+        assert isinstance(message, dict), "the accepted claim carries no result object"
+        assert message.get("claimed") is True and message.get("crm_deal") == first, message
+        assert set(message) == {"claimed", "crm_deal", "customer"}, message
+
+        persisted = _persisted_origin(customer)
+        assert persisted == first, "the HTTP claim did not persist the origin"
+
+        # A repeated claim through the same HTTP path is idempotent.
+        status, message, _body = _claim_over_http(customer, first)
+        assert status == 200 and message.get("claimed") is False and message.get("crm_deal") == first
+
+        # A different Deal through HTTP does not move the origin.
+        status, message, _body = _claim_over_http(customer, second)
+        assert status == 200 and message.get("claimed") is False and message.get("crm_deal") == first
+
+        # A missing Customer is a missing record.
+        status, _message, body = _claim_over_http(f"FP-RACE-404-{_suffix()}", first)
+        assert status == 404, f"a missing Customer was not refused: {status}"
+        assert isinstance(body, dict) and body.get("exc_type") == "DoesNotExistError", body
+
+        # A malformed argument is refused.
+        status, _message, body = _claim_over_http(customer, "")
+        assert status in (403, 417), f"a malformed Deal was not refused: {status}"
+        status, _message, body = _claim_over_http(customer, "   ")
+        assert status in (403, 417), f"a blank Deal was not refused: {status}"
+
+        # A well-formed but nonexistent Deal is refused, not written.
+        nonexistent = f"CRM-DEAL-NOT-EXIST-{_suffix()}"
+        status, _message, body = _claim_over_http(customer, nonexistent)
+        assert status == 404, f"a nonexistent Deal was not refused over HTTP: {status}"
+        assert isinstance(body, dict) and body.get("exc_type") == "DoesNotExistError", body
+
+        # An unauthenticated caller is refused and changes nothing.
+        status, _message, body = _claim_over_http(customer, second, token=None)
+        assert status == 403, f"an unauthenticated claim was not refused: {status}"
+
+        # The method is POST-only: the dispatcher refuses a GET.
+        status, _body = _http_request("GET", CLAIM_PATH, payload=None, token=INTEGRATION_TOKEN)
+        assert status == 403, f"a GET against the POST-only endpoint was not refused: {status}"
+
+        # Nothing but the first claim was ever written.
+        assert _persisted_origin(customer) == first
+        assert _customer_count_with_origin(first) == 1
+        _record_evidence(
+            "http_endpoint_claims_repeats_and_no_overwrite",
+            [],
+            {
+                "customer": customer,
+                "first_claim": first,
+                "persisted_origin": first,
+                "attempts": [first, first, second],
+                "http_status_first_claim": 200,
+                "http_status_unauthenticated": 403,
+                "http_status_get": 403,
+                "http_status_nonexistent_deal": 404,
+            },
+        )
+    finally:
+        _delete_race_records(records)
+        _record_cleanup("http_endpoint_claims_repeats_and_no_overwrite", records)
+
+
+@needs_agency_site
+@needs_mutation_authorization
+def test_two_concurrent_http_claims_prove_one_winner(bench):
+    """Layer B race: two HTTP claims fired together, decided by the row lock alone.
+
+    No request-level instrumentation is used and none is needed: the row lock is the control the
+    endpoint exists for, so both requests are simply sent as close together as a barrier allows,
+    and the persisted outcome - exactly one winner, one immutable origin, no second Customer - is
+    read back independently afterwards.
+    """
+    _require_http_configuration()
+    _record_environment_once()
+    records = _create_race_records()
+    try:
+        customer = records["customer"]
+        first, second = records["deals"]
+        outcomes: list[tuple[int, dict[str, Any] | None] | None] = [None, None]
+        barrier = threading.Barrier(2, timeout=30)
+
+        def claim_over_http(index: int, deal: str) -> None:
+            try:
+                barrier.wait(timeout=30)
+                outcomes[index] = _claim_over_http(customer, deal)[:2]
+            except Exception as exc:  # noqa: BLE001 - asserted below as a failed claim
+                outcomes[index] = exc
+
+        threads = [
+            threading.Thread(target=claim_over_http, args=(0, first), name="http-origin-claim-0"),
+            threading.Thread(target=claim_over_http, args=(1, second), name="http-origin-claim-1"),
+        ]
+        for thread in threads:
+            thread.start()
+        deadline = time.monotonic() + 70
+        for thread in threads:
+            thread.join(timeout=max(0, deadline - time.monotonic()))
+        alive = [thread.name for thread in threads if thread.is_alive()]
+        assert not alive, f"the HTTP claim workers exceeded the deadline: {alive}"
+        assert not barrier.broken, "the HTTP claim barrier broke or timed out"
+
+        answers = [outcome for outcome in outcomes if isinstance(outcome, tuple)]
+        assert len(answers) == 2, outcomes
+        assert all(status == 200 for status, _message in answers), answers
+        messages = [message for _status, message in answers]
+        assert all(isinstance(message, dict) for message in messages), answers
+        winners = [message for message in messages if message.get("claimed") is True]
+        losers = [message for message in messages if message.get("claimed") is False]
+        assert len(winners) == 1 and len(losers) == 1, answers
+        assert losers[0].get("crm_deal") == winners[0].get("crm_deal"), answers
+
+        persisted = _persisted_origin(customer)
+        assert persisted == winners[0].get("crm_deal"), "the persisted HTTP origin is not the winner"
+        assert persisted in {first, second}
+        assert _customer_count_with_origin(persisted) == 1
+        _record_evidence(
+            "http_two_concurrent_claims_one_winner",
+            [],
+            {
+                "customer": customer,
+                "winner_deal": persisted,
+                "loser_deal": second if persisted == first else first,
+                "persisted_origin": persisted,
+                "customer_count_with_origin": 1,
+                "responses": [
+                    {key: message[key] for key in ("claimed", "crm_deal", "customer")}
+                    for message in messages
+                ],
+            },
+        )
+    finally:
+        _delete_race_records(records)
+        _record_cleanup("http_two_concurrent_claims_one_winner", records)

@@ -12,6 +12,7 @@ RUNTIME_VALIDATOR="$SCRIPT_DIR/runtime_validation.py"
 : "${AGENCY_BENCH_PATH:?Set AGENCY_BENCH_PATH to the provisioned Bench path}"
 : "${AGENCY_SITE:?Set AGENCY_SITE to the provisioned Agency Site hostname}"
 : "${AGENCY_ERPNext_COMPANY:?Set AGENCY_ERPNext_COMPANY to the configured Agency Company}"
+: "${AGENCY_INTEGRATION_USER:?Set AGENCY_INTEGRATION_USER to the designated integration account}"
 : "${AGENCY_BASE_URL:?Set AGENCY_BASE_URL to the running Agency Site URL, e.g. http://127.0.0.1:8000}"
 
 if [[ "$AGENCY_BENCH_PATH" != /* || "$AGENCY_BENCH_PATH" == "$REPO_ROOT"/* ]]; then
@@ -153,6 +154,7 @@ printf 'PASS Bench app registry: %s\n' "$EXTENSION_NAME"
 
 cd "$AGENCY_BENCH_PATH"
 export AGENCY_ERPNext_COMPANY
+export AGENCY_INTEGRATION_USER
 bench --site "$AGENCY_SITE" console <<'PY'
 import importlib
 import os
@@ -340,6 +342,48 @@ expected = {
 if actual != expected:
     raise RuntimeError(f"Unexpected ERPNext CRM Settings: {actual!r}; expected {expected!r}")
 
+# The designated integration account: an existing, enabled Desk account whose Customer-write and
+# CRM Deal-read permissions the origin claim needs, and whose username the Site-side
+# integration-account allowlist carries (the 0.5.0 claim endpoint refuses every other caller).
+# Read-only checks; the account is created and granted by the operator, never by validation.
+integration_user = os.environ["AGENCY_INTEGRATION_USER"]
+if not frappe.db.exists("User", integration_user):
+    raise RuntimeError(
+        f"the designated integration account {integration_user} does not exist on this Site"
+    )
+user_row = frappe.db.get_value(
+    "User",
+    integration_user,
+    ("enabled", "user_type"),
+    as_dict=True,
+)
+if not user_row or int(user_row.enabled or 0) != 1 or user_row.user_type != "System User":
+    raise RuntimeError(
+        f"the designated integration account {integration_user} is not an enabled System User; "
+        "the origin claim is available only to an authenticated Desk account"
+    )
+allowlist = frappe.conf.get("finance_platform_staging_integration_users")
+if allowlist != [integration_user]:
+    raise RuntimeError(
+        "the Site-side finance_platform_staging_integration_users allowlist is "
+        f"{allowlist!r}, not exactly [{integration_user!r}]; the 0.5.0 origin-claim endpoint "
+        "refuses callers outside this allowlist"
+    )
+if not frappe.has_permission("Customer", "write", user=integration_user):
+    raise RuntimeError(
+        f"the integration account {integration_user} cannot write Customer; the origin claim "
+        "checks the framework permission against the locked document and would refuse it"
+    )
+if not frappe.has_permission("CRM Deal", "read", user=integration_user):
+    raise RuntimeError(
+        f"the integration account {integration_user} cannot read CRM Deal; the origin claim "
+        "verifies the named Deal is readable by the caller and would refuse every claim"
+    )
+print(
+    f"PASS integration account {integration_user} exists, is allowlisted, and holds the "
+    "permissions the origin claim checks"
+)
+
 # ERPNext's own CRM Settings is the gate that closes the Sales Order and Quotation paths the CRM
 # checkbox cannot: erpnext.crm.frappe_crm_api.create_customer runs validate_frappe_crm_sync()
 # first, which throws while enable_frappe_crm_data_synchronization is clear. A Site with the gate
@@ -397,7 +441,7 @@ require_custom_field("Customer", "platform_crm_organization", unique=True)
 require_custom_field("Customer", "platform_crm_contact", unique=True)
 require_custom_field("Customer", "platform_operation_key", unique=True)
 
-print("PASS CRM DocTypes, Python imports, registered hooks, /crm route, ERPNext CRM Settings, the native Customer-creation gate and the custom fields the platform depends on")
+print("PASS CRM DocTypes, Python imports, registered hooks, /crm route, ERPNext CRM Settings, the native Customer-creation gate, the custom fields the platform depends on, and the designated integration account's allowlist and permissions")
 PY
 
 HTTP_STATUS="$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' --max-time 15 --header "Host: $AGENCY_SITE" "${AGENCY_BASE_URL%/}/crm")"

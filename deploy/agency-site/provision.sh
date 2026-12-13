@@ -23,6 +23,10 @@ if [[ ! "$AGENCY_SITE" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*[A-Za-z0-9]$ ]]; then
   printf 'AGENCY_SITE must be a valid hostname without a scheme or path.\n' >&2
   exit 2
 fi
+if [[ -n "${AGENCY_INTEGRATION_USER:-}" && "$AGENCY_INTEGRATION_USER" == *\'* ]]; then
+  printf 'AGENCY_INTEGRATION_USER must not contain a single quote: it is configured as a Python literal through the supported set-config path.\n' >&2
+  exit 2
+fi
 if [[ ! -f "$APP_LOCK" || ! -f "$ENV_LOCK" || ! -f "$RUNTIME_VALIDATOR" || ! -f "$EXTENSION_DIGEST_TOOL" ]]; then
   printf 'Agency lock files, the runtime validator or the extension digest tool are missing.\n' >&2
   exit 2
@@ -360,6 +364,59 @@ if refused:
 PY
 }
 
+# The Site-side integration-account allowlist the 0.5.0 claim endpoint authorizes against. The
+# account itself is an operator-created record with its own credentials and permissions; this
+# step never creates a user, it only registers an existing one and verifies the write took.
+configure_integration_allowlist() {
+  if [[ -z "${AGENCY_INTEGRATION_USER:-}" ]]; then
+    printf 'The Site-side integration-account allowlist was not configured. Create the dedicated integration account on the Site (with CRM Deal read and Customer write permission), then rerun with AGENCY_INTEGRATION_USER set to its username.\n' >&2
+    return 3
+  fi
+  export AGENCY_INTEGRATION_USER
+  bench --site "$AGENCY_SITE" console <<'PY'
+import os
+
+import frappe
+
+user = os.environ["AGENCY_INTEGRATION_USER"]
+if not frappe.db.exists("User", user):
+    raise RuntimeError(
+        f"the integration account {user} does not exist on this Site. Create it with its own "
+        "credentials and grant it CRM Deal read and Customer write permission by hand first; "
+        "provisioning never creates or modifies user accounts."
+    )
+PY
+  bench --site "$AGENCY_SITE" set-config finance_platform_staging_integration_users \
+    "['$AGENCY_INTEGRATION_USER']" --parse
+  bench --site "$AGENCY_SITE" console <<'PY'
+import os
+
+import frappe
+
+user = os.environ["AGENCY_INTEGRATION_USER"]
+allowlist = frappe.conf.get("finance_platform_staging_integration_users")
+if allowlist != [user]:
+    raise RuntimeError(
+        "the Site-side integration-account allowlist was not persisted as exactly the "
+        f"configured account: {allowlist!r}. The origin-claim endpoint refuses callers outside "
+        "this allowlist, so it would refuse the integration account itself."
+    )
+if not frappe.has_permission("Customer", "write", user=user):
+    raise RuntimeError(
+        f"the integration account {user} cannot write Customer; the origin claim checks the "
+        "framework permission against the locked document and would refuse every claim. Grant "
+        "the permission by hand and rerun."
+    )
+if not frappe.has_permission("CRM Deal", "read", user=user):
+    raise RuntimeError(
+        f"the integration account {user} cannot read CRM Deal; the origin claim verifies the "
+        "named Deal exists and is readable by the caller, and would refuse every claim. Grant "
+        "the permission by hand and rerun."
+    )
+print(f"PASS integration allowlist configured and verified for {user}")
+PY
+}
+
 SITE_CONFIG="$BENCH_PATH/sites/$AGENCY_SITE/site_config.json"
 if [[ -e "$SITE_CONFIG" ]]; then
   printf 'Agency Site already exists. No app installation or migration will be attempted on this path.\n'
@@ -376,6 +433,12 @@ if [[ -e "$SITE_CONFIG" ]]; then
   else
     printf 'Apps are present, but CRM settings are not yet confirmed. Set AGENCY_APPLY_CRM_SETTINGS=1 and AGENCY_ERPNext_COMPANY after completing ERPNext setup.\n' >&2
     exit 3
+  fi
+  if [[ -n "${AGENCY_INTEGRATION_USER:-}" ]]; then
+    configure_integration_allowlist
+    printf 'Site-side integration-account allowlist applied to the existing Agency Site by explicit request.\n'
+  else
+    printf 'The integration-account allowlist remains pending: create the integration account, then rerun with AGENCY_INTEGRATION_USER set.\n' >&2
   fi
   exit 0
 fi
@@ -460,6 +523,16 @@ if [[ "${AGENCY_APPLY_CRM_SETTINGS:-0}" == "1" ]]; then
   printf 'CRM integration settings applied to the new Agency Site by explicit request.\n'
 else
   printf 'Agency Site and apps were provisioned. CRM integration settings remain pending until ERPNext setup creates the Company and AGENCY_APPLY_CRM_SETTINGS=1 is explicitly set.\n'
+fi
+
+# The Site-side integration-account allowlist can only be configured once the account exists: a
+# brand-new Site has no integration account yet, so this step is expected to be completed on the
+# follow-up run (the existing-Site path above) after the operator creates the account.
+if [[ -n "${AGENCY_INTEGRATION_USER:-}" ]]; then
+  configure_integration_allowlist
+  printf 'Site-side integration-account allowlist applied to the new Agency Site by explicit request.\n'
+else
+  printf 'The integration-account allowlist remains pending: create the integration account with its CRM Deal read and Customer write permissions, then rerun with AGENCY_INTEGRATION_USER set to configure the Site-side allowlist.\n'
 fi
 
 printf 'Agency Bench and Site provisioning commands completed. Run validate.sh against this Site before accepting it.\n'
