@@ -173,7 +173,7 @@ def test_socketio_and_queue_endpoint_assignment_is_enforced(tmp_path: Path) -> N
                    "redis_queue": "redis://127.0.0.1:13000",
                    "redis_socketio": "redis://127.0.0.1:13000"}
     with pytest.raises(runtime.RuntimeValidationError, match="redis_queue must be a separate"):
-        check_redis(bench_fixture(tmp_path, wrong_queue))
+        check_redis(bench_fixture(tmp_path / "wrong-queue", wrong_queue))
 
 
 @pytest.mark.parametrize("bad", ["redis://redis-queue:6379", "bad-url"])

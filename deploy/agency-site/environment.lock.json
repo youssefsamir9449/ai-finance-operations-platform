@@ -176,7 +176,14 @@
     "verification": "frappe_docker images/bench/Dockerfile at the date checked. This is upstream's own container recipe, not a pin this repository controls.",
     "deployment_model": "standalone Linux host; not a container image requirement",
     "upstream_image_reference": "docker.io/library/debian:trixie-slim",
-    "external_packages_note": "Names referenced by the upstream Bench image recipe; this lock does not install them or pin their Debian package versions on the host."
+    "external_packages_note": "Names referenced by the upstream Bench image recipe; this lock does not install them or pin their Debian package versions on the host.",
+    "id": "debian",
+    "version_id": "13",
+    "version_codename": "trixie",
+    "dpkg_architecture": "amd64",
+    "uname_machine": "x86_64",
+    "kernel": "Linux",
+    "enforced": true
   },
   "unresolved": [
     {

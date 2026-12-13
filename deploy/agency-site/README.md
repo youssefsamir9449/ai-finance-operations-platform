@@ -185,7 +185,7 @@ It does not create CRM records or mutate customer data.
 
 The environment is intentionally reported as `partially_locked`. Do not describe it as fully reproducible. Frappe,
 ERPNext and CRM the apps ship no lockfile for Python dependencies; Bench resolves declared ranges with a
-floating `uv~=0.13.5`. The upstream container installs Yarn without a version, and Debian system package versions float with the distribution repositories. The script
+floating `uv~=0.13.5`. The upstream Bench container recipe installs Yarn without a version, and Debian system package versions float with the distribution repositories. The script
 uses the versions recorded in `environment.lock.json` and enforces the JavaScript lockfiles, but
 these remaining gaps prevent a claim of bit-for-bit reproducibility.
 
