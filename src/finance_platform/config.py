@@ -119,17 +119,41 @@ class AgencyFrappeSettings(_Section):
     #: credential remain a configured-but-unverified connection without it, rather than a half
     #: invalid one.
     integration_user: str | None = None
+    #: Direct API credentials are disabled by default in deployed environments. An operator may
+    #: enable them only when the deployment's secret-delivery policy explicitly permits direct
+    #: environment injection; OpenBao remains the default deployed source.
+    allow_direct_credentials: bool = False
     api_version: Literal["v1", "v2"] = "v2"
     timeout_seconds: float = Field(default=20.0, gt=0)
 
-    def state(self) -> IntegrationState:
+    def _credential_facts(self) -> tuple[bool, bool, bool]:
         has_secret_path = bool((self.secret_path or "").strip())
-        has_key = bool(
-            self.api_key and self.api_key.get_secret_value().strip()
-        )
-        has_secret = bool(
-            self.api_secret and self.api_secret.get_secret_value().strip()
-        )
+        has_key = bool(self.api_key and self.api_key.get_secret_value().strip())
+        has_secret = bool(self.api_secret and self.api_secret.get_secret_value().strip())
+        return has_secret_path, has_key, has_secret
+
+    def credential_source_error(self, *, deployed: bool) -> str | None:
+        """Return the Agency credential policy violation without revealing secret values."""
+        has_secret_path, has_key, has_secret = self._credential_facts()
+        has_direct = has_key or has_secret
+        if has_secret_path and has_direct:
+            return "Agency credentials name both an OpenBao path and direct values"
+        if has_direct and not (has_key and has_secret):
+            return "Agency direct credentials require a complete non-empty API Key/API Secret pair"
+        if has_secret_path:
+            return None
+        if has_key and has_secret:
+            if deployed and not self.allow_direct_credentials:
+                return (
+                    "direct Agency credentials are disabled in Staging and Production; configure "
+                    "FINPLAT_AGENCY_FRAPPE__SECRET_PATH or explicitly enable the deployment's "
+                    "direct-credential policy"
+                )
+            return None
+        return "the Agency integration requires an explicit credential source"
+
+    def state(self) -> IntegrationState:
+        has_secret_path, has_key, has_secret = self._credential_facts()
         has_direct = has_key or has_secret
         if not has_secret_path and not has_direct:
             return _state(required=True, values=(self.base_url, self.company))
@@ -356,7 +380,20 @@ class Settings(BaseSettings):
         return self.environment in (Environment.STAGING, Environment.PRODUCTION)
 
     def integration_states(self) -> dict[str, IntegrationState]:
-        return {name: section.state() for name, section in self.sections().items()}
+        states = {name: section.state() for name, section in self.sections().items()}
+        if self.environment in (Environment.STAGING, Environment.PRODUCTION):
+            # Agency is a required deployed integration: no URL/Company-only pseudo-configuration
+            # may leave the worker's Agency-key separation check disabled. Direct credentials are
+            # opt-in by a separate deployment policy; a secret path also requires OpenBao itself.
+            source_error = self.agency_frappe.credential_source_error(deployed=True)
+            if source_error or self.agency_frappe.state() is not IntegrationState.CONFIGURED:
+                states["agency_frappe"] = IntegrationState.INVALID
+            elif (
+                (self.agency_frappe.secret_path or "").strip()
+                and self.openbao.state() is not IntegrationState.CONFIGURED
+            ):
+                states["agency_frappe"] = IntegrationState.INVALID
+        return states
 
     def readiness(self) -> ReadinessReport:
         states = self.integration_states()
@@ -397,9 +434,9 @@ class Settings(BaseSettings):
                 "customer document content"
             )
 
-        for name, section in self.sections().items():
-            if section.state() is IntegrationState.INVALID:
-                problems.append(f"{name} is partially configured")
+        for name, state in self.integration_states().items():
+            if state is IntegrationState.INVALID:
+                problems.append(f"{name} is partially configured or violates its deployment policy")
 
         if self.environment in (Environment.STAGING, Environment.PRODUCTION):
             for name, section in self.sections().items():
