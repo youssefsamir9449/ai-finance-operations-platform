@@ -323,6 +323,10 @@ def test_production_readiness_is_not_claimed_from_configuration_alone():
             "api_key": "k",
             "api_secret": "s",
             "company": "Agency Studio LLC",
+            "integration_user": "finplat-agency@example.test",
+            # A deployed Agency section needs an explicit credential policy; this test is about
+            # readiness not being claimed from configuration, so the policy is satisfied here.
+            "allow_direct_credentials": True,
         },  # type: ignore[arg-type]
         euron={"base_url": "https://euron.test", "api_key": "k", "project_id": "p"},  # type: ignore[arg-type]
         frappe_press={"base_url": "https://press.test", "api_key": "k", "api_secret": "s"},  # type: ignore[arg-type]

@@ -400,6 +400,18 @@ class Settings(BaseSettings):
                 states["agency_frappe"] = IntegrationState.INVALID
         return states
 
+    def _invalid_detail(self, name: str) -> str:
+        """The specific reason an integration state is invalid, when one can be named safely."""
+        if name != "agency_frappe":
+            return ""
+        deployed = self.environment in (Environment.STAGING, Environment.PRODUCTION)
+        reason = self.agency_frappe.credential_source_error(deployed=deployed)
+        if reason:
+            return f": {reason}"
+        if not (self.agency_frappe.integration_user or "").strip():
+            return ": the Agency integration user is not configured"
+        return ""
+
     def readiness(self) -> ReadinessReport:
         states = self.integration_states()
         required = PRODUCTION_REQUIRED if self.requires_capability_probe else ()
@@ -441,7 +453,13 @@ class Settings(BaseSettings):
 
         for name, state in self.integration_states().items():
             if state is IntegrationState.INVALID:
-                problems.append(f"{name} is partially configured or violates its deployment policy")
+                # Name the actual violation: "violates its deployment policy" alone leaves the
+                # operator guessing which rule failed, and the Agency credential rules are the
+                # ones a deployment most often gets wrong.
+                problems.append(
+                    f"{name} is partially configured or violates its deployment policy"
+                    + self._invalid_detail(name)
+                )
 
         if self.environment in (Environment.STAGING, Environment.PRODUCTION):
             for name, section in self.sections().items():
