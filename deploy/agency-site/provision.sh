@@ -944,10 +944,14 @@ else:
             "integration identity rather than modified"
         )
     held_roles = {str(row.role) for row in account.get("roles") or []}
-    # get_roles is the permission engine's effective role list, including roles contributed by
-    # Role Profiles. Frappe unions DocPerm grants across every effective role, so checking only
-    # this integration role's Custom DocPerm rows is not a least-privilege proof.
-    effective_roles = {str(role) for role in frappe.get_roles(user)}
+    # Ask the permission API for the target user directly, not frappe.get_roles() (which depends
+    # on the current console session). with_standard=False removes Frappe's automatic All, Guest,
+    # System User and Administrator roles while retaining every effective assigned role.
+    # Role permissions are unioned, so checking only this integration role's Custom DocPerm rows
+    # is not a least-privilege proof.
+    from frappe.permissions import get_roles
+
+    effective_roles = {str(role) for role in get_roles(user, with_standard=False)}
     privileged = sorted(effective_roles & {"System Manager"})
     if privileged:
         raise RuntimeError(

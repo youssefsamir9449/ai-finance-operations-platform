@@ -1202,6 +1202,7 @@ class FakeAccountFrappe:
         if existing_user is not None:
             self.users[str(existing_user.email)] = existing_user
         self.roles: set[str] = set()
+        self.role_profile_roles: dict[str, set[str]] = {}
         #: Scripted effective-permission answers; when a (doctype, ptype) key is present it
         #: overrides the store, which is how a missing *effective* permission is injected.
         self.permission_answers = permission_answers
@@ -1257,12 +1258,19 @@ class FakeAccountFrappe:
             site.ops.append(("get_doc", doctype, name))
             return site.users[name]
 
-        def get_roles(user):
+        def get_effective_roles(user, with_standard=True):
             account = site.users.get(user)
-            if account is None:
-                return ["All"]
             roles = {str(row.role) for row in account.get("roles") or []}
-            return sorted(roles | {"All"})
+            roles.update(site.role_profile_roles.get(user, set()))
+            if with_standard:
+                roles.update({"All", "Guest"})
+                if account is not None and account.get("user_type") == "System User":
+                    roles.add("System User")
+                if user == "Administrator":
+                    roles.add("Administrator")
+            else:
+                roles.difference_update({"All", "Guest", "System User", "Administrator"})
+            return sorted(roles)
 
         def get_value(doctype, name, field, as_dict=False):
             site.ops.append(("get_value", doctype, name, field))
@@ -1371,7 +1379,6 @@ class FakeAccountFrappe:
         module.get_meta = get_meta
         module.db = types.SimpleNamespace(exists=exists, get_value=get_value, commit=lambda: site.ops.append(("commit",)))
         module.get_doc = get_doc
-        module.get_roles = get_roles
         module.get_all = get_all
         module.has_permission = has_permission
         module.conf = SimpleNamespace(get=lambda key: site.deployment_users if key == "finance_platform_staging_deployment_users" else None)
@@ -1381,6 +1388,7 @@ class FakeAccountFrappe:
         permissions_module = types.ModuleType("frappe.permissions")
         permissions_module.add_permission = add_permission
         permissions_module.update_permission_property = update_permission_property
+        permissions_module.get_roles = get_effective_roles
         module.permissions = permissions_module
         return module
 
@@ -1771,6 +1779,17 @@ def test_adoption_refuses_any_unrelated_effective_role_without_changing_the_acco
     assert any(role in str(error) for role in roles if role != ROLE)
     assert site.users[INTEGRATION_USER].saved is False
     assert [row.role for row in site.users[INTEGRATION_USER].roles] == roles
+
+
+def test_adoption_refuses_an_unrelated_role_contributed_by_a_role_profile() -> None:
+    site = FakeAccountFrappe(existing_user=user_document(roles=[]))
+    site.role_profile_roles[INTEGRATION_USER] = {"Sales User"}
+    site.roles = {ROLE}
+    _output, error = run_user_program(site, adopt="1")
+    assert error is not None
+    assert "Sales User" in str(error)
+    assert "effective roles beyond the dedicated integration role" in str(error)
+    assert site.users[INTEGRATION_USER].saved is False
 
 
 def test_an_account_holding_a_privileged_role_is_a_reported_conflict() -> None:
