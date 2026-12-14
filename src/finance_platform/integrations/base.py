@@ -194,7 +194,16 @@ class HttpAdapter:
         operation: str | None = None,
         allow_reauth: bool = True,
     ) -> httpx.Response:
-        operation = operation or f"{method.upper()} {path}"
+        raw_operation = operation or f"{method.upper()} {path}"
+        operation = (
+            str(raw_operation)
+            .replace("/", "_")
+            .replace("\\", "_")
+            .replace("?", "_")
+            .replace("#", "_")
+            .replace("=", "_")
+            .strip()
+        )
         attempt = 1
         reauthenticated = False
         while True:
