@@ -252,6 +252,48 @@ def test_an_ipv4_authority_is_compared_with_its_default_port_folded():
         )
 
 
+@pytest.mark.parametrize(
+    ("customer_host", "agency_host"),
+    [
+        ("127.1", "127.0.0.1"),
+        ("127.0.0.1", "127.1"),
+        ("2130706433", "127.0.0.1"),
+        ("127.0.0.1", "2130706433"),
+        ("0x7f000001", "127.0.0.1"),
+        ("127.0.0.1", "0x7f000001"),
+        ("0177.0.0.1", "127.0.0.1"),
+        ("10.1", "10.0.0.1"),
+    ],
+)
+def test_legacy_ipv4_spellings_cannot_alias_the_agency_site(
+    customer_host: str, agency_host: str
+) -> None:
+    record_ = record()
+    record_.site.base_url = f"https://{customer_host}"
+    with pytest.raises(CustomerCredentialError) as exc:
+        resolve_customer_credentials(
+            StubRegistry(record_),
+            StubReader(GOOD),
+            "cust-a",
+            agency_base_url=f"https://{agency_host}",
+        )
+    assert "Agency Site" in str(exc.value)
+
+
+@pytest.mark.parametrize("invalid_host", ["256.0.0.1", "127.1.2.999"])
+def test_invalid_legacy_numeric_ipv4_hosts_are_refused(invalid_host: str) -> None:
+    record_ = record()
+    record_.site.base_url = f"https://{invalid_host}"
+    with pytest.raises(CustomerCredentialError) as exc:
+        resolve_customer_credentials(
+            StubRegistry(record_),
+            StubReader(GOOD),
+            "cust-a",
+            agency_base_url="https://agency.example.test",
+        )
+    assert "usable IPv4 Site host" in str(exc.value)
+
+
 def test_an_explicit_non_default_port_stays_a_distinct_origin():
     # A non-default port is a genuinely different origin, on both sides of the comparison: the
     # Agency Site on :8443 is not the Site a customer binding reaches on the default port.

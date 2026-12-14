@@ -83,6 +83,8 @@ def run_cli(monkeypatch: pytest.MonkeyPatch, env: dict[str, str], *argv: str) ->
         "FINPLAT_AGENCY_FRAPPE__API_KEY",
         "FINPLAT_AGENCY_FRAPPE__API_SECRET",
         "FINPLAT_AGENCY_FRAPPE__SECRET_PATH",
+        "FINPLAT_AGENCY_FRAPPE__ALLOW_DIRECT_CREDENTIALS",
+        "FINPLAT_ENVIRONMENT",
         "FINPLAT_OPENBAO__BASE_URL",
         "FINPLAT_OPENBAO__TOKEN",
         "AGENCY_CREDENTIAL_HANDOFF_FILE",
@@ -131,7 +133,11 @@ def test_the_cli_uses_the_activation_handoff_file_when_it_is_the_one_source(
     handoff.chmod(0o600)
     status = run_cli(
         monkeypatch,
-        {**BASE_ENV, "AGENCY_CREDENTIAL_HANDOFF_FILE": str(handoff)},
+        {
+            **BASE_ENV,
+            "FINPLAT_ENVIRONMENT": "production",
+            "AGENCY_CREDENTIAL_HANDOFF_FILE": str(handoff),
+        },
     )
     assert status == 0
     spec = recorded_verification[0]
@@ -147,6 +153,48 @@ def test_the_cli_uses_a_complete_direct_pair(
             **BASE_ENV,
             "FINPLAT_AGENCY_FRAPPE__API_KEY": "direct-key",
             "FINPLAT_AGENCY_FRAPPE__API_SECRET": "direct-secret",
+        },
+    )
+    assert status == 0
+    assert recorded_verification[0].api_key.get_secret_value() == "direct-key"
+
+
+@pytest.mark.parametrize("environment", ["staging", "production"])
+def test_deployed_direct_credentials_are_refused_without_the_platform_opt_in(
+    monkeypatch: pytest.MonkeyPatch,
+    recorded_verification: list,
+    capsys: pytest.CaptureFixture,
+    environment: str,
+) -> None:
+    with pytest.raises(SystemExit) as refusal:
+        run_cli(
+            monkeypatch,
+            {
+                **BASE_ENV,
+                "FINPLAT_ENVIRONMENT": environment,
+                "FINPLAT_AGENCY_FRAPPE__API_KEY": "direct-key",
+                "FINPLAT_AGENCY_FRAPPE__API_SECRET": "direct-secret",
+            },
+        )
+    assert refusal.value.code == 2
+    assert not recorded_verification
+    assert "direct Agency credentials are disabled in Staging and Production" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("environment", ["staging", "production"])
+def test_deployed_direct_credentials_work_only_with_the_platform_opt_in(
+    monkeypatch: pytest.MonkeyPatch,
+    recorded_verification: list,
+    environment: str,
+) -> None:
+    status = run_cli(
+        monkeypatch,
+        {
+            **BASE_ENV,
+            "FINPLAT_ENVIRONMENT": environment,
+            "FINPLAT_AGENCY_FRAPPE__API_KEY": "direct-key",
+            "FINPLAT_AGENCY_FRAPPE__API_SECRET": "direct-secret",
+            "FINPLAT_AGENCY_FRAPPE__ALLOW_DIRECT_CREDENTIALS": "true",
         },
     )
     assert status == 0

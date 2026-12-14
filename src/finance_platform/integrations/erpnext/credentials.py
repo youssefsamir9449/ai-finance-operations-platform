@@ -16,6 +16,8 @@ secrets in `SecretStr` so a repr, a log line or an evidence record cannot leak t
 from __future__ import annotations
 
 import ipaddress
+import re
+import socket
 from dataclasses import dataclass
 from typing import Protocol
 from urllib.parse import urlparse
@@ -32,6 +34,10 @@ from finance_platform.integrations.base import ExternalServiceError
 from finance_platform.integrations.openbao.client import OpenBaoClient, SecretRecord
 
 CREDENTIAL_FIELDS = ("api_key", "api_secret")
+_LEGACY_IPV4_COMPONENT = r"(?:[0-9]+|0[xX][0-9a-fA-F]+)"
+_LEGACY_IPV4_HOST = re.compile(
+    rf"{_LEGACY_IPV4_COMPONENT}(?:\.{_LEGACY_IPV4_COMPONENT}){{0,3}}"
+)
 
 
 class CustomerCredentialError(ConfigurationError):
@@ -181,6 +187,23 @@ def _site_authority(url: str) -> tuple[str, int | None]:
                 f"{url!r} does not name a usable IPv6 Site host, so it cannot be compared with "
                 "the Agency Site"
             ) from exc
+    else:
+        try:
+            host = str(ipaddress.IPv4Address(host))
+        except ValueError:
+            # The system resolver also accepts legacy numeric IPv4 spellings such as 127.1,
+            # 2130706433 and 0x7f000001. They reach the same socket as 127.0.0.1, so leaving
+            # them as distinct hostname strings would let a customer binding alias the Agency Site.
+            # Only numeric-looking IPv4 forms are passed to inet_aton; ordinary DNS names are not
+            # resolved here and remain ordinary case-folded hostnames.
+            if _LEGACY_IPV4_HOST.fullmatch(host):
+                try:
+                    host = socket.inet_ntoa(socket.inet_aton(host))
+                except OSError as exc:
+                    raise CustomerCredentialError(
+                        f"{url!r} does not name a usable IPv4 Site host, so it cannot be compared "
+                        "with the Agency Site"
+                    ) from exc
     scheme = parsed.scheme.lower()
     if scheme not in ("https", "http"):
         raise CustomerCredentialError(

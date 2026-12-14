@@ -247,6 +247,21 @@ def _resolve_credentials(agency_connection: Any) -> Any:
             api_secret=SecretStr(handoff[1]),
             source="handoff-file",
         )
+    if direct_key and direct_secret:
+        # Use the platform's own Settings model and policy method. The activation handoff file is
+        # intentionally separate: it is a short-lived operator-delivery source, not a deployed
+        # direct-environment credential configuration.
+        from finance_platform.config import Environment, Settings
+
+        settings = Settings()
+        deployed = settings.environment in (Environment.STAGING, Environment.PRODUCTION)
+        policy_error = settings.agency_frappe.credential_source_error(deployed=deployed)
+        if policy_error:
+            _refuse(
+                "direct Agency credentials violate the platform's deployment policy: "
+                + policy_error
+            )
+
     if secret_path or direct_key or direct_secret:
         try:
             return agency_connection.resolve_agency_credentials(

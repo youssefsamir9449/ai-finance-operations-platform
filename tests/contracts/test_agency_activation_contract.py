@@ -1257,6 +1257,13 @@ class FakeAccountFrappe:
             site.ops.append(("get_doc", doctype, name))
             return site.users[name]
 
+        def get_roles(user):
+            account = site.users.get(user)
+            if account is None:
+                return ["All"]
+            roles = {str(row.role) for row in account.get("roles") or []}
+            return sorted(roles | {"All"})
+
         def get_value(doctype, name, field, as_dict=False):
             site.ops.append(("get_value", doctype, name, field))
             user = site.users.get(name)
@@ -1364,6 +1371,7 @@ class FakeAccountFrappe:
         module.get_meta = get_meta
         module.db = types.SimpleNamespace(exists=exists, get_value=get_value, commit=lambda: site.ops.append(("commit",)))
         module.get_doc = get_doc
+        module.get_roles = get_roles
         module.get_all = get_all
         module.has_permission = has_permission
         module.conf = SimpleNamespace(get=lambda key: site.deployment_users if key == "finance_platform_staging_deployment_users" else None)
@@ -1728,8 +1736,8 @@ def test_a_deployment_principal_is_refused_and_stays_disjoint() -> None:
     assert "disjoint" in str(error)
 
 
-def test_an_existing_account_without_the_role_is_adopted_only_explicitly() -> None:
-    site = FakeAccountFrappe(existing_user=user_document(roles=["Sales User"]))
+def test_a_role_free_existing_account_is_adopted_only_explicitly() -> None:
+    site = FakeAccountFrappe(existing_user=user_document(roles=[]))
     _output, error = run_user_program(site, adopt="0")
     assert error is not None
     assert "AGENCY_ADOPT_INTEGRATION_USER=1" in str(error)
@@ -1737,14 +1745,32 @@ def test_an_existing_account_without_the_role_is_adopted_only_explicitly() -> No
     assert site.users[INTEGRATION_USER].saved is False
 
 
-def test_adoption_adds_only_the_integration_role_and_preserves_unrelated_ones() -> None:
-    site = FakeAccountFrappe(existing_user=user_document(roles=["Sales User"]))
+def test_adoption_adds_only_the_integration_role_to_a_role_free_account() -> None:
+    site = FakeAccountFrappe(existing_user=user_document(roles=[]))
     site.roles = {ROLE}
     output, error = run_user_program(site, adopt="1")
     assert error is None, error
     roles = [row.role for row in site.users[INTEGRATION_USER].roles]
-    assert roles == ["Sales User", ROLE]
+    assert roles == [ROLE]
     assert f"PASS integration account {INTEGRATION_USER} adopted" in output
+
+@pytest.mark.parametrize(
+    "roles",
+    [
+        ["Sales User"],
+        ["Sales Master Manager"],
+        [ROLE, "Sales Master Manager"],
+    ],
+)
+def test_adoption_refuses_any_unrelated_effective_role_without_changing_the_account(roles) -> None:
+    site = FakeAccountFrappe(existing_user=user_document(roles=roles))
+    site.roles = {ROLE}
+    _output, error = run_user_program(site, adopt="1")
+    assert error is not None
+    assert "effective roles beyond the dedicated integration role" in str(error)
+    assert any(role in str(error) for role in roles if role != ROLE)
+    assert site.users[INTEGRATION_USER].saved is False
+    assert [row.role for row in site.users[INTEGRATION_USER].roles] == roles
 
 
 def test_an_account_holding_a_privileged_role_is_a_reported_conflict() -> None:

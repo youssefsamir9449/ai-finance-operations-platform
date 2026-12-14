@@ -944,12 +944,24 @@ else:
             "integration identity rather than modified"
         )
     held_roles = {str(row.role) for row in account.get("roles") or []}
-    privileged = sorted(held_roles & {"System Manager"})
+    # get_roles is the permission engine's effective role list, including roles contributed by
+    # Role Profiles. Frappe unions DocPerm grants across every effective role, so checking only
+    # this integration role's Custom DocPerm rows is not a least-privilege proof.
+    effective_roles = {str(role) for role in frappe.get_roles(user)}
+    privileged = sorted(effective_roles & {"System Manager"})
     if privileged:
         raise RuntimeError(
             f"the existing account {user} holds {privileged}, which grants unrestricted Site "
             "access; an account like that must not be adopted as the integration identity. "
             "Report the conflict and use a dedicated account instead."
+        )
+    unrelated_roles = sorted(effective_roles - {ROLE, "All"})
+    if unrelated_roles:
+        raise RuntimeError(
+            f"the existing account {user} has effective roles beyond the dedicated integration "
+            f"role: {unrelated_roles}. Frappe unions permissions across all effective roles, so "
+            "verifying only the Agency role's Custom DocPerm records would not establish least "
+            "privilege. Do not adopt this account; use a dedicated role-free System User."
         )
     if ROLE not in held_roles:
         if not adopt_requested:
