@@ -37,7 +37,7 @@ jobs:
       matrix:
         python-version: ["3.14"]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
@@ -72,7 +72,7 @@ jobs:
     runs-on: [self-hosted, frappe-bench]
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Run the database-backed concurrency tests
         env:
           FINPLAT_FRAPPE_SITES_PATH: ${{ vars.FINPLAT_FRAPPE_SITES_PATH }}
@@ -250,7 +250,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Fail a requested Agency origin race whose disposable-Site confirmation is absent
         env:
           AGENCY_ORIGIN_REQUESTED: ${{ inputs.run_agency_origin_concurrency && '1' || '0' }}
@@ -273,7 +273,7 @@ jobs:
     runs-on: [self-hosted, frappe-bench]
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Fail closed before any mutating test runs
         env:
           FINPLAT_AGENCY_SITES_PATH: ${{ vars.FINPLAT_AGENCY_SITES_PATH }}
