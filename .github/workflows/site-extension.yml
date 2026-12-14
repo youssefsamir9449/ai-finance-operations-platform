@@ -233,7 +233,7 @@ jobs:
           PY
       - name: Preserve real database evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: purchase-invoice-concurrency-mariadb-${{ github.run_id }}
           path: |
@@ -312,7 +312,7 @@ jobs:
             --evidence agency-origin-evidence.json --report agency-origin.xml
       - name: Preserve real Agency origin evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: agency-customer-origin-mariadb-${{ github.run_id }}
           path: |
