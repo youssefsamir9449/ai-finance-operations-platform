@@ -227,19 +227,20 @@ class HttpAdapter:
             ):
                 if self._reauth():
                     reauthenticated = True
+                    # Request paths can carry credentials; never emit the operation label.
                     log.info(
                         "credentials refreshed after 401",
-                        extra={"service": self.service, "operation": operation},
+                        extra={"service": self.service},
                     )
                     continue
 
             if error.retryable and idempotent and attempt < self._retry.max_attempts:
                 delay = self._retry.delay_for(attempt)
+                # The operation label may contain a sensitive path or query value.
                 log.warning(
                     "external call failed; retrying",
                     extra={
                         "service": self.service,
-                        "operation": operation,
                         "attempt": attempt,
                         "delay_seconds": delay,
                         "status_code": error.status_code,
