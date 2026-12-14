@@ -181,6 +181,10 @@ class HttpAdapter:
         """
         return False
 
+    def _safe_operation_for_log(self, operation: str) -> str:
+        """Return a non-sensitive operation label for structured logs."""
+        return "redacted"
+
     # -- request path ----------------------------------------------------
     def request(
         self,
@@ -229,7 +233,10 @@ class HttpAdapter:
                     reauthenticated = True
                     log.info(
                         "credentials refreshed after 401",
-                        extra={"service": self.service, "operation": operation},
+                        extra={
+                            "service": self.service,
+                            "operation": self._safe_operation_for_log(operation),
+                        },
                     )
                     continue
 
@@ -239,7 +246,7 @@ class HttpAdapter:
                     "external call failed; retrying",
                     extra={
                         "service": self.service,
-                        "operation": operation,
+                        "operation": self._safe_operation_for_log(operation),
                         "attempt": attempt,
                         "delay_seconds": delay,
                         "status_code": error.status_code,
