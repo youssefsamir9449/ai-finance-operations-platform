@@ -822,9 +822,9 @@ PY
 # alters any upstream standard role.
 #
 # An existing account is never silently taken over: adoption requires the explicit
-# AGENCY_ADOPT_INTEGRATION_USER=1, only ever adds the integration role, preserves every unrelated
-# role the account already holds, and reports conflicts (a privileged role, a protected or a
-# deployment identity) instead of overwriting them.
+# AGENCY_ADOPT_INTEGRATION_USER=1, and only a role-free account may be adopted. Effective roles
+# contributed by assignments or Role Profiles are checked before adoption; unrelated or privileged
+# identities are refused untouched rather than having their access silently stripped.
 configure_integration_user() {
   if [[ -z "${AGENCY_INTEGRATION_USER:-}" ]]; then
     printf 'STAGE 6 the dedicated integration account is pending: set AGENCY_INTEGRATION_USER (its email) and AGENCY_INTEGRATION_USER_FIRST_NAME, then rerun.\n' >&2
@@ -967,9 +967,9 @@ else:
         if not adopt_requested:
             raise RuntimeError(
                 f"the account {user} already exists and does not hold {ROLE!r}. Set "
-                "AGENCY_ADOPT_INTEGRATION_USER=1 to adopt it explicitly: adoption only adds the "
-                "integration role, preserves every unrelated role it already holds, and reports "
-                "them. Nothing was changed."
+                "AGENCY_ADOPT_INTEGRATION_USER=1 to adopt it explicitly. Adoption only adds "
+                "the dedicated role to a role-free account; an account with any other effective "
+                "role must not be reused. Nothing was changed."
             )
         account.append("roles", {"role": ROLE})
         saved_account = account.save()
