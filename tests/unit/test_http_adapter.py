@@ -151,3 +151,55 @@ def test_client_error_is_permanent():
     adapter = make(handler)
     with pytest.raises(PermanentError):
         adapter.request("POST", "/x")
+
+
+def test_reauth_log_does_not_expose_operation_values(caplog):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.headers.get("authorization") != "Bearer token-2":
+            return httpx.Response(401, json={"detail": "expired"})
+        return httpx.Response(200, json={"ok": True})
+
+    adapter = make(handler)
+    sensitive_operation = "POST /auth?access_token=canary-secret"
+
+    with caplog.at_level("INFO", logger="finance_platform.integrations"):
+        adapter.request("GET", "/resource", idempotent=True, operation=sensitive_operation)
+
+    assert "credentials refreshed after 401" in caplog.text
+    assert "canary-secret" not in caplog.text
+    record = next(
+        record for record in caplog.records
+        if record.getMessage() == "credentials refreshed after 401"
+    )
+    assert record.service == "fake"
+    assert not hasattr(record, "operation")
+
+
+def test_retry_log_does_not_expose_operation_values(caplog):
+    attempts = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            return httpx.Response(503, text="unavailable")
+        return httpx.Response(200, json={"ok": True})
+
+    adapter = make(handler)
+    sensitive_operation = "POST /resource?api_key=canary-secret"
+
+    with caplog.at_level("WARNING", logger="finance_platform.integrations"):
+        response = adapter.request(
+            "POST", "/resource", idempotent=True, operation=sensitive_operation
+        )
+
+    assert response.status_code == 200
+    assert "external call failed; retrying" in caplog.text
+    assert "canary-secret" not in caplog.text
+    record = next(
+        record for record in caplog.records
+        if record.getMessage() == "external call failed; retrying"
+    )
+    assert record.service == "fake"
+    assert record.attempt == 1
+    assert record.status_code == 503
+    assert not hasattr(record, "operation")
