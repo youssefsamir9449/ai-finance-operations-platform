@@ -51,6 +51,8 @@ def production_settings(**overrides) -> Settings:  # type: ignore[no-untyped-def
             "base_url": "https://agency.frappe.test",
             "api_key": "k",
             "api_secret": "s",
+            "allow_direct_credentials": True,
+            "integration_user": "finplat-agency@example.test",
             "company": "Agency Studio LLC",
         },
         euron={"base_url": "https://euron.test", "api_key": "k", "project_id": "p"},

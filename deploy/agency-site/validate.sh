@@ -238,6 +238,7 @@ for module in (
     f"{extension_name}.company_update",
     f"{extension_name}.agency_reads",
     f"{extension_name}.api",
+    f"{extension_name}.connection_facts",
     f"{extension_name}.hooks",
 ):
     importlib.import_module(module)
@@ -294,6 +295,24 @@ if not callable(claim):
         "extension on this Site does not provide the origin claim."
     )
 
+# The extension's read-only connection-facts endpoint must be callable too - checked without
+# calling it, exactly like the claim: it is the endpoint the platform's Agency connection
+# verification reads for its own permission answers, and a Site whose extension predates it is
+# not the locked extension.
+try:
+    facts = frappe.get_attr(f"{extension_name}.connection_facts.connection_facts")
+except Exception as exc:
+    raise RuntimeError(
+        "the staging extension's connection-facts endpoint "
+        f"({extension_name}.connection_facts.connection_facts) is not installed on this Site: "
+        f"{exc}. The locked extension version provides it; install the locked artifact."
+    )
+if not callable(facts):
+    raise RuntimeError(
+        f"{extension_name}.connection_facts.connection_facts is not callable; the platform's "
+        "Agency connection verification cannot read its permission answers from this Site."
+    )
+
 # The endpoint's documented database prerequisites, verified against the live MariaDB runtime this
 # validation itself runs on: MariaDB, the Customer table on InnoDB, and - inside this read-only
 # request's own Frappe transaction - autocommit disabled with an active transaction, which is the
@@ -344,8 +363,10 @@ if actual != expected:
 
 # The designated integration account: an existing, enabled Desk account whose Customer-write and
 # CRM Deal-read permissions the origin claim needs, and whose username the Site-side
-# integration-account allowlist carries (the 0.5.0 claim endpoint refuses every other caller).
-# Read-only checks; the account is created and granted by the operator, never by validation.
+# integration-account allowlist carries (the claim endpoint refuses every other caller). Its API
+# credential must already exist: the account's persisted API key is what the platform's Agency
+# connection authenticates with. Read-only checks; the account is provisioned by the activation
+# stages, never by validation.
 integration_user = os.environ["AGENCY_INTEGRATION_USER"]
 if not frappe.db.exists("User", integration_user):
     raise RuntimeError(
@@ -366,7 +387,7 @@ allowlist = frappe.conf.get("finance_platform_staging_integration_users")
 if allowlist != [integration_user]:
     raise RuntimeError(
         "the Site-side finance_platform_staging_integration_users allowlist is "
-        f"{allowlist!r}, not exactly [{integration_user!r}]; the 0.5.0 origin-claim endpoint "
+        f"{allowlist!r}, not exactly [{integration_user!r}]; the origin-claim endpoint "
         "refuses callers outside this allowlist"
     )
 if not frappe.has_permission("Customer", "write", user=integration_user):
@@ -379,9 +400,15 @@ if not frappe.has_permission("CRM Deal", "read", user=integration_user):
         f"the integration account {integration_user} cannot read CRM Deal; the origin claim "
         "verifies the named Deal is readable by the caller and would refuse every claim"
     )
+if not frappe.db.get_value("User", integration_user, "api_key"):
+    raise RuntimeError(
+        f"the integration account {integration_user} holds no API key, so its credentials were "
+        "never generated: the platform's Agency connection cannot authenticate as it. Run the "
+        "activation's credential stage and hand off the pair before validating"
+    )
 print(
-    f"PASS integration account {integration_user} exists, is allowlisted, and holds the "
-    "permissions the origin claim checks"
+    f"PASS integration account {integration_user} exists, is allowlisted, holds the permissions "
+    "the origin claim checks, and carries a generated API key"
 )
 
 # ERPNext's own CRM Settings is the gate that closes the Sales Order and Quotation paths the CRM

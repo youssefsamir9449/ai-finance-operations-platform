@@ -15,6 +15,9 @@ secrets in `SecretStr` so a repr, a log line or an evidence record cannot leak t
 
 from __future__ import annotations
 
+import ipaddress
+import re
+import socket
 from dataclasses import dataclass
 from typing import Protocol
 from urllib.parse import urlparse
@@ -31,6 +34,10 @@ from finance_platform.integrations.base import ExternalServiceError
 from finance_platform.integrations.openbao.client import OpenBaoClient, SecretRecord
 
 CREDENTIAL_FIELDS = ("api_key", "api_secret")
+_LEGACY_IPV4_COMPONENT = r"(?:[0-9]+|0[xX][0-9a-fA-F]+)"
+_LEGACY_IPV4_HOST = re.compile(
+    rf"{_LEGACY_IPV4_COMPONENT}(?:\.{_LEGACY_IPV4_COMPONENT}){{0,3}}"
+)
 
 
 class CustomerCredentialError(ConfigurationError):
@@ -66,8 +73,15 @@ def resolve_customer_credentials(
     customer_id: str,
     *,
     require_https: bool = True,
+    agency_base_url: str | None = None,
 ) -> CustomerCredentials:
-    """Resolve this customer's own Site credential, or refuse."""
+    """Resolve this customer's own Site credential, or refuse.
+
+    `agency_base_url`, when the caller supplies the platform's configured Agency Site, is one more
+    refusal rather than a fallback: a customer binding that names the Agency Site is a binding
+    that would make the agency's own Site a customer's accounting destination, so it never gets
+    that far.
+    """
     if not customer_id or not customer_id.strip():
         raise CustomerCredentialError("a customer id is required to resolve a Site credential")
     try:
@@ -92,6 +106,13 @@ def resolve_customer_credentials(
     if require_https and scheme != "https":
         raise CustomerCredentialError(
             f"the Site for customer {customer_id} must be https, not {scheme or 'no scheme'}"
+        )
+    if agency_base_url and _is_the_agency_site(binding.base_url, agency_base_url):
+        raise CustomerCredentialError(
+            f"the binding for customer {customer_id} names the Agency Site "
+            f"{binding.base_url!r}, which is the platform's own Agency connection, not a "
+            "customer's accounting destination: the Agency Site owns the Agency CRM and internal "
+            "operational records only, and customer accounting data must never be written there"
         )
 
     try:
@@ -125,6 +146,85 @@ def resolve_customer_credentials(
         api_secret=values["api_secret"],
         secret_version=secret.version,
     )
+
+
+def _site_authority(url: str) -> tuple[str, int | None]:
+    """One Site URL's authority, folded the way the Agency boundary compares it.
+
+    The comparison key is the host and a port that is only meaningful when it is not the URL's
+    own scheme default: `https://host` and `https://host:443` are the same Site, `http://host`
+    and `http://host:80` are the same Site, and because the policy is scheme-insensitive,
+    `https://host` and `http://host` are the same Site too. An explicitly configured non-default
+    port stays a distinct origin on purpose: it names a different Site.
+
+    The host is compared case-insensitively, without its DNS trailing dot, and an IPv6 literal is
+    compared as `urlsplit` normalises it (brackets and case). A URL that cannot be reduced to a
+    comparable authority is not "a different Site" - it is a URL the guard cannot judge, so it is
+    refused rather than compared ambiguously.
+    """
+
+    try:
+        parsed = urlparse((url or "").strip())
+        host = (parsed.hostname or "").lower().rstrip(".")
+        port = parsed.port
+    except ValueError as exc:
+        raise CustomerCredentialError(
+            f"{url!r} is not a usable Site URL: its authority is malformed, so it cannot be "
+            "compared with the Agency Site"
+        ) from exc
+    if not host:
+        raise CustomerCredentialError(
+            f"{url!r} names no Site host, so it cannot be compared with the Agency Site"
+        )
+    if ":" in host:
+        # An IPv6 literal must be compared in one canonical spelling, not as whatever mixture of
+        # case and zero padding each side happened to use: `2001:0DB8::1` and `2001:db8::1` are
+        # the same address.
+        try:
+            host = str(ipaddress.IPv6Address(host))
+        except ValueError as exc:
+            raise CustomerCredentialError(
+                f"{url!r} does not name a usable IPv6 Site host, so it cannot be compared with "
+                "the Agency Site"
+            ) from exc
+    else:
+        try:
+            host = str(ipaddress.IPv4Address(host))
+        except ValueError:
+            # The system resolver also accepts legacy numeric IPv4 spellings such as 127.1,
+            # 2130706433 and 0x7f000001. They reach the same socket as 127.0.0.1, so leaving
+            # them as distinct hostname strings would let a customer binding alias the Agency Site.
+            # Only numeric-looking IPv4 forms are passed to inet_aton; ordinary DNS names are not
+            # resolved here and remain ordinary case-folded hostnames.
+            if _LEGACY_IPV4_HOST.fullmatch(host):
+                try:
+                    host = socket.inet_ntoa(socket.inet_aton(host))
+                except OSError as exc:
+                    raise CustomerCredentialError(
+                        f"{url!r} does not name a usable IPv4 Site host, so it cannot be compared "
+                        "with the Agency Site"
+                    ) from exc
+    scheme = parsed.scheme.lower()
+    if scheme not in ("https", "http"):
+        raise CustomerCredentialError(
+            f"{url!r} is not an http or https Site URL, so the port it would be reached on "
+            "cannot be established for the Agency Site comparison"
+        )
+    default_port = 443 if scheme == "https" else 80
+    return host, None if port in (None, default_port) else port
+
+
+def _is_the_agency_site(customer_url: str, agency_url: str) -> bool:
+    """Whether two URLs name the same Site, comparing scheme-insensitively.
+
+    A trailing slash, an http/https difference, a hostname spelled with different case, a DNS
+    trailing dot and a scheme-default port written out explicitly must not let an Agency Site slip
+    past the boundary as a customer destination. Neither side of the comparison may be malformed:
+    an unusable URL raises rather than comparing as merely "different", because a guard that
+    cannot judge is a guard that can be bypassed.
+    """
+
+    return _site_authority(customer_url) == _site_authority(agency_url)
 
 
 def assert_not_the_agency_credential(

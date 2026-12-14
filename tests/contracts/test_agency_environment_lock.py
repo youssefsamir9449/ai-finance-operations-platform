@@ -953,13 +953,68 @@ def test_provisioning_enforces_platform_and_live_redis_before_site_creation() ->
     assert 'env["services"]["redis"]["version"]' not in validator
 
 
-def test_new_site_crm_settings_remain_pending_without_explicit_opt_in() -> None:
+def test_activation_stages_keep_crm_settings_pending_without_explicit_opt_in() -> None:
     script = (AGENCY / "provision.sh").read_text(encoding="utf-8")
-    new_site = script.split("# ERPNext's setup wizard must create the real Agency Company", 1)[1]
+    # The activation stage runner is the one sequence both provisioning paths share, so the
+    # opt-in gate and its pending message live in one place instead of drifting between paths.
+    runner = script.split("run_agency_activation_stages() {", 1)[1].split("\n}\n", 1)[0]
     opt_in = 'if [[ "${AGENCY_APPLY_CRM_SETTINGS:-0}" == "1" ]]; then'
-    assert opt_in in new_site
-    assert new_site.index(opt_in) < new_site.index("configure_crm_settings")
-    assert "CRM integration settings remain pending" in new_site
+    assert opt_in in runner
+    assert runner.index(opt_in) < runner.index("configure_crm_settings")
+    # Without the explicit opt-in the stage runner stops with its pending status instead of
+    # running the CRM settings at all: it reports the activation state and exits incomplete (4),
+    # never the ordinary full-success result.
+    stage_region = runner.split(opt_in, 1)[1].split("# Stage 6:", 1)[0]
+    assert "report_agency_activation_state" in stage_region
+    assert "return 4" in stage_region
+    assert "pending" in stage_region
+
+
+def test_both_provisioning_paths_run_the_same_activation_stage_runner() -> None:
+    """The existing-Site branch and the new-Site branch run one shared stage sequence."""
+    script = (AGENCY / "provision.sh").read_text(encoding="utf-8")
+    # One definition of the runner, and exactly two call sites: the existing-Site branch and the
+    # new-Site branch. A stage that exists twice would be a stage whose order can drift.
+    assert script.count("run_agency_activation_stages() {") == 1
+    # Both call sites capture the runner's status and propagate it as the script's exit code:
+    # neither path may turn an incomplete activation into exit 0.
+    assert script.count("run_agency_activation_stages || ACTIVATION_STATUS=$?") == 2
+    assert script.count('exit "$ACTIVATION_STATUS"') == 2
+    existing_site_branch = script.split('if [[ -e "$SITE_CONFIG" ]]; then', 1)[1].split(
+        'if [[ -e "$BENCH_PATH/sites/$AGENCY_SITE" ]]; then', 1
+    )[0]
+    new_site_tail = script.split(
+        "# ERPNext's setup wizard must create the real Agency Company", 1
+    )[1]
+    assert "run_agency_activation_stages" in existing_site_branch
+    assert "run_agency_activation_stages" in new_site_tail
+    # The stage order is the task's order: setup and Company, gate and CRM settings, the
+    # integration account, the credentials, the allowlist - one fixed sequence for both paths.
+    runner = script.split("run_agency_activation_stages() {", 1)[1].split("\n}\n", 1)[0]
+    ordered = (
+        "complete_agency_setup",
+        "configure_crm_settings",
+        "configure_integration_user",
+        "configure_integration_credentials",
+        "configure_integration_allowlist",
+    )
+    positions = [runner.index(name) for name in ordered]
+    assert positions == sorted(positions), "activation stages must run in the documented order"
+
+
+def test_both_provisioning_paths_call_the_same_safe_configure_function():
+    """The existing-Site branch and the new-Site branch call the same configure_crm_settings."""
+    script = (AGENCY / "provision.sh").read_text(encoding="utf-8")
+    function = script.split("configure_crm_settings() {", 1)[1].split("\n}", 1)[0]
+    # The gate's commit and verification live inside the shared function, before the CRM settings.
+    assert function.index("erpnext_sync.save") < function.index("settings.save")
+    assert function.index('frappe.db.get_value(\n    "CRM Settings"') < function.index(
+        'settings.enabled = 1'
+    )
+    calls = script.count("if configure_crm_settings; then")
+    # One definition plus the one call site in the shared stage runner, which both provisioning
+    # paths run: there is no second path-specific call to drift from it.
+    assert calls == 1, "the shared activation runner must apply it"
 
 
 # -- the CRM settings console program: gate first, integration second --------------
@@ -1257,17 +1312,3 @@ def test_rerunning_a_correctly_configured_site_changes_nothing():
     assert [op for op in first_ops if op[0] == "save"] == [
         op for op in second_ops if op[0] == "save"
     ]
-
-
-def test_both_provisioning_paths_call_the_same_safe_configure_function():
-    """The existing-Site branch and the new-Site branch call the same configure_crm_settings."""
-    script = (AGENCY / "provision.sh").read_text(encoding="utf-8")
-    function = script.split("configure_crm_settings() {", 1)[1].split("\n}", 1)[0]
-    # The gate's commit and verification live inside the shared function, before the CRM settings.
-    assert function.index("erpnext_sync.save") < function.index("settings.save")
-    assert function.index('frappe.db.get_value(\n    "CRM Settings"') < function.index(
-        'settings.enabled = 1'
-    )
-    calls = script.count("configure_crm_settings\n") + script.count("  configure_crm_settings")
-    # One definition plus both call sites: the existing-Site branch and the new-Site branch.
-    assert script.count("configure_crm_settings") >= 3, "both provisioning paths must apply it"

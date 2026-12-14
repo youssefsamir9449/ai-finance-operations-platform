@@ -26,6 +26,7 @@ from typing import Any, Awaitable, Callable, Mapping, Protocol, Sequence
 from finance_platform.integrations.base import CapabilityReason
 from finance_platform.config import (
     READINESS_UNVERIFIED,
+    ConfigurationError,
     Environment,
     IntegrationState,
     ReadinessReport,
@@ -328,26 +329,75 @@ def agency_authorizer_for(settings: Settings) -> AgencyAuthorizer:
     )
 
 
-def agency_clients(settings: Settings) -> tuple[FrappeCrmClient, AgencyErpNext]:
+def openbao_reader_for(settings: Settings) -> Any:
+    """The platform's own OpenBao client, for the sections that name a secret path.
+
+    A deployment that resolves the Agency credential from OpenBao uses the same connection and
+    authentication every customer credential uses; there is no second secret store.
+    """
+    from finance_platform.integrations.openbao.client import OpenBaoClient
+
+    return OpenBaoClient(
+        settings.openbao.base_url or "",
+        token=settings.openbao.token or "",
+        kv_mount=settings.openbao.kv_mount,
+        timeout=settings.openbao.timeout_seconds,
+    )
+
+
+def agency_clients(
+    settings: Settings, *, reader: Any | None = None
+) -> tuple[FrappeCrmClient, AgencyErpNext]:
     """CRM and agency ERPNext clients for the agency Site, composed from settings.
 
     Used by the readiness probe and by nothing else in this repository today; a business caller
-    composes its own with the actor it is acting for.
+    composes its own with the actor it is acting for. When the agency section names an OpenBao
+    secret path, the credential pair is resolved through the supplied reader (the platform's own
+    OpenBao client) on this construction path, exactly where the pair is needed.
     """
     authorizer = agency_authorizer_for(settings)
+    section = settings.agency_frappe
+    deployed = settings.environment in (Environment.STAGING, Environment.PRODUCTION)
+    policy_error = section.credential_source_error(deployed=deployed)
+    if deployed and policy_error:
+        raise ConfigurationError(policy_error)
+    if deployed and not (section.integration_user or "").strip():
+        raise ConfigurationError(
+            "the deployed Agency connection requires its designated integration_user"
+        )
+    if deployed and section.state() is not IntegrationState.CONFIGURED:
+        raise ConfigurationError(
+            "the deployed Agency connection requires a configured base URL and Company"
+        )
+    if (section.secret_path or "").strip():
+        from finance_platform.integrations.erpnext.agency_connection import (
+            resolve_agency_credentials,
+        )
+
+        credentials = resolve_agency_credentials(
+            secret_path=section.secret_path,
+            api_key=section.api_key,
+            api_secret=section.api_secret,
+            reader=reader,
+        )
+        api_key: object = credentials.api_key
+        api_secret: object = credentials.api_secret
+    else:
+        api_key = section.api_key
+        api_secret = section.api_secret
     common = {
-        "api_key": settings.agency_frappe.api_key,
-        "api_secret": settings.agency_frappe.api_secret,
-        "api_version": settings.agency_frappe.api_version,
-        "timeout": settings.agency_frappe.timeout_seconds,
+        "api_key": api_key,
+        "api_secret": api_secret,
+        "api_version": section.api_version,
+        "timeout": section.timeout_seconds,
         "authorizer": authorizer,
     }
-    base_url = settings.agency_frappe.base_url or ""
+    base_url = section.base_url or ""
     crm = FrappeCrmClient(base_url, **common)  # type: ignore[arg-type]
     transport = AgencySiteTransport(base_url, **common)  # type: ignore[arg-type]
     agency = AgencyErpNext(
         transport,
-        company=settings.agency_frappe.company or "",
+        company=section.company or "",
         site=base_url,
         authorizer=authorizer,
     )
@@ -367,9 +417,15 @@ def deployment_capabilities(
     checks are read-only metadata reads, and the Temporal check opens and closes a connection.
     """
     checks: list[CapabilityCheck] = []
-    if settings.agency_frappe.state() is IntegrationState.CONFIGURED:
+    agency_state = settings.integration_states()["agency_frappe"]
+    if agency_state is IntegrationState.CONFIGURED:
         try:
-            crm, agency = agency_clients(settings)
+            reader = (
+                openbao_reader_for(settings)
+                if (settings.agency_frappe.secret_path or "").strip()
+                else None
+            )
+            crm, agency = agency_clients(settings, reader=reader)
             checks.extend(check_agency_frappe(crm=crm, agency=agency).checks)
         except AuthorizationError:
             raise
@@ -381,6 +437,15 @@ def deployment_capabilities(
                     f"the agency Site probe could not be taken: {type(exc).__name__}: {exc}"[:300],
                 )
             )
+    elif settings.requires_capability_probe:
+        policy_error = settings.agency_frappe.credential_source_error(deployed=True)
+        detail = policy_error or (
+            "the deployed Agency connection is incomplete: verify its URL, Company, "
+            "credential source, OpenBao connection and integration identity"
+        )
+        checks.append(
+            CapabilityCheck("agency_frappe:credentials", False, detail)
+        )
     if settings.environment in {Environment.STAGING, Environment.PRODUCTION}:
         if customer_erpnext_clients is None:
             checks.append(CapabilityCheck(
@@ -474,6 +539,7 @@ __all__ = [
     "TemporalUnreachable",
     "agency_authorizer_for",
     "agency_clients",
+    "openbao_reader_for",
     "check_customer_purchase_invoice_matching",
     "check_customer_purchase_invoice_identity",
     "check_agency_frappe",

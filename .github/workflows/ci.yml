@@ -39,6 +39,11 @@ jobs:
             tests/contracts/test_erpnext_adapter.py \
             tests/contracts/test_agency_stack_v16_compatibility.py \
             tests/contracts/test_agency_environment_lock.py \
+            tests/contracts/test_agency_activation_contract.py \
+            tests/contracts/test_agency_activation_runner.py \
+            tests/contracts/test_agency_connection.py \
+            tests/contracts/test_agency_connection_check.py \
+            tests/staging/test_connection_facts.py \
             tests/contracts/test_agency_runtime_validation.py \
             tests/contracts/test_ap_vertical_slice.py \
             tests/contracts/test_gl_adapter.py \

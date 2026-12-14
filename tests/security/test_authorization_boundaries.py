@@ -518,7 +518,9 @@ def test_worker_customer_factory_copies_the_registry_binding_to_the_client(monke
 
     reg = registry()
 
-    def credentials_for_customer(registry_, reader, customer_id, *, require_https=True):
+    def credentials_for_customer(
+        registry_, reader, customer_id, *, require_https=True, agency_base_url=None
+    ):
         record = registry_.get(customer_id)
         return CustomerCredentials(
             customer_id=customer_id,
