@@ -79,7 +79,7 @@ jobs:
           [[ "$actual_sha" == "$EXPECTED_SHA" ]] || { echo "::error::Checked-out commit differs from dispatched SHA."; exit 1; }
           printf 'Checked-out ref: %s\n' "$GITHUB_REF"
           printf 'Checked-out commit: %s\n' "$actual_sha"
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           cache: pip
@@ -120,7 +120,7 @@ jobs:
           [[ "$actual_sha" == "$EXPECTED_SHA" ]] || { echo "::error::Checked-out commit differs from dispatched SHA."; exit 1; }
           printf 'Checked-out ref: %s\n' "$GITHUB_REF"
           printf 'Checked-out commit: %s\n' "$actual_sha"
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           cache: pip
