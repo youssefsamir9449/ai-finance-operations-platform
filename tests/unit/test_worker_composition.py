@@ -151,15 +151,17 @@ def test_a_registry_that_cannot_answer_denies_the_privileged_operation():
 # -- the Agency Site boundary reaches the worker's real client construction -----------------
 
 
-def agency_naming_registry() -> InMemoryClientRegistry:
-    """A customer binding whose Site URL names the Agency Site through its explicit default port."""
+def agency_naming_registry(
+    customer_url: str = "https://agency.example.test:443",
+) -> InMemoryClientRegistry:
+    """A customer binding whose Site URL can be set to an Agency Site alias."""
     return InMemoryClientRegistry(
         (
             CustomerRecord(
                 customer_id="cust-a",
                 site=ErpNextSiteBinding(
                     site_name="agency.frappe.test",
-                    base_url="https://agency.example.test:443",
+                    base_url=customer_url,
                     secret_path="customers/cust-a/erpnext",
                     legal_entities=(LegalEntity("ATL", "Acme Trading LLC", "AE", "USD"),),
                     company_currency="USD",
@@ -181,6 +183,29 @@ def test_the_worker_refuses_a_binding_that_names_the_agency_site_by_default_port
     binding = next_binding(acts)
     with pytest.raises(CustomerCredentialError) as exc:
         acts.erpnext_factory(binding)
+    assert "names the Agency Site" in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    ("customer_url", "agency_url"),
+    [
+        ("https://127.1", "https://127.0.0.1"),
+        ("https://2130706433", "https://127.0.0.1"),
+        ("https://0x7f000001", "https://127.0.0.1"),
+        ("https://10.1", "https://10.0.0.1"),
+    ],
+)
+def test_the_worker_refuses_legacy_ipv4_aliases_of_the_agency_site(
+    customer_url: str, agency_url: str
+) -> None:
+    # Go through the real ERPNext factory, which resolves the customer's binding and compares it
+    # with the configured Agency Site before any customer credential or HTTP client is used.
+    acts = build_activities(
+        settings(Environment.LOCAL, agency_frappe={"base_url": agency_url}),
+        registry=agency_naming_registry(customer_url),
+    )
+    with pytest.raises(CustomerCredentialError) as exc:
+        acts.erpnext_factory(next_binding(acts))
     assert "names the Agency Site" in str(exc.value)
 
 
